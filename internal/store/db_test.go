@@ -74,7 +74,8 @@ func TestNullableColumns(t *testing.T) {
 		 ORDER BY 1`)
 	want := []string{
 		"bindings.confirmed_at", "bindings.logged_out_at", "bindings.ready_at",
-		"outbox.last_error", "outbox.parked_at", "outbox.payload",
+		"outbox.delivered_at", "outbox.last_error", "outbox.park_reason", "outbox.parked_at",
+		"outbox.payload",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("nullable columns = %v, want %v", got, want)

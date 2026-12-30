@@ -93,8 +93,9 @@ var rebindStatements = []string{
 	// to's stays.
 	`DELETE FROM outbox t USING outbox f
 	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.dedup_key = t.dedup_key
-	    AND t.payload IS NOT NULL
-	    AND (f.payload IS NULL OR (f.parked_at IS NULL AND (t.parked_at IS NOT NULL OR f.id < t.id)))`,
+	    AND t.delivered_at IS NULL
+	    AND (f.delivered_at IS NOT NULL
+	         OR (f.parked_at IS NULL AND (t.parked_at IS NOT NULL OR f.id < t.id)))`,
 	`DELETE FROM outbox f USING outbox t
 	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.dedup_key = t.dedup_key`,
 	`UPDATE outbox SET account_id = $2 WHERE account_id = $1`,

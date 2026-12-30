@@ -100,9 +100,10 @@ func TestRebindKeepsOneRowPerEvent(t *testing.T) {
 	// state is delivered (no payload), pending or parked.
 	add := func(account, key, state string) {
 		mustExec(t, ctx, d, `
-			INSERT INTO outbox (account_id, dedup_key, last_error, payload, parked_at)
+			INSERT INTO outbox (account_id, dedup_key, last_error, payload, delivered_at, parked_at)
 			VALUES ($1, $2, $1 || ' ' || $3::text,
 			        CASE WHEN $3::text <> 'delivered' THEN '{}'::jsonb END,
+			        CASE WHEN $3::text = 'delivered' THEN now() END,
 			        CASE WHEN $3::text = 'parked' THEN now() END)`, account, key, state)
 	}
 	cases := []struct{ key, from, to, want string }{

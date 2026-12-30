@@ -1,0 +1,233 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Event is one incoming event on its way to the control server.
+type Event struct {
+	// ID is set by Next; Append ignores it.
+	ID        int64
+	AccountID string
+	Kind      string
+	// DedupKey names the event within its account: the same event, received
+	// again, has the same key.
+	DedupKey string
+	TS       time.Time
+	Source   string
+	// Data is stored as JSON. Next answers its numbers as json.Number, so that
+	// 64-bit integers keep every digit. U+0000 is stored as U+FFFD.
+	Data map[string]any
+}
+
+// ErrNoDedupKey: every event needs a dedup key.
+var ErrNoDedupKey = errors.New("the event has no dedup key")
+
+const (
+	maxErrorBytes = 500
+	// deliveredKept is how long a delivered row's dedup key is remembered.
+	deliveredKept = "24 hours"
+)
+
+// payload is what a row stores of an Event. The rest is in its columns.
+type payload struct {
+	Kind   string         `json:"kind"`
+	TS     time.Time      `json:"ts"`
+	Source string         `json:"source"`
+	Data   map[string]any `json:"data"`
+}
+
+// Append stores an event and returns its row's id. If the account has a row
+// with the same key, waiting, parked or delivered, that row's id is returned
+// and nothing changes.
+func (d *DB) Append(ctx context.Context, e Event) (int64, error) {
+	if e.DedupKey == "" {
+		return 0, ErrNoDedupKey
+	}
+	stored, err := encodePayload(payload{Kind: e.Kind, TS: e.TS.UTC(), Source: e.Source, Data: e.Data})
+	if err != nil {
+		return 0, fmt.Errorf("encode the event: %w", err)
+	}
+	// The update changes nothing. It is there to return the existing row's id:
+	// DO NOTHING returns none, and a second statement could find it pruned.
+	var id int64
+	err = d.db.QueryRow(ctx, `
+		INSERT INTO outbox (account_id, dedup_key, payload) VALUES ($1, $2, $3)
+		ON CONFLICT (account_id, dedup_key) DO UPDATE SET dedup_key = excluded.dedup_key
+		RETURNING id`, e.AccountID, e.DedupKey, stored).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("store the event: %w", err)
+	}
+	return id, nil
+}
+
+func encodePayload(p payload) (string, error) {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	// jsonb refuses the escape of U+0000. Escaped backslashes are matched first,
+	// so that a backslash followed by the text "u0000" is left alone.
+	return strings.NewReplacer(`\\`, `\\`, `\u0000`, `\ufffd`).Replace(string(b)), nil
+}
+
+// Next returns the account's oldest event that is neither parked nor delivered,
+// and how long until it is due (0 when it is). A later event is never returned
+// while an earlier one waits for its retry. With nothing waiting, the event is
+// nil.
+func (d *DB) Next(ctx context.Context, accountID string) (*Event, time.Duration, error) {
+	e := Event{AccountID: accountID}
+	var stored []byte
+	var seconds float64
+	err := d.db.QueryRow(ctx, `
+		SELECT id, dedup_key, payload, greatest(extract(epoch FROM next_at - now()), 0)::float8
+		  FROM outbox
+		 WHERE account_id = $1 AND delivered_at IS NULL AND parked_at IS NULL
+		 ORDER BY id LIMIT 1`, accountID).Scan(&e.ID, &e.DedupKey, &stored, &seconds)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, nil
+	} else if err != nil {
+		return nil, 0, fmt.Errorf("read the next event: %w", err)
+	}
+	var p payload
+	dec := json.NewDecoder(bytes.NewReader(stored))
+	dec.UseNumber()
+	if err := dec.Decode(&p); err != nil {
+		return nil, 0, fmt.Errorf("decode event %d: %w", e.ID, err)
+	}
+	e.Kind, e.TS, e.Source, e.Data = p.Kind, p.TS, p.Source, p.Data
+	return &e, time.Duration(seconds * float64(time.Second)), nil
+}
+
+// Done records that the event was delivered. Its payload is dropped; the row
+// stays for its dedup key (see PruneDelivered).
+func (d *DB) Done(ctx context.Context, id int64) error {
+	if _, err := d.db.Exec(ctx, `
+		UPDATE outbox
+		   SET delivered_at = now(), payload = NULL, last_error = NULL,
+		       parked_at = NULL, park_reason = NULL
+		 WHERE id = $1 AND delivered_at IS NULL`, id); err != nil {
+		return fmt.Errorf("mark event %d delivered: %w", id, err)
+	}
+	return nil
+}
+
+// Retry records a failed delivery of a waiting event and puts off the next one:
+// by 1, 2, 4, 8, 16, 32 and from then on 60 seconds.
+func (d *DB) Retry(ctx context.Context, id int64, errText string) error {
+	// The exponent is bounded before power, which overflows on a large one.
+	if _, err := d.db.Exec(ctx, `
+		UPDATE outbox
+		   SET attempts = attempts + 1, last_error = $2,
+		       next_at = now() + make_interval(secs => least(power(2, least(attempts, 6)), 60))
+		 WHERE id = $1 AND delivered_at IS NULL AND parked_at IS NULL`, id, cutError(errText)); err != nil {
+		return fmt.Errorf("put off event %d: %w", id, err)
+	}
+	return nil
+}
+
+// Park sets a waiting event aside for good, so that the ones after it can go.
+func (d *DB) Park(ctx context.Context, id int64, errText string) error {
+	if _, err := d.db.Exec(ctx, `
+		UPDATE outbox SET parked_at = now(), last_error = $2
+		 WHERE id = $1 AND delivered_at IS NULL AND parked_at IS NULL`, id, cutError(errText)); err != nil {
+		return fmt.Errorf("park event %d: %w", id, err)
+	}
+	return nil
+}
+
+// cutError makes any error text storable: valid UTF-8 without NUL, at most
+// maxErrorBytes long.
+func cutError(text string) string {
+	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\ufffd"), "\x00", "\ufffd")
+	if len(text) <= maxErrorBytes {
+		return text
+	}
+	end := maxErrorBytes
+	for !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
+}
+
+// ParkAll parks every waiting event of the account for the given reason, and
+// says how many those were.
+func (d *DB) ParkAll(ctx context.Context, accountID, reason string) (int64, error) {
+	return d.affected(ctx, "park the account's events", `
+		UPDATE outbox SET parked_at = now(), park_reason = $2
+		 WHERE account_id = $1 AND delivered_at IS NULL AND parked_at IS NULL`, accountID, reason)
+}
+
+// PruneParked removes the events ParkAll parked for reason longer than
+// olderThan ago.
+func (d *DB) PruneParked(ctx context.Context, reason string, olderThan time.Duration) (int64, error) {
+	return d.affected(ctx, "prune parked events", `
+		DELETE FROM outbox
+		 WHERE parked_at < now() - make_interval(secs => $2) AND park_reason = $1`,
+		reason, olderThan.Seconds())
+}
+
+// PruneDelivered removes the rows of events delivered more than 24 hours ago.
+func (d *DB) PruneDelivered(ctx context.Context) (int64, error) {
+	return d.affected(ctx, "prune delivered events",
+		`DELETE FROM outbox WHERE delivered_at < now() - $1::interval`, deliveredKept)
+}
+
+// affected runs a statement and says how many rows it changed.
+func (d *DB) affected(ctx context.Context, what, query string, args ...any) (int64, error) {
+	res, err := d.db.Exec(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", what, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", what, err)
+	}
+	return n, nil
+}
+
+// Counts says how many events of the account wait and how many are parked, and
+// when the oldest waiting one was stored (nil when none waits).
+func (d *DB) Counts(ctx context.Context, accountID string) (pending, parked int64, oldest *time.Time, err error) {
+	err = d.db.QueryRow(ctx, `
+		SELECT count(*), min(created_at),
+		       (SELECT count(*) FROM outbox WHERE account_id = $1 AND parked_at IS NOT NULL)
+		  FROM outbox
+		 WHERE account_id = $1 AND delivered_at IS NULL AND parked_at IS NULL`,
+		accountID).Scan(&pending, &oldest, &parked)
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("count the account's events: %w", err)
+	}
+	return pending, parked, oldest, nil
+}
+
+// Accounts returns, in order, the ids of the accounts that have a waiting event.
+func (d *DB) Accounts(ctx context.Context) ([]string, error) {
+	rows, err := d.db.Query(ctx, `
+		SELECT DISTINCT account_id FROM outbox
+		 WHERE delivered_at IS NULL AND parked_at IS NULL ORDER BY account_id`)
+	if err != nil {
+		return nil, fmt.Errorf("list the accounts with events: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list the accounts with events: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list the accounts with events: %w", err)
+	}
+	return out, nil
+}

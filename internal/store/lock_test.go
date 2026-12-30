@@ -17,9 +17,8 @@ func waitForLockWaiter(t *testing.T, d *DB, lockType string) {
 	for {
 		var waiting bool
 		err := d.db.QueryRow(context.Background(), `
-			SELECT EXISTS (SELECT 1 FROM pg_locks
-			  WHERE NOT granted AND locktype = $1
-			    AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`,
+			SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+			  WHERE NOT l.granted AND l.locktype = $1 AND a.datname = current_database())`,
 			lockType).Scan(&waiting)
 		if err != nil {
 			t.Fatal(err)

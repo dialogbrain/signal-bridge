@@ -12,21 +12,31 @@ CREATE TABLE IF NOT EXISTS bindings (
     logged_out_at TIMESTAMPTZ
 );
 
--- Events waiting to be delivered. A delivered row loses its payload and stays
--- for its dedup key. A stored payload never contains an account id: rows move
--- between accounts, and the id is added from the row when it is sent.
+-- Events waiting to be delivered, in id order per account. A delivered row
+-- (delivered_at) loses its payload and stays 24 hours for its dedup key. A
+-- parked row (parked_at) is not delivered; park_reason is set when all rows of
+-- an account were parked at once. A stored payload never contains an account
+-- id: rows move between accounts, and the id is added from the row when read.
 CREATE TABLE IF NOT EXISTS outbox (
-    id         BIGSERIAL PRIMARY KEY,
-    account_id TEXT NOT NULL,
-    dedup_key  TEXT NOT NULL,
-    payload    JSONB,
-    attempts   INT NOT NULL DEFAULT 0,
-    next_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_error TEXT,
-    parked_at  TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id           BIGSERIAL PRIMARY KEY,
+    account_id   TEXT NOT NULL,
+    dedup_key    TEXT NOT NULL,
+    payload      JSONB,
+    attempts     INT NOT NULL DEFAULT 0,
+    next_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error   TEXT,
+    parked_at    TIMESTAMPTZ,
+    park_reason  TEXT,
+    delivered_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (account_id, dedup_key)
 );
+CREATE INDEX IF NOT EXISTS outbox_waiting_idx
+    ON outbox (account_id, id) WHERE delivered_at IS NULL AND parked_at IS NULL;
+CREATE INDEX IF NOT EXISTS outbox_parked_idx
+    ON outbox (account_id) WHERE parked_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS outbox_delivered_idx
+    ON outbox (delivered_at) WHERE delivered_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS suspended (
     account_id   TEXT PRIMARY KEY,
