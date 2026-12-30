@@ -71,6 +71,8 @@ type scan struct {
 	// written, if set, is closed when PutDevice has returned; the library's next
 	// step then waits for proceed.
 	written, proceed chan struct{}
+	// broken, if set, is what the library ends with after PutDevice.
+	broken error
 }
 
 // library plays the Signal library: a code per call, then the steps the real one
@@ -154,6 +156,9 @@ func (s scan) store(ctx context.Context, ds signalstore.DeviceStore) error {
 			return ctx.Err()
 		}
 	}
+	if s.broken != nil {
+		return s.broken
+	}
 	d, err := ds.DeviceByACI(ctx, s.device.ACI)
 	if err != nil {
 		return err
@@ -212,8 +217,9 @@ type rig struct {
 	library *library
 	logs    *logBuffer
 	// Sending on these ends a wait of the Pairer: for the end of a code, for the
-	// library to finish after a scan, and before the next try of something.
-	codeOver, finishOver, tryAgain chan time.Time
+	// library to finish after a scan, for the old client to stop, and before the
+	// next try of something.
+	codeOver, finishOver, stopOver, tryAgain chan time.Time
 	// paused gets the length of every wait before another try.
 	paused chan time.Duration
 
@@ -225,6 +231,7 @@ type rig struct {
 	stopped      []string
 	stop         func(accountID string) error
 	control      func(accountID string) (exists, known bool)
+	onEnded      func(accountID string, state PairState)
 }
 
 func newRig(t *testing.T) *rig {
@@ -235,6 +242,7 @@ func newRig(t *testing.T) *rig {
 		logs:       &logBuffer{},
 		codeOver:   make(chan time.Time),
 		finishOver: make(chan time.Time),
+		stopOver:   make(chan time.Time),
 		tryAgain:   make(chan time.Time),
 		paused:     make(chan time.Duration, 100),
 		time:       time.Unix(1735689600, 0),
@@ -247,12 +255,18 @@ func newRig(t *testing.T) *rig {
 
 // pairer is another Pairer on the same database, as after a restart.
 func (r *rig) pairer() *Pairer {
-	p := NewPairer(r.db, r, r, "the name", zerolog.New(r.logs))
+	p := NewPairer(r.db, r, r, "the name", r.pairingEnded, zerolog.New(r.logs))
 	p.provision = r.library.provision
 	p.unlink = r.unlink
 	p.now = r.now
 	p.after = r.after
 	return p
+}
+
+func (r *rig) pairingEnded(accountID string, state PairState) {
+	if r.onEnded != nil {
+		r.onEnded(accountID, state)
+	}
 }
 
 func (r *rig) now() time.Time {
@@ -273,6 +287,8 @@ func (r *rig) after(d time.Duration) <-chan time.Time {
 		return r.codeOver
 	case finishWithin:
 		return r.finishOver
+	case stopWithin:
+		return r.stopOver
 	}
 	r.paused <- d
 	return r.tryAgain
@@ -428,6 +444,16 @@ func (r *rig) wantReady(t *testing.T, account string, d *signalstore.DeviceData)
 	must(t, err)
 	if b.ACI != d.ACI || b.DeviceID != d.DeviceID || b.ReadyAt == nil || b.LoggedOutAt != nil {
 		t.Errorf("binding = %+v, want a ready one of device %d", b, d.DeviceID)
+	}
+	r.wantPassword(t, d.ACI, d.Password)
+}
+
+// wantUnfinished checks that the device is stored, with a binding not ready.
+func (r *rig) wantUnfinished(t *testing.T, account string, d *signalstore.DeviceData) {
+	t.Helper()
+	b, err := r.db.ByAccount(context.Background(), account)
+	if err != nil || b.ACI != d.ACI || b.ReadyAt != nil {
+		t.Errorf("binding = %+v, %v, want one that is not ready", b, err)
 	}
 	r.wantPassword(t, d.ACI, d.Password)
 }

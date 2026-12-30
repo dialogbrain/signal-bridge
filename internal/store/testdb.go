@@ -117,3 +117,13 @@ func testExec(t *testing.T, dsn, statement string) {
 		t.Errorf("%s: %v", strings.Fields(statement)[0], err)
 	}
 }
+
+// TestCount answers a query that returns one number.
+func TestCount(t *testing.T, d *DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := d.db.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}

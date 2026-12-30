@@ -3,10 +3,15 @@ package signal
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+
+	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
 var errStop = errors.New("the client does not stop")
@@ -163,6 +168,47 @@ func TestNothingIsWrittenWhenTheClientDoesNotStop(t *testing.T) {
 	}
 }
 
+// A client that never stops must not hold the lock of the Signal account.
+func TestClientThatNeverStops(t *testing.T) {
+	r := newRig(t)
+	old := device(t, uuid.New(), 2, "old")
+	r.linked(t, "a", old)
+	working := r.stop
+	asked, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	r.stop = func(string) error {
+		close(asked)
+		<-release
+		return nil
+	}
+	d := device(t, old.ACI, 3, "new")
+	r.start(t, "a")
+	r.scan(t, scan{device: d})
+	waitFor(t, asked, "the client to be stopped")
+	send(t, r.stopOver, time.Time{}, "the wait for the client")
+	r.settle(t)
+	r.wantState(t, r.State("a"), StateFailed, CodeLinkFailed)
+	r.wantReady(t, "a", old)
+	r.wantUnlinked(t, d)
+
+	r.stop = working
+	r.wantState(t, r.pair(t, "a", device(t, old.ACI, 4, "newer")), StatePaired, "")
+}
+
+func TestKeysWithoutABinding(t *testing.T) {
+	r := newRig(t)
+	stray := device(t, uuid.New(), 2, "stray")
+	r.linked(t, "b", stray)
+	must(t, r.db.Unbind(context.Background(), "b"))
+	d := device(t, stray.ACI, 3, "new")
+	r.onUnlink = func(Creds) { r.wantReady(t, "a", d) }
+	r.wantState(t, r.pair(t, "a", d), StatePaired, "")
+	r.wantUnlinked(t, stray)
+	if !strings.Contains(r.logs.String(), "no binding") {
+		t.Errorf("the log does not tell of it: %s", r.logs)
+	}
+}
+
 // What fails before the new keys are stored leaves the old link as it was.
 func TestFailedWriteKeepsTheOldLink(t *testing.T) {
 	for name, table := range map[string]struct{ event, name string }{
@@ -177,10 +223,25 @@ func TestFailedWriteKeepsTheOldLink(t *testing.T) {
 			r.linked(t, "a", old)
 			r.exec(t, `INSERT INTO signalmeow_sessions (account_id, service_id, their_service_id, their_device_id, record)
 				VALUES ($1, $1, 'x', 1, '')`, old.ACI)
+			count := func(table string) int {
+				return store.TestCount(t, r.db, `SELECT count(*) FROM `+table+` WHERE account_id = $1`, old.ACI.String())
+			}
+			keys := []string{"signalmeow_pre_keys", "signalmeow_kyber_pre_keys", "signalmeow_sessions"}
+			before := map[string]int{}
+			for _, table := range keys {
+				if before[table] = count(table); before[table] == 0 {
+					t.Fatalf("no rows in %s to lose", table)
+				}
+			}
 			repair := r.failOn(t, table.event, table.name, "")
 			d := device(t, old.ACI, 3, "new")
 			r.wantState(t, r.pair(t, "a", d), StateFailed, CodeLinkFailed)
 			r.wantReady(t, "a", old)
+			for _, table := range keys {
+				if n := count(table); n != before[table] {
+					t.Errorf("%d rows of the old device in %s, want %d", n, table, before[table])
+				}
+			}
 			r.wantUnlinked(t, d)
 
 			repair()
@@ -230,7 +291,7 @@ func TestGuardDelegates(t *testing.T) {
 	r := newRig(t)
 	d := device(t, uuid.New(), 2, "new")
 	r.linked(t, "a", d)
-	var g signalstore.DeviceStore = r.newGuard("a")
+	var g signalstore.DeviceStore = r.newGuard("a", zerolog.Nop())
 	for name, find := range map[string]func() (*signalstore.Device, error){
 		"ACI": func() (*signalstore.Device, error) { return g.DeviceByACI(context.Background(), d.ACI) },
 		"PNI": func() (*signalstore.Device, error) { return g.DeviceByPNI(context.Background(), d.PNI) },

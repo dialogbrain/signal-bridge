@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
@@ -69,6 +70,21 @@ func (d *DB) Close() error {
 // Signal is the library's store of device keys and sessions.
 func (d *DB) Signal() *signalstore.Container {
 	return d.signal
+}
+
+// DeviceCreds reads what the stored device of a Signal account signs in with, and
+// says whether there is one. Unlike the library's DeviceByACI it decodes no keys:
+// it also reads a device whose keys are damaged, and fails only when the
+// database does.
+func (d *DB) DeviceCreds(ctx context.Context, aci uuid.UUID) (deviceID int, password string, found bool, err error) {
+	err = d.db.QueryRow(ctx,
+		`SELECT device_id, password FROM signalmeow_device WHERE aci_uuid = $1`, aci).Scan(&deviceID, &password)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
+	} else if err != nil {
+		return 0, "", false, fmt.Errorf("read the device: %w", err)
+	}
+	return deviceID, password, true, nil
 }
 
 // Txn runs fn in one transaction. Everything called with the context fn gets,

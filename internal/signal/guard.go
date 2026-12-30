@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 
+	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -30,7 +33,9 @@ type guard struct {
 	db        *store.DB
 	control   Control
 	stopper   Stopper
+	after     func(time.Duration) <-chan time.Time
 	accountID string
+	log       zerolog.Logger
 
 	// linked is the device Signal has just linked, whatever became of it here.
 	linked *Creds
@@ -41,11 +46,11 @@ type guard struct {
 	unlock         func()
 }
 
-func (p *Pairer) newGuard(accountID string) *guard {
+func (p *Pairer) newGuard(accountID string, log zerolog.Logger) *guard {
 	return &guard{
 		DeviceStore: p.db.Signal(),
 		db:          p.db, control: p.control, stopper: p.stopper,
-		accountID: accountID,
+		after: p.after, accountID: accountID, log: log,
 	}
 }
 
@@ -74,7 +79,7 @@ func (g *guard) PutDevice(ctx context.Context, device *signalstore.DeviceData) (
 		return err
 	}
 	if replaced != nil {
-		if err := g.stopper.Stop(replaced.AccountID); err != nil {
+		if err := g.stop(ctx, replaced.AccountID); err != nil {
 			return fmt.Errorf("stop the old client: %w", err)
 		}
 	}
@@ -82,13 +87,37 @@ func (g *guard) PutDevice(ctx context.Context, device *signalstore.DeviceData) (
 	if err != nil {
 		return fmt.Errorf("read the old device: %w", err)
 	}
+	if stored != nil && replaced == nil {
+		g.log.Warn().Str("aci", logid.Short(device.ACI.String())).
+			Msg("Keys with no binding are replaced, their device will be unlinked")
+	}
 	// Signal has let go of a device that was logged out. This account's own is
 	// unlinked all the same, in case the mark is wrong.
-	if stored != nil && replaced != nil && (replaced.AccountID == g.accountID || replaced.LoggedOutAt == nil) {
+	letGo := replaced != nil && replaced.AccountID != g.accountID && replaced.LoggedOutAt != nil
+	if stored != nil && !letGo {
 		old := credsOf(&stored.DeviceData)
 		g.old = &old
 	}
 	return g.write(ctx, device, stored, replaced)
+}
+
+// stop stops the account's client, but does not wait for ever: the lock is held.
+func (g *guard) stop(ctx context.Context, accountID string) error {
+	stopped := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() { stopped <- err }()
+		defer recovered(&err)
+		err = g.stopper.Stop(accountID)
+	}()
+	select {
+	case err := <-stopped:
+		return err
+	case <-g.after(stopWithin):
+		return errors.New("it took too long")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // check decides whether the account may have the Signal account. It returns the

@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 
@@ -203,11 +205,14 @@ func TestFailureAfterPutDevice(t *testing.T) {
 				}
 				repair := r.failOn(t, c.event, c.table, c.condition)
 				d := device(t, old.ACI, 3, "new")
+				// Should the process die here, the clean-up needs the row.
+				r.onUnlink = func(Creds) { r.wantUnfinished(t, "a", d) }
 				r.wantState(t, r.pair(t, "a", d), StateFailed, CodeLinkFailed)
+				r.onUnlink = nil
 				r.wantNoBinding(t, "a")
 				r.wantPassword(t, d.ACI, "")
 				if reconnect {
-					r.wantUnlinked(t, d, old) // the old device's keys are gone
+					r.wantUnlinked(t, old, d) // the old one's credentials are only in memory
 				} else {
 					r.wantUnlinked(t, d)
 				}
@@ -238,6 +243,48 @@ func TestWhatAFailedPairingLeftIsRemovedLater(t *testing.T) {
 	r.settle(t)
 	r.wantNoBinding(t, "a")
 	r.wantPassword(t, d.ACI, "")
+}
+
+// The database did what it was asked, but its answer was lost.
+func TestWriteWhoseAnswerIsLost(t *testing.T) {
+	r := newRig(t)
+	old := device(t, uuid.New(), 2, "old")
+	r.linked(t, "a", old)
+	d := device(t, old.ACI, 3, "new")
+	g := r.newGuard("a", zerolog.Nop())
+	must(t, g.PutDevice(context.Background(), d))
+	g.written = false
+	r.fail(&attempt{accountID: "a", answered: func() {}}, g, errNoAnswer, zerolog.Nop())
+	g.release()
+	r.settle(t)
+	r.wantNoBinding(t, "a")
+	r.wantPassword(t, d.ACI, "")
+	r.wantUnlinked(t, d, old)
+}
+
+// As long as the new device may still be linked, its keys stay, for the clean-up
+// of the next start.
+func TestKeysStayUntilTheUnlinkIsSettled(t *testing.T) {
+	for name, failures := range map[string]int{"a later try succeeds": 4, "given up": 5} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.failOn(t, "INSERT", "signalmeow_pre_keys", "")
+			r.unlinkErrors = failures
+			d := device(t, uuid.New(), 2, "new")
+			r.start(t, "a")
+			r.scan(t, scan{device: d})
+			r.waitState(t, "a", StateFailed, CodeLinkFailed)
+			for range 4 {
+				waitFor(t, r.paused, "a pause")
+				r.wantUnfinished(t, "a", d)
+				send(t, r.tryAgain, time.Time{}, "another try")
+			}
+			r.settle(t)
+			r.wantNoBinding(t, "a")
+			r.wantPassword(t, d.ACI, "")
+			r.wantUnlinked(t, d, d, d, d, d)
+		})
+	}
 }
 
 func TestUnlinkFailureIsRetriedAndTold(t *testing.T) {
@@ -288,7 +335,7 @@ func TestUnlinkIsGivenUpAfter5Tries(t *testing.T) {
 func (r *rig) killed(t *testing.T, account string, password string) scan {
 	t.Helper()
 	d := scan{device: device(t, uuid.New(), 2, password)}
-	g := r.newGuard(account)
+	g := r.newGuard(account, zerolog.Nop())
 	must(t, g.PutDevice(context.Background(), d.device))
 	g.release()
 	return d
@@ -352,6 +399,28 @@ func TestCleanIncompleteGoesOnAfterAnError(t *testing.T) {
 		t.Error("no error")
 	}
 	r.wantNoBinding(t, "b")
+}
+
+func TestCleanIncompleteKeepsWhatItCannotRead(t *testing.T) {
+	r := newRig(t)
+	d := r.killed(t, "a", "new").device
+	r.exec(t, `ALTER TABLE signalmeow_device RENAME COLUMN password TO hidden`)
+	if err := r.CleanIncomplete(context.Background()); err == nil {
+		t.Error("no error")
+	}
+	r.exec(t, `ALTER TABLE signalmeow_device RENAME COLUMN hidden TO password`)
+	r.wantUnfinished(t, "a", d)
+	r.wantUnlinked(t)
+}
+
+func TestCleanIncompleteRemovesKeysThatCannotBeDecoded(t *testing.T) {
+	r := newRig(t)
+	d := r.killed(t, "a", "new").device
+	r.exec(t, `UPDATE signalmeow_device SET aci_identity_key_pair = ''`)
+	must(t, r.CleanIncomplete(context.Background()))
+	r.wantNoBinding(t, "a")
+	r.wantPassword(t, d.ACI, "")
+	r.wantUnlinked(t, d)
 }
 
 // Another process may still be running, with a pairing half way.
@@ -418,6 +487,77 @@ func TestLogTellsNoSecrets(t *testing.T) {
 			t.Errorf("the log has %q: %s", secret, logs)
 		}
 	}
+}
+
+func TestLogShortensIDsInErrors(t *testing.T) {
+	r := newRig(t)
+	d := device(t, uuid.New(), 2, "new")
+	r.start(t, "a")
+	r.scan(t, scan{device: d, broken: fmt.Errorf("account %s has no PNI identity set", d.ACI)})
+	r.settle(t)
+	logs := r.logs.String()
+	if !strings.Contains(logs, "account "+logid.Short(d.ACI.String())+" has no PNI") || strings.Contains(logs, d.ACI.String()) {
+		t.Errorf("log = %s", logs)
+	}
+}
+
+func TestEndedIsCalledOnce(t *testing.T) {
+	aci := uuid.New()
+	for name, c := range map[string]struct {
+		pairing     func(t *testing.T, r *rig)
+		state, code string
+	}{
+		"paired": {func(t *testing.T, r *rig) {
+			r.scan(t, scan{device: device(t, aci, 2, "new")})
+		}, StatePaired, ""},
+		"failed": {func(t *testing.T, r *rig) {
+			r.scan(t, scan{device: device(t, aci, 2, "new"), broken: errNoAnswer})
+		}, StateFailed, CodeLinkFailed},
+		"expired": {func(t *testing.T, r *rig) {
+			for range maxCodes {
+				send(t, r.codeOver, time.Time{}, "the wait for a code's end")
+			}
+		}, StateExpired, ""},
+		"cancelled": {func(_ *testing.T, r *rig) { r.Cancel("a") }, StateFailed, CodeCancelled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			calls := make(chan PairState, 10)
+			r.onEnded = func(accountID string, state PairState) {
+				ctx, cancel := context.WithTimeout(context.Background(), patience)
+				defer cancel()
+				if unlock, err := r.db.LockACI(ctx, aci); err != nil {
+					t.Errorf("the lock is still held: %v", err)
+				} else {
+					unlock()
+				}
+				if accountID != "a" || state != r.State("a") {
+					t.Errorf("ended(%s, %+v), want the final state of a", accountID, state)
+				}
+				calls <- state
+			}
+			r.start(t, "a")
+			c.pairing(t, r)
+			r.wantState(t, waitFor(t, calls, "the call"), c.state, c.code)
+			r.settle(t)
+			if len(calls) != 0 {
+				t.Error("called again")
+			}
+		})
+	}
+	t.Run("suspended", func(t *testing.T) {
+		r := newRig(t)
+		r.exec(t, `INSERT INTO suspended (account_id) VALUES ('a')`)
+		calls := make(chan PairState, 10)
+		r.onEnded = func(_ string, state PairState) { calls <- state }
+		r.start(t, "a")
+		r.wantState(t, waitFor(t, calls, "the call"), StateFailed, CodeSuspended)
+	})
+	t.Run("nil", func(t *testing.T) {
+		r := newRig(t)
+		r.Pairer.ended = nil
+		r.wantState(t, r.pair(t, "a", device(t, aci, 2, "new")), StatePaired, "")
+	})
 }
 
 func TestPairStateJSON(t *testing.T) {

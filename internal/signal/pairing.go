@@ -49,7 +49,9 @@ const (
 	stateKept = 10 * time.Minute
 	// finishWithin is how long the library may take after a scan. It has no limit
 	// of its own.
-	finishWithin    = 2 * time.Minute
+	finishWithin = 2 * time.Minute
+	// stopWithin is how long stopping the old client may take.
+	stopWithin      = 30 * time.Second
 	unlinkTimeout   = 10 * time.Second
 	databaseTimeout = 10 * time.Second
 )
@@ -83,8 +85,13 @@ type Control interface {
 	Exists(ctx context.Context, accountID string) (exists, known bool)
 }
 
-// Stopper stops the running Signal client of an account and waits until it no
-// longer uses its keys. Without one running it does nothing.
+// Stopper stops the running Signal client of an account.
+//
+// Stop must wait until the client no longer uses its keys, which are replaced
+// next, and return nil when none is running. It is called with the lock of the
+// Signal account held, so it must not take that lock (store.DB.LockACI). It must
+// return within 30 seconds: after that the pairing fails without it, and a later
+// one may call Stop again while the first call still runs.
 type Stopper interface {
 	Stop(accountID string) error
 }
@@ -96,6 +103,7 @@ type Pairer struct {
 	control    Control
 	stopper    Stopper
 	deviceName string
+	ended      func(accountID string, state PairState)
 	log        zerolog.Logger
 
 	// Replaced by tests.
@@ -124,9 +132,17 @@ type attempt struct {
 }
 
 // NewPairer returns a Pairer whose devices are shown on the phone as deviceName.
-func NewPairer(db *store.DB, control Control, stopper Stopper, deviceName string, log zerolog.Logger) *Pairer {
+//
+// ended, unless nil, is called once for every attempt, however it ended, in a
+// goroutine of its own: after the state is final and the lock of the Signal
+// account is free. When a failed pairing has to be undone that can be minutes
+// after the state was final.
+func NewPairer(
+	db *store.DB, control Control, stopper Stopper, deviceName string,
+	ended func(accountID string, state PairState), log zerolog.Logger,
+) *Pairer {
 	return &Pairer{
-		db: db, control: control, stopper: stopper, deviceName: deviceName, log: log,
+		db: db, control: control, stopper: stopper, deviceName: deviceName, ended: ended, log: log,
 		provision:     signalmeow.PerformProvisioning,
 		unlink:        Unlink,
 		now:           time.Now,
@@ -176,6 +192,7 @@ func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 	p.attempts[accountID] = a
 	if suspended {
 		p.endLocked(a, PairState{State: StateFailed, Code: CodeSuspended})
+		p.work.Go(func() { p.tell(a) })
 		cancel()
 		return a
 	}
@@ -243,7 +260,8 @@ func (p *Pairer) endLocked(a *attempt, s PairState) bool {
 func (p *Pairer) run(ctx context.Context, a *attempt) {
 	defer a.cancel()
 	log := p.log.With().Str("account", logid.Short(a.accountID)).Logger()
-	g := p.newGuard(a.accountID)
+	g := p.newGuard(a.accountID, log)
+	defer p.work.Go(func() { p.tell(a) }) // after the release
 	defer g.release()
 
 	device, err := p.link(ctx, a, g)
@@ -263,6 +281,17 @@ func (p *Pairer) run(ctx context.Context, a *attempt) {
 	if g.old != nil {
 		p.work.Go(func() { p.remove(*g.old, log) })
 	}
+}
+
+// tell calls the hook with the final state.
+func (p *Pairer) tell(a *attempt) {
+	if p.ended == nil {
+		return
+	}
+	p.mu.Lock()
+	state := a.state
+	p.mu.Unlock()
+	p.ended(a.accountID, state)
 }
 
 func (p *Pairer) markReady(ctx context.Context, accountID string) error {
@@ -344,37 +373,67 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 		}
 		return
 	}
-	log.Warn().Err(cause).Msg("Not paired")
+	log.Warn().Err(logid.Error(cause)).Msg("Not paired")
 	created := *g.linked
-	dropped := g.written
+	unlinkCreated := func() error { return p.tryUnlink(created) }
+	unlinkOld := sync.OnceFunc(func() {
+		if g.old != nil {
+			p.remove(*g.old, log)
+		}
+	})
+
+	// Credentials that are only in memory go first: if the process ends, nobody
+	// can unlink that device any more. Once the new keys are written those are the
+	// old device's. The new device's are in its row, which stays until the device
+	// is unlinked, for CleanIncomplete to find.
+	if g.written {
+		unlinkOld()
+	}
+	unlinkErr := unlinkCreated()
+	stored := g.written
+	if g.tried && !g.written {
+		// The write may have succeeded and only its answer been lost.
+		found, err := p.holds(created)
+		if found {
+			unlinkOld()
+		}
+		stored = found || err != nil
+	}
 	drop := func() error {
 		found, err := p.drop(created)
-		dropped = dropped || found
+		if found {
+			unlinkOld()
+		}
 		return err
 	}
 	var dropErr error
-	if g.tried {
+	if stored && unlinkErr == nil {
 		dropErr = drop()
 	}
-	unlinkErr := p.tryUnlink(created)
 	if unlinkErr != nil && ended.Code == CodeAlreadyConnected {
 		ended.Code = CodeAlreadyConnectedExtraDevice
 	}
 	p.end(a, ended)
 
+	// What failed is tried again. The new device's row, not ready, stays until its
+	// device is unlinked or that is given up, about 3 minutes at most; a process
+	// that starts meanwhile finishes the job with CleanIncomplete. The lock is held
+	// as long, so another scan of the same Signal account waits.
 	if unlinkErr != nil {
-		p.work.Go(func() {
-			if p.again(unlinkErr, "unlink a device", log, func() error { return p.tryUnlink(created) }) {
+		retry := func() {
+			if p.again(unlinkErr, "unlink a device", log, unlinkCreated) {
 				p.extraDeviceGone(a)
 			}
-		})
+		}
+		if !stored {
+			p.work.Go(retry)
+			return
+		}
+		retry()
+		dropErr = drop()
 	}
-	// The lock is held until this has succeeded or is given up.
 	if dropErr != nil {
 		p.again(dropErr, "remove what a failed pairing left", log, drop)
-	}
-	if g.old != nil && dropped { // its keys are gone
-		p.work.Go(func() { p.remove(*g.old, log) })
 	}
 }
 
@@ -422,7 +481,7 @@ func (e libraryError) Unwrap() error { return e.error }
 func describe(err error) string {
 	var library libraryError
 	if !errors.As(err, &library) {
-		return err.Error()
+		return logid.Error(err).Error()
 	}
 	var answer signalmeow.DeviceLinkError
 	if errors.As(err, &answer) {
@@ -430,7 +489,7 @@ func describe(err error) string {
 	}
 	var network net.Error
 	if errors.As(err, &network) {
-		return network.Error()
+		return logid.Error(network).Error()
 	}
 	for inner := library.error; inner != nil; inner = errors.Unwrap(inner) {
 		err = inner
@@ -438,11 +497,11 @@ func describe(err error) string {
 	return fmt.Sprintf("the library failed with a %T", err)
 }
 
-// remove unlinks a device, trying again if necessary.
+// remove unlinks a device. It tries once, and again in the background.
 func (p *Pairer) remove(creds Creds, log zerolog.Logger) {
 	try := func() error { return p.tryUnlink(creds) }
 	if err := try(); err != nil {
-		p.again(err, "unlink a device", log, try)
+		p.work.Go(func() { p.again(err, "unlink a device", log, try) })
 	}
 }
 
@@ -456,96 +515,12 @@ func (p *Pairer) tryUnlink(creds Creds) error {
 // whether it succeeded.
 func (p *Pairer) again(err error, what string, log zerolog.Logger, try func() error) bool {
 	for _, pause := range retryPauses {
-		log.Warn().Err(err).Msg("Could not " + what + ", trying again")
+		log.Warn().Err(logid.Error(err)).Msg("Could not " + what + ", trying again")
 		<-p.after(pause)
 		if err = try(); err == nil {
 			return true
 		}
 	}
-	log.Error().Err(err).Msg("Could not " + what + ", given up")
+	log.Error().Err(logid.Error(err)).Msg("Could not " + what + ", given up")
 	return false
-}
-
-// drop removes the device's keys and its binding, if these are the keys that are
-// stored, and says whether they were.
-func (p *Pairer) drop(creds Creds) (found bool, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
-	defer cancel()
-	stored, err := p.db.Signal().DeviceByACI(ctx, creds.ACI)
-	if err != nil {
-		return false, fmt.Errorf("read the device: %w", err)
-	}
-	if stored == nil || stored.Password != creds.Password {
-		return false, nil
-	}
-	return true, p.forget(ctx, creds.ACI)
-}
-
-// forget deletes the keys and the binding of a Signal account. The caller holds
-// its lock.
-func (p *Pairer) forget(ctx context.Context, aci uuid.UUID) error {
-	return p.db.Txn(ctx, func(ctx context.Context) error {
-		bound, err := p.db.ByACI(ctx, aci)
-		if err == nil {
-			err = p.db.Unbind(ctx, bound.AccountID)
-		}
-		if err != nil && !errors.Is(err, store.ErrNoBinding) {
-			return err
-		}
-		if err := p.db.Signal().DeleteDevice(ctx, &signalstore.DeviceData{ACI: aci}); err != nil {
-			return fmt.Errorf("delete the keys: %w", err)
-		}
-		return nil
-	})
-}
-
-// CleanIncomplete removes what pairings left that ended with the process: every
-// binding that is not ready, with its device and keys. Call it when the process
-// starts, before anything is connected. It goes on after an error and returns all
-// of them.
-func (p *Pairer) CleanIncomplete(ctx context.Context) error {
-	bindings, err := p.db.List(ctx)
-	if err != nil {
-		return err
-	}
-	var failed []error
-	for _, b := range bindings {
-		if b.ReadyAt == nil {
-			if err := p.clean(ctx, b.ACI); err != nil {
-				failed = append(failed, fmt.Errorf("clean up after a pairing: %w", err))
-			}
-		}
-	}
-	return errors.Join(failed...)
-}
-
-func (p *Pairer) clean(ctx context.Context, aci uuid.UUID) error {
-	log := p.log.With().Str("aci", logid.Short(aci.String())).Logger()
-	lockCtx, cancel := context.WithTimeout(ctx, p.cleanLockWait)
-	defer cancel()
-	unlock, err := p.db.LockACI(lockCtx, aci)
-	if err != nil {
-		if ctx.Err() == nil && lockCtx.Err() != nil {
-			log.Warn().Msg("Unfinished pairing left alone: another process holds it")
-			return nil
-		}
-		return err
-	}
-	defer unlock()
-	// It may have been finished, or removed, before the lock was free.
-	b, err := p.db.ByACI(ctx, aci)
-	if errors.Is(err, store.ErrNoBinding) || err == nil && b.ReadyAt != nil {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	stored, err := p.db.Signal().DeviceByACI(ctx, aci)
-	if err != nil {
-		log.Warn().Err(err).Msg("Device of an unfinished pairing not readable")
-	} else if stored != nil {
-		if err := p.tryUnlink(credsOf(&stored.DeviceData)); err != nil {
-			log.Error().Err(err).Msg("Device of an unfinished pairing not unlinked: it stays in the phone's list")
-		}
-	}
-	return p.forget(ctx, aci)
 }
