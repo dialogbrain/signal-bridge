@@ -120,11 +120,11 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 // After the time is over nothing begins any more, and what had begun is unknown.
 //
 // Without late, that is cut then. Otherwise it may go on for lateWithin more, because
-// cutting it is what would leave some of a group without the message, and late gets
-// what becomes of it, if that is certain.
+// cutting it is what would leave some of a group without the message. Then goesOn is
+// true, and late gets what becomes of it, which can still be unknown.
 func (m *Manager) try(
 	within time.Duration, do func(ctx context.Context, begin func() bool) (signal.Outcome, error), late func(store.SendResult),
-) store.SendResult {
+) (r store.SendResult, goesOn bool) {
 	const begun, over = 1, 2
 	var stage atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
@@ -138,12 +138,12 @@ func (m *Manager) try(
 	}()
 	select {
 	case r := <-result:
-		return r
+		return r, false
 	case <-m.After(within):
 	}
 	if stage.CompareAndSwap(0, over) {
 		cancel()
-		return store.SendResult{State: store.SendFailed, Error: SendTimeout}
+		return store.SendResult{State: store.SendFailed, Error: SendTimeout}, false
 	}
 	if late == nil {
 		cancel()
@@ -156,12 +156,10 @@ func (m *Manager) try(
 				cancel()
 				r = <-result // the library may have an answer all the same
 			}
-			if r.State != store.SendUnknown {
-				late(r)
-			}
+			late(r)
 		}()
 	}
-	return store.SendResult{State: store.SendUnknown, Error: SendTimeout}
+	return store.SendResult{State: store.SendUnknown, Error: SendTimeout}, late != nil
 }
 
 // guarded makes a panic an error: it would end the process, for all accounts.

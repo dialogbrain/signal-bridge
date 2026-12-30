@@ -155,8 +155,9 @@ type Manager struct {
 	// working ends at the beginning of Shutdown, and with it the fetching of files.
 	working context.Context
 	endWork context.CancelFunc
-	// missing is guarded by mu.
+	// missing and sent are guarded by mu. sent counts the sends by their final outcome.
 	missing map[chatOf]noSuchRevision
+	sent    map[string]uint64
 
 	// unlinkFailed is used by the reaper's goroutine only.
 	unlinkFailed map[string]unlinkFailure
@@ -179,7 +180,9 @@ type account struct {
 	users int // operations that hold op or wait for it
 	// wanted: the account should be connected. It stays true when only a pairing
 	// has stopped the client.
-	wanted    bool
+	wanted bool
+	// off: Disconnect was called, and nobody has asked for a connection since.
+	off       bool
 	run       *run // the last one, nil when it has ended
 	lastError *LastError
 }
@@ -203,6 +206,7 @@ func New(deps Deps) *Manager {
 		accounts:     make(map[string]*account),
 		over:         make(chan struct{}),
 		missing:      make(map[chatOf]noSuchRevision),
+		sent:         make(map[string]uint64),
 		unlinkFailed: make(map[string]unlinkFailure),
 		rebind:       deps.DB.Rebind,
 	}
@@ -279,7 +283,7 @@ func (m *Manager) operationEnded() {
 // Manager.mu.
 func (m *Manager) tidy(accountID string) {
 	a := m.accounts[accountID]
-	if a != nil && a.users == 0 && a.run == nil && !a.wanted && a.lastError == nil {
+	if a != nil && a.users == 0 && a.run == nil && !a.wanted && !a.off && a.lastError == nil {
 		delete(m.accounts, accountID)
 	}
 }
@@ -290,7 +294,7 @@ func (m *Manager) forget(accountID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a := m.accounts[accountID]
-	a.wanted, a.lastError = false, nil
+	a.wanted, a.off, a.lastError = false, false, nil
 }
 
 // lockACI takes the lock of a Signal account, or fails with ErrBusy when that takes too
@@ -453,11 +457,15 @@ func (m *Manager) Disconnect(accountID string) error {
 		return err
 	}
 	defer end()
+	m.mu.Lock()
+	m.accounts[accountID].off = true
+	m.mu.Unlock()
 	if err := m.disconnect(accountID); err != nil {
 		return err
 	}
 	// Whether the database can be asked makes no difference to a client that has stopped.
 	if _, err := m.binding(context.Background(), accountID); errors.Is(err, ErrUnknownAccount) {
+		m.forget(accountID)
 		return err
 	}
 	return nil

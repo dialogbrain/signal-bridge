@@ -236,7 +236,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	defer end(nil)
 	server := newServer(api.New(api.Deps{
 		Token: cfg.Token, Pairings: b.pairer, Accounts: b.manager, Lookups: b.manager, Sends: b.manager, Media: b.manager,
-		History: b.manager, Process: b, LibraryVersion: version.Library(), Log: log,
+		History: b.manager, Process: b, Metrics: b.manager, LibraryVersion: version.Library(), Log: log,
 	}))
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 

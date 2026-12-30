@@ -2,6 +2,8 @@ package logid
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"testing"
 )
 
@@ -31,5 +33,20 @@ func TestError(t *testing.T) {
 	}
 	if Error(nil) != nil {
 		t.Error("no error became one")
+	}
+}
+
+func TestTypes(t *testing.T) {
+	inner := errors.New("secret")
+	for want, err := range map[string]error{
+		"":                                      nil,
+		"*errors.errorString":                   inner,
+		"*fmt.wrapError > *errors.errorString":  fmt.Errorf("a: %w", inner),
+		"*fmt.wrapErrors > *errors.errorString": fmt.Errorf("%w: %w", os.ErrClosed, inner),
+		"*errors.joinError > *fs.PathError > *errors.errorString": errors.Join(inner, &os.PathError{Op: "secret", Err: inner}),
+	} {
+		if got := Types(err); got != want {
+			t.Errorf("Types(%v) = %q, want %q", err, got, want)
+		}
 	}
 }

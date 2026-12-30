@@ -78,7 +78,7 @@ func newRig() *rig {
 	}
 	r.Handler = New(Deps{
 		Token: token, Pairings: r.known, Accounts: accounts{r.known}, Lookups: r.known, Sends: r.sends, Media: r.media,
-		History: r.history, Process: r.known, LibraryVersion: "v1.2.3", Log: zerolog.New(r.logs),
+		History: r.history, Process: r.known, Metrics: r.known, LibraryVersion: "v1.2.3", Log: zerolog.New(r.logs),
 	})
 	return r
 }
@@ -151,6 +151,7 @@ func TestEveryRouteNeedsTheToken(t *testing.T) {
 		"GET /accounts/{id}/sends/{timestamp}",
 		"GET /accounts/{id}/state",
 		"GET /health",
+		"GET /metrics",
 		"POST /accounts/{id}/confirm",
 		"POST /accounts/{id}/connect",
 		"POST /accounts/{id}/delete",
@@ -277,6 +278,23 @@ func TestErrors(t *testing.T) {
 	wantError(t, r.ask("POST", "/accounts/a/send", `{}`), 500, "internal")
 	if strings.Contains(r.logs.String(), "secret") {
 		t.Errorf("log = %s", r.logs)
+	}
+}
+
+// The text of an unexpected error can have ids in it, so the log gets its type.
+func TestLogOfAnInternalError(t *testing.T) {
+	r := newRig()
+	r.sends.err = fmt.Errorf("secret: %w", fmt.Errorf("%w: %w", errors.New("secret"), &os.PathError{Op: "secret", Err: os.ErrInvalid}))
+	wantError(t, r.ask("POST", "/accounts/a/send", `{}`), 500, "internal")
+	if log := r.logs.String(); !strings.Contains(log, `"error":"*fmt.wrapError > *fmt.wrapErrors > *fs.PathError > *errors.errorString"`) ||
+		strings.Contains(log, "secret") {
+		t.Errorf("log = %s, want the types of the error", log)
+	}
+	r = newRig()
+	r.sends.err = session.ErrUnknownAccount
+	r.ask("POST", "/accounts/a/send", `{}`)
+	if log := r.logs.String(); strings.Contains(log, "error") {
+		t.Errorf("log = %s, want no error for what is told to the caller", log)
 	}
 }
 

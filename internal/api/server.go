@@ -23,6 +23,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/session"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
 )
@@ -40,6 +41,7 @@ type Deps struct {
 	Media    Media
 	History  History
 	Process  Process
+	Metrics  Metrics
 	// LibraryVersion is that of the Signal library.
 	LibraryVersion string
 	Log            zerolog.Logger
@@ -69,6 +71,7 @@ func New(deps Deps) http.Handler {
 	s.sendRoutes()
 	s.mediaRoutes()
 	s.historyRoutes()
+	s.route("GET /metrics", s.serveMetrics)
 	return s
 }
 
@@ -116,8 +119,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(seen, errors.New("panic"))
 			}
 		}
+		event := s.Log.Info()
+		if seen.internal != nil {
+			event = s.Log.Error().Str("error", logid.Types(seen.internal))
+		}
 		// The pattern, because a path has ids in it.
-		s.Log.Info().Str("method", methodOf(r)).Str("route", cmp.Or(r.Pattern, "none")).
+		event.Str("method", methodOf(r)).Str("route", cmp.Or(r.Pattern, "none")).
 			Int("status", seen.status).Dur("duration", time.Since(began)).Msg("Request")
 	}()
 	if r.URL.Path != "/live" && !s.allowed(r) {
@@ -143,10 +150,12 @@ func (s *server) allowed(r *http.Request) bool {
 	return subtle.ConstantTimeCompare(got[:], want[:]) == 1 && strings.EqualFold(scheme, "Bearer") && s.Token != ""
 }
 
-// statusWriter remembers the status of an answer.
+// statusWriter remembers the status of an answer, for the log.
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	// internal is the error that was told as "internal".
+	internal error
 }
 
 func (w *statusWriter) WriteHeader(status int) {
@@ -273,6 +282,9 @@ func fail(w http.ResponseWriter, err error) {
 	e := known(err)
 	if e == nil {
 		e = &refusal{http.StatusInternalServerError, "internal", "the bridge has failed"}
+		if seen, ok := w.(*statusWriter); ok {
+			seen.internal = err
+		}
 	}
 	var limited *signal.RateLimited
 	retryAfter := 0 // when Signal has not told

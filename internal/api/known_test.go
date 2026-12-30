@@ -28,6 +28,7 @@ type fakeKnown struct {
 	health      session.Health
 	healthErr   error
 	process     ProcessHealth
+	metrics     session.Metrics
 	contact     signal.Contact
 	group       signal.Group
 }
@@ -66,6 +67,11 @@ func (f *fakeKnown) Group(ctx context.Context, id, gid string) (*signal.Group, e
 func (f *fakeKnown) Health(ctx context.Context) ProcessHealth {
 	_ = f.call(ctx, "process")
 	return f.process
+}
+
+func (f *fakeKnown) Metrics(ctx context.Context) session.Metrics {
+	_ = f.call(ctx, "metrics")
+	return f.metrics
 }
 
 type accounts struct{ f *fakeKnown }

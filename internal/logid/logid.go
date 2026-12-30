@@ -3,7 +3,9 @@ package logid
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 )
 
 const kept = 6
@@ -25,6 +27,25 @@ func Error(err error) error {
 		return nil
 	}
 	return errors.New(Text(err.Error()))
+}
+
+// Types tells the Go types of err and of what it wraps, and nothing of its text, which can
+// have anything in it. Of several wrapped errors it follows the last, by custom the cause.
+func Types(err error) string {
+	var types []string
+	for err != nil {
+		types = append(types, fmt.Sprintf("%T", err))
+		if several, ok := err.(interface{ Unwrap() []error }); ok {
+			all := several.Unwrap()
+			err = nil
+			if len(all) > 0 {
+				err = all[len(all)-1]
+			}
+			continue
+		}
+		err = errors.Unwrap(err)
+	}
+	return strings.Join(types, " > ")
 }
 
 // Text returns text with every UUID in it shortened like Short does.

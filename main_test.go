@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -300,6 +301,50 @@ func TestRoutesOfTheAccounts(t *testing.T) {
 	}
 }
 
+// The whole way, with accounts and events whose ids would be seen in the answer.
+func TestMetricsCarryNoIds(t *testing.T) {
+	db, database := store.TestDBAddress(t)
+	i := start(t, database)
+	i.waitLog(t, "Started")
+	ctx := context.Background()
+	var secrets []string
+	for _, state := range []string{"suspended", "loggedout", "notready"} {
+		id, aci := "some-account-"+state, uuid.New()
+		secrets = append(secrets, aci.String(), aci.String()[30:])
+		_, err := db.Append(ctx, store.Event{
+			AccountID: id, DedupKey: "some-key", Kind: "message", Data: map[string]any{"message_ref": "signal:some-ref", "number": "+10000000001"},
+		})
+		if err := errors.Join(err, db.Bind(ctx, store.Binding{AccountID: id, ACI: aci, DeviceID: 2}), db.Confirm(ctx, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(db.Suspend(ctx, "some-account-suspended", "some-reason"), db.MarkReady(ctx, "some-account-loggedout"),
+		db.MarkLoggedOut(ctx, "some-account-loggedout")); err != nil {
+		t.Fatal(err)
+	}
+	body := i.ask(t, "t", "GET", "/metrics", "")
+	for _, want := range []string{
+		`signal_bridge_database_up 1`, `signal_bridge_accounts{state="suspended"} 1`, `signal_bridge_accounts{state="logged_out"} 1`,
+		`signal_bridge_accounts{state="not_ready"} 1`, `signal_bridge_accounts{state="connected"} 0`, `signal_bridge_outbox_parked 0`,
+	} {
+		if !strings.Contains(body, want+"\n") {
+			t.Errorf("metrics = %s\nwant %s", body, want)
+		}
+	}
+	for _, secret := range append(secrets, "some-", "0000001") {
+		if strings.Contains(body, secret) {
+			t.Errorf("metrics = %s, which have %s in them", body, secret)
+		}
+	}
+	// Nor can anything else get into a label.
+	labels := regexp.MustCompile(`^signal_bridge_[a-z_]+(\{state="(connected|disconnected|off|suspended|logged_out|not_ready|sent|failed|unknown|in_progress)"\})? \S+$`)
+	for line := range strings.Lines(body) {
+		if line = strings.TrimSuffix(line, "\n"); !strings.HasPrefix(line, "# ") && !labels.MatchString(line) {
+			t.Errorf("line = %s", line)
+		}
+	}
+}
+
 func TestHealthOfTheProcess(t *testing.T) {
 	db := store.TestDB(t)
 	b := &bridge{db: db, lockLost: make(chan struct{})}
@@ -505,20 +550,25 @@ func TestTimes(t *testing.T) {
 	}
 }
 
-// The build files name the libsignal release themselves (it keys their caches);
-// it must be the one the Go bindings were generated for.
-func TestBuildFilesPinTheLibsignalOfTheBindings(t *testing.T) {
-	for file, line := range map[string]string{
-		"Dockerfile":                 "ARG LIBSIGNAL_VERSION=" + libsignalgo.Version,
-		".github/workflows/test.yml": "LIBSIGNAL_VERSION: " + libsignalgo.Version,
-	} {
-		content, err := os.ReadFile(file)
-		if err != nil {
-			t.Error(err)
-			continue
-		}
-		if !strings.Contains(string(content), line+"\n") {
-			t.Errorf("%s does not contain the line %q", file, line)
+// The Dockerfile names the libsignal release itself, for the workflow too; it must be the one
+// the Go bindings were generated for. And its Go must be able to build go.mod: the image does
+// not fetch a newer one.
+func TestDockerfileFitsTheLibrary(t *testing.T) {
+	dockerfile, err := os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := regexp.MustCompile(`(?m)^go (\S+)$`).FindSubmatch(mod)
+	if version == nil {
+		t.Fatal("go.mod names no version of Go")
+	}
+	for _, line := range []string{"\nARG LIBSIGNAL_VERSION=" + libsignalgo.Version + "\n", "\nFROM golang:" + string(version[1]) + "-"} {
+		if !strings.Contains(string(dockerfile), line) {
+			t.Errorf("the Dockerfile does not contain %q", line)
 		}
 	}
 }

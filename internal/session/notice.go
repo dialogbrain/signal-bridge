@@ -76,7 +76,7 @@ func (m *Manager) notice(ctx context.Context, accountID string, do func(
 		if err != nil {
 			return SendResult{}, err
 		}
-		r := m.try(noticeWithin, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
+		r, _ := m.try(noticeWithin, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
 			c, connected := m.connectedClient(accountID)
 			if !connected {
 				return signal.Outcome{}, ErrNotConnected

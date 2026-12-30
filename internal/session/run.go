@@ -59,7 +59,7 @@ func (m *Manager) startRun(accountID string) (*run, error) {
 		return nil, ErrShutdown
 	}
 	a := m.accounts[accountID]
-	a.wanted = true
+	a.wanted, a.off = true, false
 	if a.run != nil && a.run.ctx.Err() == nil {
 		if !a.run.connected {
 			select {

@@ -147,6 +147,7 @@ is any id the caller gives the account, percent-encoded like everything in a pat
 |---|---|
 | `GET /live` | `{"ok":true}`, for as long as the process runs |
 | `GET /health` | `{"ok":true,"database":true,"process_lock":"held","library_version":"v0.2612.0"}` |
+| `GET /metrics` | numbers for Prometheus, see [Metrics](#metrics) |
 | `POST /accounts/{id}/pair` | `{"state":"pending","qr":"sgnl://linkdevice?...","expires_at":"2025-01-01T00:00:45Z"}` |
 | `GET /accounts/{id}/pair` | `{"state":"paired","aci":"<aci>","number":"+10000000001","history_offered":true}` |
 | `DELETE /accounts/{id}/pair` | `{"state":"failed","code":"cancelled"}` |
@@ -256,6 +257,42 @@ when there is none, and `number` when it is not known.
 | 409 `not_connected`, `suspended`, `logged_out`, `not_ready` | |
 | 429 `rate_limited` | with `retry_after` in seconds in the error, and in the header `Retry-After`, when Signal has told |
 | 502 `lookup_failed`, 504 `timeout` | Signal has failed, or not answered in time |
+
+## Metrics
+
+`GET /metrics` answers in the text format of Prometheus, within 5 seconds, and needs the token
+too. There is no id, name or number of any account in it.
+
+| Metric | |
+|---|---|
+| `signal_bridge_accounts{state}` | how many linked accounts are `connected`, `disconnected` (should be connected and are not, or not yet after a start), `off` (by `disconnect`), `suspended`, `logged_out` or `not_ready` (the link is being made or undone) |
+| `signal_bridge_outbox_oldest_seconds` | the age of the oldest event that waits to be delivered, 0 if there is none |
+| `signal_bridge_outbox_parked` | the events set aside: the receiver refused them for good, or their account is gone (these are removed after 7 days) |
+| `signal_bridge_sends_total{state}` | a counter of what was sent, by what became of it: `sent`, `failed`, `unknown` or `in_progress` |
+| `signal_bridge_library_age_days` | the days since the release of the Signal library in use. `+Inf` when that is not known |
+| `signal_bridge_database_up` | 1, or 0 when the database has not answered in time |
+
+- Every `state` is always there, with 0 too. Only while `signal_bridge_database_up` is 0 are the
+  numbers left out that only the database knows: `suspended`, `logged_out`, `not_ready` and those
+  of the outbox.
+- The oldest event is one that may be delivered. Left out are the events that wait on purpose:
+  those of an account that is not confirmed yet, and of a suspended one that has no link. The
+  events of a suspended account with a link are delivered, so they count.
+- A message, edit, deletion or reaction counts once its outcome is final. One that is `unknown`
+  because of a `timeout` counts when it is settled, or two minutes later. `in_progress` is
+  never final and stays 0. A request that is only answered with what is known does not count
+  again, but one that sends again after `failed` or `unknown` does. A request that ends with an
+  error does not count, nor do `read` and `typing`.
+- The counter starts from 0 with the process, as Prometheus expects. What an earlier process was
+  sending when it ended counts as `unknown` in the next one.
+
+What is worth an alert, each when it lasts for 10 minutes:
+
+    signal_bridge_library_age_days > 45
+    signal_bridge_database_up == 0
+    signal_bridge_outbox_oldest_seconds > 600
+    sum(signal_bridge_accounts{state="disconnected"})
+      / sum(signal_bridge_accounts{state=~"connected|disconnected"}) > 0.2
 
 ## Sending
 

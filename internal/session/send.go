@@ -179,11 +179,24 @@ func (m *Manager) send(accountID string, msg *outgoing, place *place) (answer Se
 	if len(msg.Files) > 0 {
 		within = filesWithin
 	}
-	late := func(r store.SendResult) { settle(r) }
+	late := func(r store.SendResult) {
+		if r.State != store.SendUnknown { // which it is already
+			r = settle(r)
+		}
+		m.countSends(r.State, 1)
+	}
+	// Of one that goes on late is told.
+	end := func(r store.SendResult, goesOn bool) store.SendResult {
+		r = settle(r)
+		if !goesOn {
+			m.countSends(r.State, 1)
+		}
+		return r
+	}
 	now := func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
 		return m.sendNow(ctx, accountID, b.ACI, msg, begin)
 	}
-	r := m.try(within, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
+	r, goesOn := m.try(within, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
 		select {
 		case <-place.turn:
 			return now(ctx, begin)
@@ -198,20 +211,20 @@ func (m *Manager) send(accountID string, msg *outgoing, place *place) (answer Se
 	}, late)
 	if r.State == store.SendRunning {
 		return resultOf(r, b.ACI, msg.Kind, msg.Timestamp), func() {
-			r := store.SendResult{State: store.SendFailed, Error: SendTimeout}
+			r, goesOn := store.SendResult{State: store.SendFailed, Error: SendTimeout}, false
 			select {
 			case <-place.turn:
-				r = m.try(within, now, late)
+				r, goesOn = m.try(within, now, late)
 			case <-m.After(queuedWithin - startWithin):
 			case <-m.working.Done():
 				r.Error = SendInterrupted
 			}
 			place.leave()
-			settle(r)
+			end(r, goesOn)
 		}, nil
 	}
 	place.leave()
-	return resultOf(settle(r), b.ACI, msg.Kind, msg.Timestamp), nil, nil
+	return resultOf(end(r, goesOn), b.ACI, msg.Kind, msg.Timestamp), nil, nil
 }
 
 // linked returns the account's binding, ErrUnknownAccount or an ErrStorage.
@@ -449,6 +462,7 @@ func (m *Manager) interruptSends(ctx context.Context) error {
 		cancel()
 		if err == nil {
 			if n > 0 {
+				m.countSends(store.SendUnknown, uint64(n))
 				m.Log.Warn().Int64("sends", n).Msg("Sends were interrupted by the end of the process before")
 			}
 			return nil
