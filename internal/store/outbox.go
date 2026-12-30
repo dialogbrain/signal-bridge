@@ -110,9 +110,10 @@ func appendLockKey(accountID string) int64 {
 }
 
 // refusesTheRow says whether Postgres failed because of the values it was given:
-// SQLSTATE class 22 (data exception), or 54001, nested too deep. The rest of class
-// 54 is not about the values: 54000 is also the answer to every write when the
-// database has run out of transaction ids.
+// SQLSTATE class 22 (data exception), or 54001, nested too deep. 54000 is
+// ambiguous, a value over some limit or a database that has run out of
+// transaction ids and refuses every write, so it counts as an outage. The rest of
+// class 54 is about the statement.
 func refusesTheRow(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) &&
