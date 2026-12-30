@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +18,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
+	"github.com/dialogbrain/signal-bridge/internal/api"
 	"github.com/dialogbrain/signal-bridge/internal/control"
 	"github.com/dialogbrain/signal-bridge/internal/deliver"
 	"github.com/dialogbrain/signal-bridge/internal/logid"
@@ -86,15 +86,6 @@ func loadConfig(getenv func(string) string) (config, error) {
 	return cfg, nil
 }
 
-func routes() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true}`)
-	})
-	return mux
-}
-
 // bridge is everything that works in the background.
 type bridge struct {
 	pairer  *signal.Pairer
@@ -158,7 +149,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
 	ctx, end := context.WithCancelCause(asked)
 	defer end(nil)
-	server := &http.Server{Handler: routes(), ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Log: log}), ReadHeaderTimeout: 10 * time.Second}
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
 	var lock *store.ProcessLock // set when working has ended

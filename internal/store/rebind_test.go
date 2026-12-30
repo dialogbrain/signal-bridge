@@ -25,7 +25,8 @@ func addData(t *testing.T, ctx context.Context, d *DB, account, key string) {
 	mustExec(t, ctx, d, `
 		WITH b AS (INSERT INTO history_batches (account_id, sync_type) VALUES ($1, $2) RETURNING batch_id)
 		INSERT INTO history_events (batch_id, payload) SELECT batch_id, '{}' FROM b`, account, key)
-	mustExec(t, ctx, d, `INSERT INTO sends (account_id, chat, ts, state) VALUES ($1, $2, 1, 'sent')`, account, key)
+	mustExec(t, ctx, d, `INSERT INTO sends (account_id, chat, kind, ts, content, attempt, state)
+		VALUES ($1, $2, 'message', 1, '', gen_random_uuid(), 'sent')`, account, key)
 	mustExec(t, ctx, d, `INSERT INTO chats (account_id, chat) VALUES ($1, $2)`, account, key)
 }
 
@@ -137,7 +138,9 @@ func TestRebindSendsConflict(t *testing.T) {
 	d := TestDB(t)
 	mustBind(t, d, "from", uuid.New())
 	add := func(account string, ts int, state string) {
-		mustExec(t, ctx, d, `INSERT INTO sends (account_id, chat, ts, state, error) VALUES ($1, 'c', $2, $3, $1)`,
+		mustExec(t, ctx, d, `
+			INSERT INTO sends (account_id, chat, kind, ts, content, attempt, state, error)
+			VALUES ($1, 'c', 'message', $2, '', gen_random_uuid(), $3, $1)`,
 			account, ts, state)
 	}
 	add("to", 1, "failed")
@@ -146,13 +149,15 @@ func TestRebindSendsConflict(t *testing.T) {
 	add("from", 2, "unknown")
 	add("to", 3, "unknown")
 	add("from", 3, "failed")
+	add("to", 4, "failed")
+	add("from", 4, "unknown")
 
 	if err := d.Rebind(ctx, "from", "to"); err != nil {
 		t.Fatalf("Rebind: %v", err)
 	}
 	got := queryStrings(t, d,
 		`SELECT account_id || ' ' || ts || ' ' || state || ' of ' || error FROM sends ORDER BY ts`)
-	want := []string{"to 1 sent of from", "to 2 sent of to", "to 3 unknown of to"}
+	want := []string{"to 1 sent of from", "to 2 sent of to", "to 3 unknown of to", "to 4 unknown of from"}
 	if !slices.Equal(got, want) {
 		t.Errorf("sends = %v, want %v", got, want)
 	}
@@ -365,8 +370,9 @@ func TestRebindWaitsForRunningWriters(t *testing.T) {
 	ctx := context.Background()
 	for name, insert := range map[string]string{
 		"outbox": `INSERT INTO outbox (account_id, dedup_key) VALUES ('from', 'late')`,
-		"sends":  `INSERT INTO sends (account_id, chat, ts, state) VALUES ('from', 'late', 1, 'sent')`,
-		"chats":  `INSERT INTO chats (account_id, chat) VALUES ('from', 'late')`,
+		"sends": `INSERT INTO sends (account_id, chat, kind, ts, content, attempt, state)
+			VALUES ('from', 'late', 'message', 1, '', gen_random_uuid(), 'sent')`,
+		"chats": `INSERT INTO chats (account_id, chat) VALUES ('from', 'late')`,
 		"history_batches": `INSERT INTO history_batches (account_id, sync_type)
 			VALUES ('from', 'late')`,
 	} {

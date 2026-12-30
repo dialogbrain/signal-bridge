@@ -72,6 +72,9 @@ func (m *Manager) reap(ctx context.Context) {
 	if err := m.Sender.Prune(ctx); err != nil {
 		m.Log.Error().Err(logid.Error(err)).Msg("Old events are not removed")
 	}
+	if _, err := m.DB.PruneSends(ctx); err != nil {
+		m.Log.Error().Err(logid.Error(err)).Msg("Old sends are not removed")
+	}
 }
 
 // listAll returns every binding, and every account that has waiting events.

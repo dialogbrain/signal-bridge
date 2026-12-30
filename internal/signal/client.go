@@ -26,9 +26,17 @@ var (
 	// ErrBadHistory: the history the phone has sent cannot be read. It is given up,
 	// and there is none from now on.
 	ErrBadHistory = errors.New("the history of the phone cannot be read")
-	// ErrStopped: the client is stopping, or has stopped or ended. A send that was running may
-	// have reached somebody.
+	// ErrStopped: the client is stopping, or has stopped or ended, and the call was not
+	// begun.
 	ErrStopped = errors.New("the Signal client has stopped")
+	// ErrCutOff is an ErrStopped, of a call that was running. A send may have reached
+	// somebody.
+	ErrCutOff = fmt.Errorf("%w while the call was running", ErrStopped)
+	// ErrRefused: Signal does not take the message, and has taken it for nobody.
+	ErrRefused = errors.New("Signal has refused the message")
+	// ErrOldGroup: Signal's server has no revision of the group that is as new as the
+	// one asked for. Whoever told of that revision was wrong.
+	ErrOldGroup = errors.New("Signal's server has an older revision of the group")
 	// ErrRateLimited is what every RateLimited is.
 	ErrRateLimited = errors.New("Signal wants fewer requests")
 )
@@ -37,6 +45,9 @@ var (
 type RateLimited struct {
 	// RetryAfter is how long to wait, 0 when Signal has not told.
 	RetryAfter time.Duration
+	// Challenge: waiting may not be enough, because Signal wants a person to prove on
+	// the phone to be one.
+	Challenge bool
 }
 
 func (e *RateLimited) Error() string {
@@ -77,9 +88,13 @@ type Client interface {
 	// Send sends to the chat of a reference: see Chat. It fails when Signal has taken
 	// the message for nobody. A message to the account itself, or to a group without
 	// other members, has nobody to reach: its Outcome is zero.
+	//
+	// ErrStopped (but not ErrCutOff), ErrRefused, a RateLimited and
+	// signalmeow.ErrUnregisteredUser say that nobody has got the message. After any
+	// other error somebody may have.
 	Send(ctx context.Context, chat string, c *signalpb.Content) (Outcome, error)
-	// Group returns a group, by its bare id, at minRevision or later. A Send that
-	// follows goes to the members returned here.
+	// Group returns a group, by its bare id, at minRevision or later, or fails with
+	// ErrOldGroup. A Send that follows goes to the members returned here.
 	Group(ctx context.Context, gid string, minRevision uint32) (*Group, error)
 	Contact(ctx context.Context, aci uuid.UUID) (*Contact, error)
 	// Resolve finds the chat of a phone number. It fails with ErrBadNumber,
@@ -149,6 +164,13 @@ type Group struct {
 	Revision uint32
 	Title    string
 	Members  []uuid.UUID
+	Admins   []uuid.UUID // those of the members who are
+	// Timer is after how many seconds a message disappears, 0 for never.
+	Timer uint32
+	// AdminsOnly: nobody else may write.
+	AdminsOnly bool
+	// Ended: an admin has ended the group for good, and nobody may write.
+	Ended bool
 }
 
 // Contact is what is known of a person. What is not known is empty.

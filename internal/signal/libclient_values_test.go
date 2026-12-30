@@ -3,7 +3,9 @@ package signal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +18,8 @@ import (
 )
 
 func TestOutcomes(t *testing.T) {
-	limited := signalmeow.ErrRateLimited
+	limited := fmt.Errorf("%w (send returned 429)", signalmeow.ErrRateLimited)
+	groupLimited := fmt.Errorf("%w (multi-recipient send returned 429)", signalmeow.ErrRateLimited)
 	group := func(delivered, missed int) *signalmeow.GroupMessageSendResult {
 		return &signalmeow.GroupMessageSendResult{
 			SuccessfullySentTo: make([]signalmeow.SuccessfulSendResult, delivered),
@@ -40,10 +43,54 @@ func TestOutcomes(t *testing.T) {
 		"group of me alone":  {func() (Outcome, error) { return groupOutcome(group(0, 0), nil) }, Outcome{}, nil},
 		"nobody in a group":  {func() (Outcome, error) { return groupOutcome(group(0, 2), nil) }, Outcome{}, errNoAnswer},
 		"group send failed":  {func() (Outcome, error) { return groupOutcome(nil, errNoAnswer) }, Outcome{}, errNoAnswer},
-		"group send limited": {func() (Outcome, error) { return groupOutcome(nil, limited) }, Outcome{}, ErrRateLimited},
+		"group send limited": {func() (Outcome, error) { return groupOutcome(nil, groupLimited) }, Outcome{}, ErrRateLimited},
 	} {
 		if got, err := c.outcome(); got != c.want || !errors.Is(err, c.err) || (err == nil) != (c.err == nil) {
 			t.Errorf("%s: %+v, %v, want %+v, %v", name, got, err, c.want, c.err)
+		}
+	}
+}
+
+// What is not certain must not look like a refusal: the caller would send it again.
+func TestSendErrors(t *testing.T) {
+	limited, gone := signalmeow.ErrRateLimited, signalmeow.ErrUnregisteredUser
+	for name, c := range map[string]struct {
+		err     error
+		certain error // nil when somebody may have got it
+		want    RateLimited
+	}{
+		"rate limit":            {fmt.Errorf("%w (send returned 429)", limited), ErrRateLimited, RateLimited{}},
+		"too large":             {fmt.Errorf("%w (send returned 413)", limited), ErrRateLimited, RateLimited{}},
+		"rate limit of a group": {fmt.Errorf("%w (multi-recipient send returned 429)", limited), ErrRateLimited, RateLimited{}},
+		"challenge": {
+			fmt.Errorf("%w (send returned 428, retry after 86400s)", limited), ErrRateLimited,
+			RateLimited{RetryAfter: 24 * time.Hour, Challenge: true},
+		},
+		"challenge of a group": {
+			fmt.Errorf("%w (multi-recipient send returned 428)", limited), ErrRateLimited, RateLimited{Challenge: true},
+		},
+		"refused":            {errors.New("unexpected status code while sending: 403"), ErrRefused, RateLimited{}},
+		"refused of a group": {errors.New("unexpected status code 422 in multi-recipient send"), ErrRefused, RateLimited{}},
+		"server error":       {errors.New("unexpected status code while sending: 508"), nil, RateLimited{}},
+		"no answer":          {errors.New("retried 3 times, giving up"), nil, RateLimited{}},
+		"unregistered":       {fmt.Errorf("%w (send returned 404)", gone), gone, RateLimited{}},
+		"all unregistered":   {fmt.Errorf("failed to send to any group members: %w", fmt.Errorf("%w (cached)", gone)), gone, RateLimited{}},
+		"one of a group is limited": {
+			fmt.Errorf("failed to send to any group members: %w", fmt.Errorf("%w (send returned 429)", limited)), nil, RateLimited{},
+		},
+		"one of a group is refused": {
+			fmt.Errorf("failed to send to any group members: %w", errors.New("unexpected status code while sending: 403")), nil, RateLimited{},
+		},
+	} {
+		err := sendError(c.err)
+		for _, is := range []error{ErrRateLimited, limited, ErrRefused, gone, ErrStopped} {
+			if want := is == c.certain; errors.Is(err, is) != want {
+				t.Errorf("%s: %v is %v: %v, want %v", name, err, is, !want, want)
+			}
+		}
+		var got *RateLimited
+		if errors.As(err, &got) && *got != c.want {
+			t.Errorf("%s: %+v, want %+v", name, *got, c.want)
 		}
 	}
 }
@@ -124,17 +171,23 @@ func TestUploadLimit(t *testing.T) {
 }
 
 func TestGroupOf(t *testing.T) {
-	member := uuid.New()
+	member, admin := uuid.New(), uuid.New()
 	g := &signalmeow.Group{
-		GroupIdentifier: testGroupID, Revision: 5, Title: "title", Members: []*signalmeow.GroupMember{{ACI: member}},
+		GroupIdentifier: testGroupID, Revision: 5, Title: "title",
+		Members:                      []*signalmeow.GroupMember{{ACI: member}, {ACI: admin, Role: signalmeow.GroupMember_ADMINISTRATOR}},
+		DisappearingMessagesDuration: 60, AnnouncementsOnly: true, Terminated: true,
+	}
+	want := &Group{
+		ID: testGroupID, Revision: 5, Title: "title", Members: []uuid.UUID{member, admin}, Admins: []uuid.UUID{admin},
+		Timer: 60, AdminsOnly: true, Ended: true,
 	}
 	for _, revision := range []uint32{0, 5} {
 		got, err := groupOf(g, revision)
-		if err != nil || got.ID != testGroupID || got.Revision != 5 || got.Title != "title" || !slices.Equal(got.Members, []uuid.UUID{member}) {
+		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("at %d: %+v, %v", revision, got, err)
 		}
 	}
-	if _, err := groupOf(g, 6); !errors.Is(err, errOldGroup) {
-		t.Errorf("error = %v, want errOldGroup", err)
+	if _, err := groupOf(g, 6); !errors.Is(err, ErrOldGroup) {
+		t.Errorf("error = %v, want ErrOldGroup", err)
 	}
 }

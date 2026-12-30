@@ -94,10 +94,10 @@ func libraryChat(id string) Chat {
 	return Chat{Group: group}
 }
 
-// messageRef is the reference of a message, signal:<author aci>:<ms>, or
+// MessageRef is the reference of a message, signal:<author aci>:<ms>, or
 // signal:PNI:<uuid>:<ms> when only the PNI of its author is known. It is "" for an
 // unknown author.
-func messageRef(author libsignalgo.ServiceID, ms uint64) string {
+func MessageRef(author libsignalgo.ServiceID, ms uint64) string {
 	if author.IsEmpty() {
 		return ""
 	}

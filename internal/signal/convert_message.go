@@ -24,9 +24,9 @@ const (
 	knownFlags = flagEndSession | flagExpirationTimer | flagProfileKeyUpdate | flagForward
 )
 
-// longTextType is the type of the attachment that has the whole of a text over
+// LongTextType is the type of the attachment that has the whole of a text over
 // Signal's limit. The body then has only the beginning.
-const longTextType = "text/x-signal-plain"
+const LongTextType = "text/x-signal-plain"
 
 // noContent are the fields of a DataMessage that say nothing by themselves. An empty
 // body is one of them; one with a text never gets as far as this list.
@@ -244,7 +244,7 @@ func mentions(ranges []*signalpb.BodyRange) []any {
 	return list
 }
 
-func isLongText(p *signalpb.AttachmentPointer) bool { return p.GetContentType() == longTextType }
+func isLongText(p *signalpb.AttachmentPointer) bool { return p.GetContentType() == LongTextType }
 
 func (w written) attachments(pointers []*signalpb.AttachmentPointer) []any {
 	list := []any{}

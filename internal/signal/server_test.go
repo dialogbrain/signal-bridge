@@ -48,6 +48,8 @@ type server struct {
 	refuse func(signedIn bool) int
 	// answer gives the status and body for a request of the client.
 	answer func(r request) (uint32, string)
+	// headers go with every answer.
+	headers []string
 	// requests gets what the client has asked, confirmed the ids of the events it
 	// has confirmed.
 	requests  chan request
@@ -131,7 +133,7 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 			status, body := s.answer(req)
 			write(ws, &signalpb.WebSocketMessage{
 				Type:     signalpb.WebSocketMessage_RESPONSE.Enum(),
-				Response: &signalpb.WebSocketResponseMessage{Id: m.Request.Id, Status: &status, Body: []byte(body)},
+				Response: &signalpb.WebSocketResponseMessage{Id: m.Request.Id, Status: &status, Body: []byte(body), Headers: s.headers},
 			})
 		}()
 	}

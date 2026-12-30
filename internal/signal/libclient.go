@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"runtime/debug"
@@ -54,11 +55,16 @@ const closedForRate = websocket.StatusCode(4008)
 
 var (
 	e164 = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
+	// sendAnswer finds the status of Signal's answer to a send, which the library tells
+	// in the text of its error only. The errors it wraps once more do not match: they
+	// are about one of the members of a group, and it does not say what became of the
+	// others.
+	sendAnswer = regexp.MustCompile(`^(?:rate limited by server \((?:multi-recipient )?send returned|` +
+		`unexpected status code(?: while sending:)?) (\d{3})(?:, retry after (\d+)s)?`)
 
 	errStillStopping   = errors.New("the Signal library still uses the keys")
 	errNobodyReached   = errors.New("Signal has taken the message for nobody")
 	errSignInRefused   = errors.New("Signal refuses connections without a sign-in")
-	errOldGroup        = errors.New("Signal's server has an older revision of the group")
 	errEventRefused    = errors.New("an event was not stored")
 	errTransferRefused = errors.New("the phone has not sent the history")
 )
@@ -440,7 +446,7 @@ func call[T any](
 	case o := <-over:
 		return o.result, o.err
 	default:
-		return result, ErrStopped
+		return result, ErrCutOff
 	}
 }
 
@@ -478,9 +484,24 @@ func groupOutcome(result *signalmeow.GroupMessageSendResult, err error) (Outcome
 	return o, nil // nobody at all: the group has no other member
 }
 
+// sendError tells a refusal, after which nobody has got the message, from what leaves
+// that open.
 func sendError(err error) error {
-	if errors.Is(err, signalmeow.ErrRateLimited) {
+	answer := sendAnswer.FindStringSubmatch(err.Error())
+	if answer == nil {
+		if errors.Is(err, signalmeow.ErrRateLimited) {
+			return errors.New(err.Error()) // no longer one that says it was refused
+		}
+		return err
+	}
+	seconds, _ := strconv.ParseInt(answer[2], 10, 32)
+	switch status, _ := strconv.Atoi(answer[1]); {
+	case status == http.StatusPreconditionRequired:
+		return &RateLimited{RetryAfter: time.Duration(seconds) * time.Second, Challenge: true}
+	case errors.Is(err, signalmeow.ErrRateLimited):
 		return &RateLimited{}
+	case status/100 == 4:
+		return fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 	return err
 }
@@ -501,15 +522,19 @@ func (c *libClient) Group(ctx context.Context, gid string, minRevision uint32) (
 
 func groupOf(group *signalmeow.Group, minRevision uint32) (*Group, error) {
 	if group.Revision < minRevision {
-		return nil, errOldGroup
+		return nil, ErrOldGroup
 	}
-	members := make([]uuid.UUID, len(group.Members))
-	for i, m := range group.Members {
-		members[i] = m.ACI
+	g := &Group{
+		ID: string(group.GroupIdentifier), Revision: group.Revision, Title: group.Title,
+		Timer: group.DisappearingMessagesDuration, AdminsOnly: group.AnnouncementsOnly, Ended: group.Terminated,
 	}
-	return &Group{
-		ID: string(group.GroupIdentifier), Revision: group.Revision, Title: group.Title, Members: members,
-	}, nil
+	for _, m := range group.Members {
+		g.Members = append(g.Members, m.ACI)
+		if m.Role == signalmeow.GroupMember_ADMINISTRATOR {
+			g.Admins = append(g.Admins, m.ACI)
+		}
+	}
+	return g, nil
 }
 
 func (c *libClient) Contact(ctx context.Context, aci uuid.UUID) (*Contact, error) {

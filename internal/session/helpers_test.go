@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
@@ -124,6 +127,25 @@ func (c *fakeClient) Stop() error {
 	return nil
 }
 
+func (c *fakeClient) Send(ctx context.Context, chat string, content *signalpb.Content) (signal.Outcome, error) {
+	c.rig.called("send")
+	return c.rig.hooks().send(ctx, chat, content)
+}
+
+func (c *fakeClient) Group(ctx context.Context, id string, minRevision uint32) (*signal.Group, error) {
+	c.rig.called(fmt.Sprint("group ", minRevision))
+	return c.rig.hooks().group(ctx, id, minRevision)
+}
+
+func (c *fakeClient) Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error) {
+	c.rig.called("upload")
+	content, err := io.ReadAll(r)
+	if err != nil || int64(len(content)) != size {
+		return nil, fmt.Errorf("%d bytes, not %d: %w", len(content), size, err)
+	}
+	return c.rig.hooks().upload(ctx, content)
+}
+
 // up is a connect hook, the usual one: the connection is there at once.
 func up(c *fakeClient) error {
 	c.statuses <- signal.Status{Event: signal.Connected}
@@ -142,6 +164,9 @@ type hooks struct {
 	control  func(account string) (exists, known bool)
 	pairing  func(account string) string // the state
 	clean    func() error
+	send     func(ctx context.Context, chat string, content *signalpb.Content) (signal.Outcome, error)
+	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
+	upload   func(ctx context.Context, content []byte) (*signalpb.AttachmentPointer, error)
 }
 
 // rig is a Manager over a real database with everything around it played.
@@ -155,6 +180,8 @@ type rig struct {
 	// Sending on these ends a wait: for a client to stop, before the next round of
 	// the reaper and, with holdPauses, before another try.
 	stopOver, reapNow, tryAgain chan time.Time
+	// So do these: for a send, and for its turn.
+	sendOver, turnOver chan time.Time
 
 	mu         sync.Mutex
 	h          hooks
@@ -162,7 +189,7 @@ type rig struct {
 	holdPauses bool
 	pauses     []time.Duration
 	live       map[string]int
-	calls      []string // of the sender and of clean
+	calls      []string // of the sender, of clean and of what sends
 	unlinked   []signal.Creds
 }
 
@@ -172,6 +199,7 @@ func newRig(t *testing.T) *rig {
 		t: t, db: store.TestDB(t), logs: &logBuffer{},
 		connected: make(chan *fakeClient, 1000),
 		stopOver:  make(chan time.Time), reapNow: make(chan time.Time), tryAgain: make(chan time.Time),
+		sendOver: make(chan time.Time), turnOver: make(chan time.Time),
 		time: time.Unix(1735689600, 0),
 		live: map[string]int{},
 	}
@@ -187,6 +215,12 @@ func newRig(t *testing.T) *rig {
 		control:  func(string) (bool, bool) { return true, true },
 		pairing:  func(string) string { return "" },
 		clean:    func() error { return nil },
+		send: func(context.Context, string, *signalpb.Content) (signal.Outcome, error) {
+			return signal.Outcome{Delivered: 1}, nil
+		},
+		upload: func(context.Context, []byte) (*signalpb.AttachmentPointer, error) {
+			return &signalpb.AttachmentPointer{}, nil
+		},
 	}
 	r.Manager = r.manager()
 	return r
@@ -265,6 +299,10 @@ func (r *rig) after(d time.Duration) <-chan time.Time {
 		return r.stopOver
 	case reapEvery:
 		return r.reapNow
+	case sendWithin, noticeWithin:
+		return r.sendOver
+	case startWithin:
+		return r.turnOver
 	case settleWithin:
 		return nil
 	}

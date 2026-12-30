@@ -103,12 +103,14 @@ var rebindStatements = []string{
 
 	`UPDATE history_batches SET account_id = $2 WHERE account_id = $1`,
 
-	// One message on both sides: sent beats every other state.
+	// One message on both sides: the state stays that says more about who may have got
+	// it, and to's if they are the same. After a failed one it would be sent again.
 	`DELETE FROM sends t USING sends f
-	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.chat = t.chat AND f.ts = t.ts
-	    AND f.state = 'sent' AND t.state <> 'sent'`,
+	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.chat = t.chat AND f.kind = t.kind AND f.ts = t.ts
+	    AND array_position(ARRAY['failed', 'unknown', 'in_progress', 'sent'], f.state)
+	      > array_position(ARRAY['failed', 'unknown', 'in_progress', 'sent'], t.state)`,
 	`DELETE FROM sends f USING sends t
-	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.chat = t.chat AND f.ts = t.ts`,
+	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.chat = t.chat AND f.kind = t.kind AND f.ts = t.ts`,
 	`UPDATE sends SET account_id = $2 WHERE account_id = $1`,
 
 	// One chat on both sides: the higher revision, and the timer of the higher

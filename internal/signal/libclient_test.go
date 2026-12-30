@@ -204,7 +204,7 @@ func TestReceiveSendAndStop(t *testing.T) {
 	stop(t, c)
 	stop(t, c)
 	wantClosed(t, statuses)
-	if _, err := c.Send(context.Background(), r.toPeer(), text("late")); !errors.Is(err, ErrStopped) {
+	if _, err := c.Send(context.Background(), r.toPeer(), text("late")); !errors.Is(err, ErrStopped) || errors.Is(err, ErrCutOff) {
 		t.Errorf("Send after Stop: %v, want ErrStopped", err)
 	}
 	if _, err := c.Contact(context.Background(), r.peer.ACI); !errors.Is(err, ErrStopped) {
@@ -212,6 +212,42 @@ func TestReceiveSendAndStop(t *testing.T) {
 	}
 	if logs := r.logs.String(); strings.Contains(logs, "hello") || strings.Contains(logs, r.peer.ACI.String()) {
 		t.Errorf("the log tells too much: %s", logs)
+	}
+}
+
+// These texts of the library decide whether a message is sent again.
+func TestRefusalsAreTold(t *testing.T) {
+	r := newClientRig(t)
+	var status atomic.Uint32
+	r.server.answer = func(q request) (uint32, string) {
+		if s := status.Load(); s != 0 && strings.HasPrefix(q.path, "/v1/messages/") {
+			return s, "{}"
+		}
+		return answer(q)
+	}
+	r.server.headers = []string{"Retry-After:30"}
+	c, conn, _ := r.connect(t)
+	r.receive(t, conn, "hello")
+	r.server.waitRequest(t, "PUT", "/v1/messages/"+r.peer.ACI.String()) // the delivery receipt
+	for _, want := range []struct {
+		status uint32
+		is     error
+		limit  RateLimited
+	}{
+		{429, ErrRateLimited, RateLimited{}},
+		{428, ErrRateLimited, RateLimited{RetryAfter: 30 * time.Second, Challenge: true}},
+		{403, ErrRefused, RateLimited{}},
+		{404, signalmeow.ErrUnregisteredUser, RateLimited{}}, // the last one: the library remembers it
+	} {
+		status.Store(want.status)
+		o, err := c.Send(context.Background(), r.toPeer(), text("answer"))
+		if o != (Outcome{}) || !errors.Is(err, want.is) {
+			t.Errorf("after %d: %+v, %v, want %v", want.status, o, err, want.is)
+		}
+		var limited *RateLimited
+		if errors.As(err, &limited) && *limited != want.limit {
+			t.Errorf("after %d: %+v, want %+v", want.status, *limited, want.limit)
+		}
 	}
 }
 
@@ -341,8 +377,8 @@ func TestStopLeavesACallThatHangs(t *testing.T) {
 	stopped := stopping(c)
 	send(t, r.answersOver, time.Time{}, "Stop to wait for the call")
 	must(t, waitFor(t, stopped, "Stop"))
-	if err := waitFor(t, result, "the call"); !errors.Is(err, ErrStopped) {
-		t.Errorf("error = %v, want ErrStopped", err)
+	if err := waitFor(t, result, "the call"); !errors.Is(err, ErrCutOff) || !errors.Is(err, ErrStopped) {
+		t.Errorf("error = %v, want ErrCutOff", err)
 	}
 }
 

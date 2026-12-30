@@ -153,7 +153,7 @@ func hashKey(kind string, parts ...any) string {
 func messageEvent(self Identity, chat Chat, author libsignalgo.ServiceID, ms uint64, kind, key string) store.Event {
 	data := authorFields(self, author)
 	maps.Copy(data, map[string]any{
-		"chat": chat.String(), "message_ref": messageRef(author, ms), "from_me": self.is(author),
+		"chat": chat.String(), "message_ref": MessageRef(author, ms), "from_me": self.is(author),
 		"timestamp": ms, "kind": kind, "text": "", "mentions": []any{}, "quote": nil, "attachments": []any{},
 		"expire_timer": uint32(0),
 	})
@@ -205,7 +205,7 @@ func convertReceipt(self Identity, e *events.Receipt) []store.Event {
 	}
 	refs := make([]any, len(times))
 	for i, ms := range times {
-		refs[i] = messageRef(libsignalgo.NewACIServiceID(self.ACI), ms)
+		refs[i] = MessageRef(libsignalgo.NewACIServiceID(self.ACI), ms)
 	}
 	data := authorFields(self, libsignalgo.NewACIServiceID(e.Sender))
 	data["type"], data["message_refs"] = receiptTypes[kind], refs
@@ -217,7 +217,7 @@ func convertReadSelf(e *events.ReadSelf) []store.Event {
 	refs := []any{}
 	for _, m := range e.Messages {
 		author := libsignalgo.NewACIServiceID(aciOf(m.GetSenderAci(), m.GetSenderAciBinary()))
-		if ref := messageRef(author, m.GetTimestamp()); ref != "" {
+		if ref := MessageRef(author, m.GetTimestamp()); ref != "" {
 			refs = append(refs, ref)
 		}
 	}

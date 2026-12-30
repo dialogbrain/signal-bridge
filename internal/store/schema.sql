@@ -70,18 +70,27 @@ CREATE TABLE IF NOT EXISTS history_events (
 );
 CREATE INDEX IF NOT EXISTS history_events_batch_idx ON history_events (batch_id, id);
 
--- What became of each message we sent; ts is its time in Unix milliseconds.
+-- What became of each message, edit, deletion and reaction we sent (kind), for 24
+-- hours. ts is its time in Unix milliseconds, content a hash of what was asked for
+-- and attempt the last try to send it. state is in_progress, sent, failed (nobody
+-- has got it, for certain) or unknown.
 CREATE TABLE IF NOT EXISTS sends (
-    account_id TEXT NOT NULL,
-    chat       TEXT NOT NULL,
-    ts         BIGINT NOT NULL,
-    state      TEXT NOT NULL,
-    delivered  INT NOT NULL DEFAULT 0,
-    missed     INT NOT NULL DEFAULT 0,
-    error      TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (account_id, chat, ts)
+    account_id  TEXT NOT NULL,
+    chat        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    ts          BIGINT NOT NULL,
+    content     TEXT NOT NULL,
+    attempt     UUID NOT NULL,
+    state       TEXT NOT NULL,
+    delivered   INT NOT NULL DEFAULT 0,
+    missed      INT NOT NULL DEFAULT 0,
+    error       TEXT NOT NULL DEFAULT '',
+    retry_after INT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, chat, kind, ts)
 );
+CREATE INDEX IF NOT EXISTS sends_ts_idx ON sends (ts);
+CREATE INDEX IF NOT EXISTS sends_created_idx ON sends (created_at);
 
 -- What a message sent to a chat has to carry. Senders choose these numbers, up to
 -- 2^32-1.

@@ -7,7 +7,7 @@ This is an unofficial project. It is not affiliated with, endorsed by or
 supported by Signal Messenger or the Signal Technology Foundation.
 
 It is in early development: so far it creates its database, keeps linked accounts
-connected, posts what they receive and answers `GET /live`.
+connected, posts what they receive and sends messages for them.
 
 ## Build
 
@@ -99,6 +99,51 @@ posted once, has no `id` and may be missed. What to know about `data`:
 - After an `undecryptable` message the message itself may still come, with the same
   `message_ref`, because the sender is asked for it again: replace the first with it.
 - `"data_incomplete": true` marks an event that could not be stored whole.
+
+## Sending
+
+Every request but `GET /live` needs `Authorization: Bearer <BRIDGE_TOKEN>`. An error is
+`{"error":{"code":"...","message":"..."}}`, and means that nothing was sent by this
+request. A field a route does not have is refused.
+
+| `POST /accounts/{id}/...` | Body |
+|---|---|
+| `send` | `{"chat","timestamp","text","mentions":[{"aci","start","length"}],"quote":{"author","timestamp","text"},"resend_unknown":false}` |
+| `edit` | the same, and `"target":{"author","timestamp"}` |
+| `delete` | `{"chat","timestamp","target","resend_unknown"}` |
+| `react` | the same, and `"emoji"`, and `"remove":true` to take it back |
+| `read` | `{"chat","target"}` |
+| `typing` | `{"chat","started":true}` |
+
+- `timestamp` is the time of the message in Unix milliseconds. Choose it once for each
+  message and keep it when a request is repeated: it is the identity of the message.
+- An `author` is an ACI, the `author_aci` of an event. `target` is the message that is
+  edited, deleted, reacted to or read. Only messages of the account itself can be
+  edited or deleted.
+- An edit replaces the whole text: send its `mentions` and `quote` again too.
+- A text can have 65536 bytes.
+
+The answer, always with the status 200, says what became of it:
+
+    {"state":"sent","message_ref":"signal:<aci>:<ms>","timestamp":1735689600000,
+     "delivered":2,"missed":1,"error":""}
+
+| `state` | |
+|---|---|
+| `sent` | at least one person has got it, or there was nobody else to get it |
+| `failed` | nobody has got it, for certain: the same request sends it again |
+| `in_progress` | the same request is being worked on |
+| `unknown` | somebody may have got it: the same request answers this again, and sends only with `"resend_unknown":true` |
+
+`error` is why: `not_connected`, `unregistered`, `not_in_group`, `admins_only`,
+`rate_limited` and `challenge_required` (with `retry_after` in seconds, when Signal has
+told), `network`, `storage`, `timeout`, `interrupted` or `refused`.
+
+`GET /accounts/{id}/sends/{timestamp}?chat=...` answers the same for a message of the
+last 24 hours; add `&kind=edit`, `delete` or `reaction` for one of these. After 24
+hours a repeated request is a new one. The messages of a chat are sent one after
+another, in the order of the requests, and a request takes at most a minute. What
+became of `read` and `typing` is not kept.
 
 ## Test
 

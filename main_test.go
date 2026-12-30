@@ -85,7 +85,7 @@ func startWith(t *testing.T, database string, takeOver time.Duration) *instance 
 	i := &instance{stop: stop, done: make(chan error, 1)}
 	go func() {
 		i.done <- run(ctx, config{
-			DatabaseURL: database, Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
+			DatabaseURL: database, Token: "t", Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
 		}, takeOver, zerolog.New(i))
 	}()
 	t.Cleanup(stop)
@@ -155,6 +155,35 @@ func TestRunStopsWhenAsked(t *testing.T) {
 	i.stop()
 	if err := i.wait(t); err != nil {
 		t.Errorf("run = %v, want nil", err)
+	}
+}
+
+// The real manager is behind the routes, and only for those who have the token.
+func TestRequestsReachTheManager(t *testing.T) {
+	_, database := store.TestDBAddress(t)
+	i := start(t, database)
+	i.waitLog(t, "Started")
+	ask := func(token string) string {
+		req, err := http.NewRequest(http.MethodPost, "http://"+i.address+"/accounts/a/typing",
+			strings.NewReader(`{"chat":"signal:u:11111111-1111-4111-8111-111111111111"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body)
+	}
+	if body := ask("other"); !strings.Contains(body, `"unauthorized"`) {
+		t.Errorf("answer = %s, want unauthorized", body)
+	}
+	waitUntil(t, "requests are accepted", func() bool { return !strings.Contains(ask("t"), `"starting"`) })
+	if body := ask("t"); !strings.Contains(body, `"unknown_account"`) {
+		t.Errorf("answer = %s, want unknown_account", body)
 	}
 }
 

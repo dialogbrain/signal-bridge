@@ -126,10 +126,15 @@ type Manager struct {
 	accounts map[string]*account
 	started  bool // operations are accepted
 	closed   bool
-	// operations counts those that have begun and not ended. idle, unless nil, is
-	// closed when there are none.
+	// operations counts those that have begun and not ended, sends too. idle, unless
+	// nil, is closed when there are none.
 	operations int
 	idle       chan struct{}
+	// over is closed at the end of Shutdown.
+	over    chan struct{}
+	endOnce sync.Once
+
+	sends queue
 
 	// unlinkFailed is used by the reaper's goroutine only.
 	unlinkFailed map[string]unlinkFailure
@@ -161,6 +166,7 @@ func New(deps Deps) *Manager {
 	return &Manager{
 		Deps:         deps,
 		accounts:     make(map[string]*account),
+		over:         make(chan struct{}),
 		unlinkFailed: make(map[string]unlinkFailure),
 		rebind:       deps.DB.Rebind,
 	}
@@ -196,10 +202,7 @@ func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 			a.users--
 			m.tidy(accountIDs[i])
 		}
-		if m.operations--; m.operations == 0 && m.idle != nil {
-			close(m.idle)
-			m.idle = nil
-		}
+		m.operationEnded()
 	}
 	m.mu.Lock()
 	started, closed := m.started, m.closed
@@ -214,6 +217,14 @@ func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 	}
 	end()
 	return nil, err
+}
+
+// operationEnded needs Manager.mu.
+func (m *Manager) operationEnded() {
+	if m.operations--; m.operations == 0 && m.idle != nil {
+		close(m.idle)
+		m.idle = nil
+	}
 }
 
 // tidy drops the account's record when there is nothing in it. It needs
@@ -288,14 +299,17 @@ func refused(err error) bool {
 }
 
 // RestoreAll makes the state of the database true again when the process starts:
-// it removes what unfinished pairings left, starts delivering what waits, and
-// connects every account that was linked, a few at a time. It returns when each
-// has been tried once; those that failed are tried again in the background. No
-// operation on an account is accepted before it has begun to connect them. An
-// error means that not all accounts could be found or tried.
+// it removes what unfinished pairings left, settles the sends that were cut off,
+// starts delivering what waits, and connects every account that was linked, a few at
+// a time. It returns when each has been tried once; those that failed are tried again
+// in the background. No operation on an account is accepted before it has begun to
+// connect them. An error means that not all accounts could be found or tried.
 func (m *Manager) RestoreAll(ctx context.Context) error {
 	if err := m.CleanIncomplete(ctx); err != nil {
 		m.Log.Error().Err(logid.Error(err)).Msg("Unfinished pairings are not all removed")
+	}
+	if err := m.interruptSends(ctx); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	m.started = true
@@ -501,6 +515,7 @@ func (m *Manager) confirm(accountID string) error {
 // When ctx ends first, its error is returned and what still runs goes on
 // stopping. When it returns nil, nothing uses any keys.
 func (m *Manager) Shutdown(ctx context.Context) error {
+	defer m.endOnce.Do(func() { close(m.over) })
 	m.mu.Lock()
 	m.closed = true
 	running := make(map[string]*run)
