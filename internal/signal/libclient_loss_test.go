@@ -258,14 +258,47 @@ func TestWaitHistory(t *testing.T) {
 
 	c, _, _ = r.connect(t) // the key is still there
 	result = wait(c)
+	send(t, answers, `{"error":"RELINK_REQUESTED"}`, "the phone's answer")
+	if err := waitFor(t, result, "the answer"); !errors.Is(err, ErrHistoryFailed) || errors.Is(err, ErrNoHistory) {
+		t.Errorf("relink: %v, want ErrHistoryFailed", err)
+	}
+	result = wait(c)
 	send(t, answers, `{"error":"CONTINUE_WITHOUT_UPLOAD"}`, "the phone's answer")
 	if err := waitFor(t, result, "the answer"); !errors.Is(err, ErrNoHistory) {
 		t.Errorf("no upload: %v, want ErrNoHistory", err)
 	}
-	result = wait(c)
-	send(t, answers, `{"error":"RELINK_REQUESTED"}`, "the phone's answer")
-	if err := waitFor(t, result, "the answer"); err == nil || errors.Is(err, ErrNoHistory) {
-		t.Errorf("relink: %v, want another error", err)
+	r.wantNoHistoryKey(t)
+	if err := c.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) { // asks nobody
+		t.Errorf("again: %v, want ErrNoHistory", err)
+	}
+}
+
+func (r *clientRig) wantNoHistoryKey(t *testing.T) {
+	t.Helper()
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM signalmeow_device WHERE ephemeral_backup_key IS NOT NULL`); n != 0 {
+		t.Error("the one-time key is still stored")
+	}
+}
+
+// The library waits for an hour, which is too long for a test.
+func TestNoUploadWithinAnHour(t *testing.T) {
+	if !noneComes(signalmeow.ErrTransferTimedOut) || noneComes(errTransferRefused) || noneComes(context.DeadlineExceeded) {
+		t.Error("only a phone that has not uploaded in its hour sends none")
+	}
+}
+
+func TestGiveUpHistory(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	r.server.file[len(r.server.file)-1]++
+	c, _, _ := r.connect(t)
+	if err := c.WaitHistory(t.Context()); !errors.Is(err, ErrHistoryFailed) {
+		t.Errorf("a damaged archive: %v, want ErrHistoryFailed", err)
+	}
+	must(t, c.GiveUpHistory(t.Context()))
+	r.wantNoHistoryKey(t)
+	if err := c.WaitHistory(t.Context()); !errors.Is(err, ErrNoHistory) {
+		t.Errorf("given up: %v, want ErrNoHistory", err)
 	}
 }
 
@@ -320,8 +353,8 @@ func TestHistoryImportIsRepeatedAfterAFailure(t *testing.T) {
 		r.withHistory(t)
 		client, _, statuses := r.connect(t)
 		repair := r.failOn(t, "INSERT OR UPDATE", "signalmeow_device", "")
-		if err := client.WaitHistory(context.Background()); err == nil || errors.Is(err, ErrNoHistory) {
-			t.Errorf("WaitHistory = %v, want an error that says nothing of the history", err)
+		if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrStopped) || errors.Is(err, ErrHistoryFailed) {
+			t.Errorf("WaitHistory = %v, want an ErrStopped, which says nothing of the history", err)
 		}
 		r.wantEnded(t, client, statuses)
 		repair()
@@ -686,4 +719,101 @@ func TestManyFailuresDoNotSpoilAHistory(t *testing.T) {
 	client, _, _ = r.connect(t)
 	must(t, client.WaitHistory(context.Background()))
 	r.noneLost(t)
+}
+
+// From the phone's encrypted archive, through the library and its tables, to our events.
+func TestArchiveOfThePhoneIsRead(t *testing.T) {
+	r := newClientRig(t)
+	item := func(ms uint64, author uint64) *backuppb.ChatItem {
+		return changed(saying("hello"), func(i *backuppb.ChatItem) { i.ChatId, i.AuthorId, i.DateSent = 1, author, ms })
+	}
+	var frames []*backuppb.Frame
+	for id, recipient := range testRecipients() {
+		recipient.Id = id
+		frames = append(frames, &backuppb.Frame{Item: &backuppb.Frame_Recipient{Recipient: recipient}})
+	}
+	frames = append(frames, &backuppb.Frame{Item: &backuppb.Frame_Chat{Chat: &backuppb.Chat{Id: 1, RecipientId: idPeer}}})
+	call := item(sentAt+1, idPeer)
+	call.Item = &backuppb.ChatItem_UpdateMessage{UpdateMessage: &backuppb.ChatUpdateMessage{}}
+	for _, i := range []*backuppb.ChatItem{item(sentAt, idSelf), item(sentAt, idPeer), call, item(sentAt-1, idPeer)} {
+		frames = append(frames, &backuppb.Frame{Item: &backuppb.Frame_ChatItem{ChatItem: i}})
+	}
+	r.withHistory(t, frames...)
+	ctx := t.Context()
+	must(t, r.db.AwaitHistory(ctx, "a"))
+	client, _, _ := r.connect(t)
+	must(t, client.WaitHistory(ctx))
+	r.wantNoHistoryKey(t)
+	must(t, r.db.HistoryArrived(ctx, "a"))
+	b, err := r.db.OpenHistoryBuild(ctx, "a")
+	must(t, err)
+	chats, err := b.Chats(ctx)
+	must(t, err)
+	if len(chats) != 1 {
+		t.Fatalf("%d chats, want 1", len(chats))
+	}
+	items, err := b.Items(ctx, chats[0], 10)
+	must(t, err)
+	self, err := r.db.Self(ctx, "a")
+	must(t, err)
+	reader := NewHistoryReader(self, b.Recipient, testRefs(t).HistoryRef, time.UnixMilli(sentAt))
+	list, skipped, err := reader.Events(ctx, chats[0].GetRecipientId(), items)
+	must(t, err)
+	var got []string
+	for _, e := range list {
+		got = append(got, e.Data["message_ref"].(string))
+	}
+	want := []string{
+		"signal:" + peerACI + ":1735689600122", "signal:" + r.device.ACI.String() + ":1735689600123", "signal:" + peerACI + ":1735689600123",
+	}
+	if !slices.Equal(got, want) || len(skipped) != 0 { // the library has stored no call
+		t.Errorf("messages = %q, skipped = %v, want %q", got, skipped, want)
+	}
+	for _, private := range []string{"Ada", "hello", "0000001", "The group", peerACI} {
+		if strings.Contains(r.logs.String(), private) {
+			t.Errorf("the log has %q: %s", private, r.logs)
+		}
+	}
+}
+
+func TestTwoImportsAtOnce(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	c, _, _ := r.connect(t)
+	c.imports <- struct{}{}
+	c.imports <- struct{}{} // two others
+	result := make(chan error, 1)
+	go func() { result <- c.WaitHistory(context.Background()) }()
+	r.server.waitRequest(t, "GET", "/v1/devices/transfer_archive")
+	select {
+	case err := <-result:
+		t.Errorf("WaitHistory = %v, want it to wait for one of the others", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	<-c.imports
+	must(t, waitFor(t, result, "the import"))
+	if len(c.imports) != 1 {
+		t.Errorf("%d imports are noted, want the other one", len(c.imports))
+	}
+}
+
+// While the library stores an archive, which can take a minute. Somebody it has not looked
+// up before in this connection does have to wait for that.
+func TestLiveMessageDuringAnImport(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t, &backuppb.Frame{Item: &backuppb.Frame_Recipient{Recipient: testRecipients()[idSelf]}})
+	first, second := r.fromPeer(t, "first"), r.fromPeer(t, "second")
+	client, conn, _ := r.connect(t)
+	conn.deliver(first)
+	waitFor(t, r.events, "the first message")
+	unlock := store.TestLockTable(t, r.db, "signalmeow_backup_recipient")
+	result := make(chan error, 1)
+	go func() { result <- client.WaitHistory(context.Background()) }()
+	store.TestWaitForLockWaiter(t, r.db, "relation")
+	conn.deliver(second)
+	if got := waitFor(t, r.events, "a message during the import"); got != "second" {
+		t.Errorf("event = %q, want second", got)
+	}
+	unlock()
+	must(t, waitFor(t, result, "the import"))
 }

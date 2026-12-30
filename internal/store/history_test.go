@@ -1,0 +1,262 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/google/uuid"
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
+	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+)
+
+// mustLink binds the account to a stored device and returns that, which can store an
+// archive as the library does.
+func mustLink(t *testing.T, d *DB, account string) *signalstore.Device {
+	t.Helper()
+	ctx := context.Background()
+	aciKeys, err := libsignalgo.GenerateIdentityKeyPair()
+	must(t, err)
+	pniKeys, err := libsignalgo.GenerateIdentityKeyPair()
+	must(t, err)
+	aci := uuid.New()
+	must(t, d.Signal().PutDevice(ctx, &signalstore.DeviceData{
+		ACI: aci, ACIIdentityKeyPair: aciKeys, PNI: uuid.New(), PNIIdentityKeyPair: pniKeys, DeviceID: 2, Number: "+10000000000",
+	}))
+	mustBind(t, d, account, aci)
+	device, err := d.Signal().DeviceByACI(ctx, aci)
+	must(t, err)
+	return device
+}
+
+// mustArchive stores an archive with one chat, whose items are of the senders and times
+// given.
+func mustArchive(t *testing.T, device *signalstore.Device, items ...itemPlace) {
+	t.Helper()
+	ctx, to := context.Background(), device.BackupStore
+	must(t, to.ClearBackup(ctx))
+	must(t, to.AddBackupRecipient(ctx, &backuppb.Recipient{Id: 1, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}}))
+	must(t, to.AddBackupRecipient(ctx, &backuppb.Recipient{Id: 2, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}}))
+	must(t, to.AddBackupChat(ctx, &backuppb.Chat{Id: 1, RecipientId: 2}))
+	for _, i := range items {
+		must(t, to.AddBackupChatItem(ctx, &backuppb.ChatItem{
+			ChatId: 1, AuthorId: uint64(i.sender), DateSent: uint64(i.message), Item: &backuppb.ChatItem_RemoteDeletedMessage{},
+		}))
+	}
+	must(t, to.RecalculateChatCounts(ctx))
+}
+
+func mustOpenBuild(t *testing.T, d *DB, account string) (*HistoryBuild, []*ArchiveChat) {
+	t.Helper()
+	b, err := d.OpenHistoryBuild(context.Background(), account)
+	must(t, err)
+	if b == nil {
+		t.Fatal("there is nothing to build")
+	}
+	chats, err := b.Chats(context.Background())
+	must(t, err)
+	return b, chats
+}
+
+func batchStates(t *testing.T, d *DB) []string {
+	t.Helper()
+	return queryStrings(t, d, `SELECT account_id || ' ' || status FROM history_batches ORDER BY batch_id`)
+}
+
+func wantStates(t *testing.T, d *DB, want ...string) {
+	t.Helper()
+	if got := batchStates(t, d); !slices.Equal(got, want) {
+		t.Errorf("batches = %q, want %q", got, want)
+	}
+}
+
+// Whatever the size of a page is, and wherever it is opened again, each item comes once,
+// also those that have the same time.
+func TestItemsOfOneTime(t *testing.T) {
+	ctx := context.Background()
+	for limit := 1; limit <= 6; limit++ {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			d := TestDB(t)
+			device := mustLink(t, d, "a")
+			must(t, d.AwaitHistory(ctx, "a"))
+			all := []itemPlace{{0, 1}, {5, 1}, {5, 2}, {6, 2}, {1 << 62, 1}}
+			mustArchive(t, device, all[3], all[1], all[4], all[0], all[2])
+			must(t, d.HistoryArrived(ctx, "a"))
+			var got []itemPlace
+			for {
+				b, chats := mustOpenBuild(t, d, "a")
+				if len(chats) != 1 {
+					t.Fatalf("%d chats, want 1", len(chats))
+				}
+				items, err := b.Items(ctx, chats[0], limit)
+				must(t, err)
+				if len(items) == 0 {
+					break
+				} else if len(items) > limit {
+					t.Fatalf("%d items, want at most %d", len(items), limit)
+				}
+				for _, i := range items {
+					got = append(got, i.at)
+				}
+				must(t, b.Store(ctx, chats[0], items, HistoryChat{}, nil, map[string]int64{"system": 1}))
+			}
+			if !slices.Equal(got, all) {
+				t.Errorf("items = %v, want %v", got, all)
+			}
+		})
+	}
+}
+
+func TestWayOfABatch(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	device := mustLink(t, d, "a")
+	must(t, d.HistoryArrived(ctx, "a")) // nothing is waited for
+	wantStates(t, d)
+
+	must(t, d.AwaitHistory(ctx, "a"))
+	must(t, d.AwaitHistory(ctx, "a"))
+	wantStates(t, d, "a waiting")
+	must(t, d.HistoryArrived(ctx, "a")) // but the library has stored none
+	wantStates(t, d)
+
+	must(t, d.AwaitHistory(ctx, "a"))
+	for want := range 3 {
+		if tries, err := d.HistoryFailed(ctx, "a"); err != nil || tries != want+1 {
+			t.Errorf("tries = %d, %v, want %d", tries, err, want+1)
+		}
+	}
+	mustArchive(t, device, itemPlace{5, 1})
+	must(t, d.HistoryArrived(ctx, "a"))
+	wantStates(t, d, "a building")
+	if list, err := d.HistoryBatches(ctx, "a"); err != nil || len(list) != 0 {
+		t.Errorf("batches = %+v, %v, want none before it is ready", list, err)
+	}
+
+	old, chats := mustOpenBuild(t, d, "a")
+	must(t, d.AwaitHistory(ctx, "a")) // another pairing
+	mustArchive(t, device, itemPlace{6, 1})
+	must(t, d.HistoryArrived(ctx, "a"))
+	wantStates(t, d, "a dropped", "a building")
+	items, err := old.Items(ctx, chats[0], 10)
+	must(t, err)
+	if err := old.Store(ctx, chats[0], items, HistoryChat{}, nil, nil); !errors.Is(err, ErrNoBatch) {
+		t.Errorf("to a dropped batch: %v, want ErrNoBatch", err)
+	}
+	available := Event{AccountID: "a", Kind: "history_available", DedupKey: "k"}
+	if err := old.Finish(ctx, available); !errors.Is(err, ErrNoBatch) {
+		t.Errorf("a dropped batch: %v, want ErrNoBatch", err)
+	}
+	if n := TestCount(t, d, `SELECT count(*) FROM outbox`); n != 0 {
+		t.Error("a batch that is not ready was told of")
+	}
+	b, _ := mustOpenBuild(t, d, "a")
+	must(t, b.Finish(ctx, available))
+	must(t, d.SweepHistory(ctx))
+	wantStates(t, d, "a ready")
+	if n := TestCount(t, d, `SELECT count(*) FROM outbox`); n != 1 {
+		t.Errorf("told %d times, want once", n)
+	}
+	if b, err := d.OpenHistoryBuild(ctx, "a"); err != nil || b != nil {
+		t.Errorf("build = %v, %v, want nothing to build", b, err)
+	}
+}
+
+func TestStoredHistory(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	device := mustLink(t, d, "a")
+	must(t, d.AwaitHistory(ctx, "a"))
+	mustArchive(t, device, itemPlace{5, 1}, itemPlace{6, 1})
+	must(t, d.HistoryArrived(ctx, "a"))
+	b, chats := mustOpenBuild(t, d, "a")
+	message := func(text any) Event {
+		return Event{Kind: "message", Source: "history", Data: map[string]any{"text": text}}
+	}
+	for range 2 {
+		items, err := b.Items(ctx, chats[0], 1)
+		must(t, err)
+		must(t, b.Store(ctx, chats[0], items, HistoryChat{Chat: "c", Name: "a\x00b", Kind: "person"}, []Event{
+			message("a\x00"), message(func() {}), {Kind: "reaction"},
+		}, map[string]int64{"system": 2, "empty": 0}))
+	}
+	must(t, b.SkipChat(ctx, chats[0], "no_chat"))
+	if _, left := mustOpenBuild(t, d, "a"); len(left) != 0 {
+		t.Errorf("%d chats are left, want none after the last was left out", len(left))
+	}
+	must(t, b.Finish(ctx, Event{AccountID: "a", DedupKey: "k"}))
+	list, err := d.HistoryBatches(ctx, "a")
+	must(t, err)
+	if got := fmt.Sprintf("%+v", list); got != fmt.Sprintf(
+		"[{ID:%d Status:ready Total:4 Acked:0 Skipped:map[damaged:2 no_chat:2 system:4]}]", b.BatchID) {
+		t.Errorf("batches = %s", got)
+	}
+	named, err := d.HistoryChats(ctx, "a", b.BatchID)
+	must(t, err)
+	if len(named) != 1 || named[0].Name != "a\ufffdb" || named[0].Count != 2 {
+		t.Errorf("chats = %+v", named)
+	}
+	page, more, err := d.HistoryPage(ctx, "a", b.BatchID, 0, 1)
+	if err != nil || !more || len(page) != 1 || string(page[0].Data) != `{"text": "a`+"\ufffd"+`"}` {
+		t.Errorf("page = %+v, %v, %v", page, more, err)
+	}
+}
+
+func TestLostBindingDropsTheHistory(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	a, b := mustLink(t, d, "a"), mustLink(t, d, "b")
+	for account, device := range map[string]*signalstore.Device{"a": a, "b": b} {
+		must(t, d.AwaitHistory(ctx, account))
+		mustArchive(t, device, itemPlace{5, 1})
+		must(t, d.HistoryArrived(ctx, account))
+	}
+	archives := func() []string {
+		return queryStrings(t, d, `SELECT DISTINCT account_id FROM signalmeow_backup_message ORDER BY 1`)
+	}
+	must(t, d.SweepHistory(ctx))
+	if got := archives(); len(got) != 2 {
+		t.Errorf("archives = %q, want both that are being built", got)
+	}
+	// Another account takes the Signal account over.
+	must(t, d.Unbind(ctx, "a"))
+	must(t, d.Bind(ctx, Binding{AccountID: "c", ACI: a.ACI, DeviceID: 3}))
+	must(t, d.SweepHistory(ctx))
+	wantStates(t, d, "b building")
+	if got := archives(); !slices.Equal(got, []string{b.ACI.String()}) {
+		t.Errorf("archives = %q, want b's only", got)
+	}
+	// Paired again: what has arrived stays, what was waited for has another key.
+	must(t, d.AwaitHistory(ctx, "b"))
+	must(t, d.Bind(ctx, Binding{AccountID: "b", ACI: b.ACI, DeviceID: 4}))
+	wantStates(t, d, "b building")
+}
+
+// More than one chunk of everything.
+func TestSweepTakesManyRows(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	device := mustLink(t, d, "a")
+	mustArchive(t, device, itemPlace{1 << 40, 1})
+	const many = 2*historyChunk + 1
+	TestExec(t, d, `INSERT INTO signalmeow_backup_message (account_id, chat_id, sender_id, message_id, data)
+		SELECT $1, 1, 1, n, '' FROM generate_series(1, $2) n`, device.ACI.String(), many)
+	TestExec(t, d, `INSERT INTO history_batches (account_id, status, total, used_at) VALUES ('a', 'ready', $1, now())`, many)
+	TestExec(t, d, `INSERT INTO history_events (batch_id, payload) SELECT batch_id, '{}' FROM history_batches, generate_series(1, $1)`, many)
+	id := int64(TestCount(t, d, `SELECT batch_id FROM history_batches`))
+	b, err := d.AckHistory(ctx, "a", id, 1<<62)
+	if err != nil || b.Status != HistoryDone || b.Acked != many {
+		t.Errorf("batch = %+v, %v", b, err)
+	}
+	if n := TestCount(t, d, `SELECT count(*) FROM history_events`); n != many-historyChunk {
+		t.Errorf("%d events are left to the sweep, want all but one chunk", n)
+	}
+	must(t, d.SweepHistory(ctx))
+	if n := TestCount(t, d, `SELECT (SELECT count(*) FROM history_events) + (SELECT count(*) FROM signalmeow_backup_message)
+		+ (SELECT count(*) FROM signalmeow_backup_recipient)`); n != 0 {
+		t.Errorf("%d rows are left", n)
+	}
+}

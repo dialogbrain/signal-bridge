@@ -18,8 +18,10 @@ import (
 var ErrBadMediaRef = errors.New("not a reference of a file of the account")
 
 const (
-	// mediaRefVersion is the first byte of every reference.
+	// The first byte of every reference. In one of a mediaRefPlain the digest is that of
+	// the decrypted file.
 	mediaRefVersion = 1
+	mediaRefPlain   = 2
 	mediaKeySize    = 64 // of the two keys of a file
 	mediaDigestSize = 32
 	// maxMediaType is longer than any type that is served as what it is.
@@ -57,6 +59,21 @@ func NewMediaRefs(key string) (*MediaRefs, error) {
 // Ref returns a reference, for the path of a URL, of a file that the account has
 // received, or "" when the file cannot be fetched. It is another one each time.
 func (r *MediaRefs) Ref(aci uuid.UUID, p *signalpb.AttachmentPointer) string {
+	return r.ref(mediaRefVersion, aci, p)
+}
+
+// HistoryRef is Ref for a file of a history. The phone has often forgotten the digest of
+// one that it has downloaded, and tells the hash of the decrypted file instead.
+func (r *MediaRefs) HistoryRef(aci uuid.UUID, p *signalpb.AttachmentPointer, plainHash []byte) string {
+	if p.Digest != nil || plainHash == nil {
+		return r.Ref(aci, p)
+	}
+	p = proto.CloneOf(p)
+	p.Digest = plainHash
+	return r.ref(mediaRefPlain, aci, p)
+}
+
+func (r *MediaRefs) ref(kind byte, aci uuid.UUID, p *signalpb.AttachmentPointer) string {
 	if !fetchable(p) {
 		return ""
 	}
@@ -70,7 +87,7 @@ func (r *MediaRefs) Ref(aci uuid.UUID, p *signalpb.AttachmentPointer) string {
 	if err != nil {
 		return ""
 	}
-	version := []byte{mediaRefVersion}
+	version := []byte{kind}
 	return base64.RawURLEncoding.EncodeToString(r.aead.Seal(version, nil, plain, version))
 }
 
@@ -83,19 +100,23 @@ func fetchable(p *signalpb.AttachmentPointer) bool {
 		len(p.GetKey()) == mediaKeySize && len(p.GetDigest()) == mediaDigestSize && p.Size != nil
 }
 
-// open returns the pointer of a reference, or ErrBadMediaRef.
-func (r *MediaRefs) open(aci uuid.UUID, ref string) (*signalpb.AttachmentPointer, error) {
+// open returns the pointer of a reference, or ErrBadMediaRef. plainHash is there when the
+// pointer has no digest: see HistoryRef.
+func (r *MediaRefs) open(aci uuid.UUID, ref string) (p *signalpb.AttachmentPointer, plainHash []byte, err error) {
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(ref)
-	if err != nil || len(raw) == 0 || raw[0] != mediaRefVersion || strings.ContainsAny(ref, "\r\n") {
-		return nil, ErrBadMediaRef
+	if err != nil || len(raw) == 0 || raw[0] != mediaRefVersion && raw[0] != mediaRefPlain || strings.ContainsAny(ref, "\r\n") {
+		return nil, nil, ErrBadMediaRef
 	}
 	plain, err := r.aead.Open(nil, nil, raw[1:], raw[:1])
 	if err != nil || len(plain) < len(aci) || uuid.UUID(plain[:len(aci)]) != aci {
-		return nil, ErrBadMediaRef
+		return nil, nil, ErrBadMediaRef
 	}
-	p := &signalpb.AttachmentPointer{}
+	p = &signalpb.AttachmentPointer{}
 	if proto.Unmarshal(plain[len(aci):], p) != nil {
-		return nil, ErrBadMediaRef
+		return nil, nil, ErrBadMediaRef
 	}
-	return p, nil
+	if raw[0] == mediaRefPlain {
+		p.Digest, plainHash = nil, p.Digest
+	}
+	return p, plainHash, nil
 }

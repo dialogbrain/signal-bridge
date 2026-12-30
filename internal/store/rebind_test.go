@@ -23,7 +23,7 @@ func addData(t *testing.T, ctx context.Context, d *DB, account, key string) {
 	t.Helper()
 	mustExec(t, ctx, d, `INSERT INTO outbox (account_id, dedup_key, payload) VALUES ($1, $2, '{}')`, account, key)
 	mustExec(t, ctx, d, `
-		WITH b AS (INSERT INTO history_batches (account_id, sync_type) VALUES ($1, $2) RETURNING batch_id)
+		WITH b AS (INSERT INTO history_batches (account_id, status) VALUES ($1, $2) RETURNING batch_id)
 		INSERT INTO history_events (batch_id, payload) SELECT batch_id, '{}' FROM b`, account, key)
 	mustExec(t, ctx, d, `INSERT INTO sends (account_id, chat, kind, ts, content, attempt, state)
 		VALUES ($1, $2, 'message', 1, '', gen_random_uuid(), 'sent')`, account, key)
@@ -36,7 +36,7 @@ func snapshot(t *testing.T, d *DB) []string {
 	return queryStrings(t, d, `
 		SELECT 'bindings ' || account_id || ' ' || aci || ' ' || coalesce(confirmed_at::text, '-') FROM bindings
 		UNION ALL SELECT 'outbox ' || account_id || ' ' || dedup_key FROM outbox
-		UNION ALL SELECT 'history ' || account_id || ' ' || sync_type FROM history_batches
+		UNION ALL SELECT 'history ' || account_id || ' ' || status FROM history_batches
 		UNION ALL SELECT 'sends ' || account_id || ' ' || chat FROM sends
 		UNION ALL SELECT 'chats ' || account_id || ' ' || chat FROM chats
 		ORDER BY 1`)
@@ -73,7 +73,7 @@ func TestRebindMovesEverything(t *testing.T) {
 	}
 	got := queryStrings(t, d, `
 		SELECT 'outbox ' || account_id || ' ' || dedup_key FROM outbox
-		UNION ALL SELECT 'history ' || account_id || ' ' || sync_type
+		UNION ALL SELECT 'history ' || account_id || ' ' || status
 		  FROM history_batches JOIN history_events USING (batch_id)
 		UNION ALL SELECT 'sends ' || account_id || ' ' || chat FROM sends
 		UNION ALL SELECT 'chats ' || account_id || ' ' || chat FROM chats
@@ -373,7 +373,7 @@ func TestRebindWaitsForRunningWriters(t *testing.T) {
 		"sends": `INSERT INTO sends (account_id, chat, kind, ts, content, attempt, state)
 			VALUES ('from', 'late', 'message', 1, '', gen_random_uuid(), 'sent')`,
 		"chats": `INSERT INTO chats (account_id, chat) VALUES ('from', 'late')`,
-		"history_batches": `INSERT INTO history_batches (account_id, sync_type)
+		"history_batches": `INSERT INTO history_batches (account_id, status)
 			VALUES ('from', 'late')`,
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -56,8 +56,8 @@ func TestEnvelopeTimeIsAlwaysRFC3339(t *testing.T) {
 		"9999-12-31T23:59:59.999Z": time.Date(60000, 1, 1, 0, 0, 0, 0, time.UTC),
 		"0000-01-01T00:00:00.000Z": time.Date(-5, 1, 1, 0, 0, 0, 0, time.UTC),
 	} {
-		if got := envelopeTime(ts); got != want {
-			t.Errorf("envelopeTime(%v) = %s, want %s", ts, got, want)
+		if got := FormatTime(ts); got != want {
+			t.Errorf("FormatTime(%v) = %s, want %s", ts, got, want)
 		}
 	}
 }

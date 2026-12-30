@@ -44,23 +44,31 @@ CREATE TABLE IF NOT EXISTS suspended (
     suspended_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- History received from the phone, pulled in pages. A batch is 'writing' until
--- its last page is stored, then 'ready', 'importing' and 'done'.
+-- History received from a phone, pulled in pages. A batch is 'waiting' until the phone
+-- has sent its archive, 'building' while events are made of it, then 'ready', 'importing'
+-- from the first page on and 'done' after the last. 'expired': nobody has asked for it
+-- for 14 days. 'dropped': the account has lost its link, and the rows are to be removed.
+--
+-- tries counts how often the archive could not be fetched or read. chat_id, message_id
+-- and sender_id are the last item of the library's archive that was worked on. total
+-- counts the events, acked those that were acknowledged, up to the id ack_through, and
+-- skipped the items that were left out, by reason. used_at is when it became ready, or
+-- was last asked for.
 CREATE TABLE IF NOT EXISTS history_batches (
-    batch_id     BIGSERIAL PRIMARY KEY,
-    account_id   TEXT NOT NULL,
-    sync_type    TEXT NOT NULL,
-    total        INT NOT NULL DEFAULT 0,
-    status       TEXT NOT NULL DEFAULT 'writing',
-    ack_through  BIGINT NOT NULL DEFAULT 0,
-    last_error   TEXT,
-    received_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    announced_at TIMESTAMPTZ,
-    done_at      TIMESTAMPTZ,
-    device_phone TEXT
+    batch_id    BIGSERIAL PRIMARY KEY,
+    account_id  TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    tries       INT NOT NULL DEFAULT 0,
+    chat_id     BIGINT,
+    message_id  BIGINT,
+    sender_id   BIGINT,
+    total       BIGINT NOT NULL DEFAULT 0,
+    acked       BIGINT NOT NULL DEFAULT 0,
+    ack_through BIGINT NOT NULL DEFAULT 0,
+    skipped     JSONB NOT NULL DEFAULT '{}',
+    used_at     TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS history_batches_open_idx
-    ON history_batches (account_id) WHERE status IN ('ready', 'importing');
+CREATE INDEX IF NOT EXISTS history_batches_account_idx ON history_batches (account_id);
 
 -- A stored payload never contains an account id (see outbox).
 CREATE TABLE IF NOT EXISTS history_events (
@@ -69,6 +77,19 @@ CREATE TABLE IF NOT EXISTS history_events (
     payload  JSONB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_events_batch_idx ON history_events (batch_id, id);
+
+-- The chats of a batch. count, oldest and newest are of its messages, the times in Unix
+-- milliseconds.
+CREATE TABLE IF NOT EXISTS history_chats (
+    batch_id BIGINT NOT NULL REFERENCES history_batches (batch_id) ON DELETE CASCADE,
+    chat     TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    count    BIGINT NOT NULL,
+    oldest   BIGINT NOT NULL,
+    newest   BIGINT NOT NULL,
+    PRIMARY KEY (batch_id, chat)
+);
 
 -- What became of each message, edit, deletion and reaction we sent (kind), for 8
 -- days. ts is its time in Unix milliseconds, content a hash of what was asked for

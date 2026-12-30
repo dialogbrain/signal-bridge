@@ -28,6 +28,8 @@ const (
 	maxOpenConns = 30
 	maxIdleConns = 5
 	maxLocks     = 20
+	// maxHistoryConns is two for the archives that are built and one for the removal of old ones.
+	maxHistoryConns = 3
 	// maxClientConns is for all Signal clients together.
 	maxClientConns = 20
 	// CloseWithin is how long DB.Close waits for a Signal client that still uses its
@@ -44,6 +46,10 @@ type DB struct {
 	locks   *sql.DB
 	clients *pgxpool.Pool
 	signal  *signalstore.Container
+	// history is this same database for the work on archives, which can take long: on a
+	// small pool of its own, so that it keeps nobody waiting. It has nothing but db and
+	// signal.
+	history *DB
 	// process is how the connection of the process lock is made.
 	process *pgx.ConnConfig
 	// checkEvery is lockCheckEvery. Replaced by tests.
@@ -75,12 +81,21 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+	historyDB := stdlib.OpenDB(*cfg)
+	historyDB.SetMaxOpenConns(maxHistoryConns)
+	history, err := dbutil.NewWithDB(historyDB, "pgx")
+	if err != nil {
+		clients.Close()
+		_ = errors.Join(historyDB.Close(), sqlDB.Close())
+		return nil, err
+	}
 	locks := stdlib.OpenDB(*cfg)
 	locks.SetMaxOpenConns(maxLocks)
 	process := cfg.Copy()
 	maps.Copy(process.RuntimeParams, lockKeepAlive)
 	return &DB{
 		db: db, locks: locks, clients: clients, signal: signalstore.NewStore(db, dbutil.NoopLogger), process: process,
+		history:    &DB{db: history, signal: signalstore.NewStore(history, dbutil.NoopLogger)},
 		checkEvery: lockCheckEvery,
 	}, nil
 }
@@ -88,7 +103,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 // Close closes the connection pools. A lock still held stays until it is
 // unlocked or the process ends.
 func (d *DB) Close() error {
-	return errors.Join(closeClientPool(d.clients), d.locks.Close(), d.db.Close())
+	return errors.Join(closeClientPool(d.clients), d.history.db.Close(), d.locks.Close(), d.db.Close())
 }
 
 // Signal is the library's store of device keys and sessions.
@@ -138,6 +153,12 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	if err := d.signal.Upgrade(ctx); err != nil {
 		return fmt.Errorf("upgrade the Signal tables: %w", err)
+	}
+	// The library reads an archive in another order: see HistoryBuild.Items.
+	if _, err := d.db.Exec(ctx, `
+		CREATE INDEX IF NOT EXISTS history_items_idx
+		    ON signalmeow_backup_message (account_id, chat_id, message_id, sender_id)`); err != nil {
+		return fmt.Errorf("index the archives: %w", err)
 	}
 	return nil
 }

@@ -220,6 +220,9 @@ type openClient struct {
 	handler  *handler
 	// disconnect ends the context the client was connected with.
 	disconnect context.CancelFunc
+	// endHistory ends followHistory, and historyOver is closed when it has ended.
+	endHistory  context.CancelFunc
+	historyOver chan struct{}
 }
 
 // open makes the account's client and connects it. The lock of the Signal account
@@ -272,6 +275,12 @@ func (m *Manager) open(r *run) (*openClient, *store.Binding, error) {
 	m.mu.Lock()
 	r.client = c.client
 	m.mu.Unlock()
+	following, endHistory := context.WithCancel(context.Background())
+	c.endHistory, c.historyOver = endHistory, make(chan struct{})
+	go func() {
+		defer close(c.historyOver)
+		m.followHistory(following, r.log, r.accountID, c.client, device.EphemeralBackupKey != nil)
+	}()
 	return c, b, nil
 }
 
@@ -334,12 +343,13 @@ func (m *Manager) setConnected(r *run, connected bool) {
 	r.connected = connected
 }
 
-// close stops the client and returns when it has stopped and none of its events
-// is being handled.
+// close stops the client and returns when it has stopped, none of its events is being
+// handled, and nothing works on the account's history.
 func (m *Manager) close(r *run, c *openClient) {
 	m.mu.Lock()
 	r.client, r.connected = nil, false
 	m.mu.Unlock()
+	c.endHistory()
 	c.client.PrepareStop() // before its events are refused
 	c.handler.cancel()
 	for failures := 0; ; failures++ {
@@ -351,6 +361,7 @@ func (m *Manager) close(r *run, c *openClient) {
 		<-m.After(pause(failures))
 	}
 	c.handler.close()
+	<-c.historyOver
 	c.disconnect()
 }
 

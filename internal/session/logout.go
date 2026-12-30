@@ -46,7 +46,7 @@ func (m *Manager) Logout(accountID string) error {
 	m.mu.Lock()
 	m.accounts[accountID].wanted = false
 	m.mu.Unlock()
-	return m.deleteKeys(context.Background(), b.ACI, func(ctx context.Context) error {
+	return m.deleteKeys(context.Background(), accountID, b.ACI, func(ctx context.Context) error {
 		return m.DB.MarkLoggedOut(ctx, accountID)
 	})
 }
@@ -88,9 +88,16 @@ type unlinkError struct{ error }
 func (e unlinkError) Unwrap() error { return e.error }
 
 // deleteKeys deletes the keys of a Signal account, whose lock the caller holds,
-// together with what record writes, both or neither.
-func (m *Manager) deleteKeys(ctx context.Context, aci uuid.UUID, record func(ctx context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
+// together with what record writes, both or neither. Before that it deletes the account's
+// history, which can be large. The client has stopped.
+func (m *Manager) deleteKeys(ctx context.Context, accountID string, aci uuid.UUID, record func(ctx context.Context) error) error {
+	dropping, cancel := context.WithTimeout(ctx, dropWithin)
+	defer cancel()
+	if err := m.DB.DropHistory(dropping, accountID, aci.String()); err != nil {
+		return err
+	}
+	m.sweepSoon()
+	ctx, cancel = context.WithTimeout(ctx, databaseTimeout)
 	defer cancel()
 	return m.DB.Txn(ctx, func(ctx context.Context) error {
 		if err := record(ctx); err != nil {
@@ -132,7 +139,7 @@ func (m *Manager) recordLoggedOut(ctx context.Context, accountID string, b *stor
 	if !stored {
 		return errors.New("the logged_out event is not stored")
 	}
-	return m.deleteKeys(ctx, b.ACI, func(ctx context.Context) error {
+	return m.deleteKeys(ctx, accountID, b.ACI, func(ctx context.Context) error {
 		return m.DB.MarkLoggedOut(ctx, accountID)
 	})
 }

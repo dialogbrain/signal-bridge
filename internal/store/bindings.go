@@ -39,8 +39,18 @@ var (
 
 // Bind stores the link a pairing has just made, not ready yet (see MarkReady).
 // A zero PairedAt means now; the other times of b are ignored. Binding an
-// account to the same ACI again starts it over, keeping only ConfirmedAt.
+// account to the same ACI again starts it over, keeping only ConfirmedAt, and a history
+// that has arrived.
 func (d *DB) Bind(ctx context.Context, b Binding) error {
+	return d.Txn(ctx, func(ctx context.Context) error {
+		if err := d.bind(ctx, b); err != nil {
+			return err
+		}
+		return d.NoHistory(ctx, b.AccountID) // the new device has another key for it, or none
+	})
+}
+
+func (d *DB) bind(ctx context.Context, b Binding) error {
 	var pairedAt *time.Time
 	if !b.PairedAt.IsZero() {
 		pairedAt = &b.PairedAt
@@ -114,12 +124,14 @@ func (d *DB) List(ctx context.Context) ([]Binding, error) {
 	return out, nil
 }
 
-// Unbind removes the account's binding, if it has one.
+// Unbind removes the account's binding, if it has one, and with it the account's history.
 func (d *DB) Unbind(ctx context.Context, accountID string) error {
-	if _, err := d.db.Exec(ctx, `DELETE FROM bindings WHERE account_id = $1`, accountID); err != nil {
-		return fmt.Errorf("remove the binding: %w", err)
-	}
-	return nil
+	return d.Txn(ctx, func(ctx context.Context) error {
+		if _, err := d.db.Exec(ctx, `DELETE FROM bindings WHERE account_id = $1`, accountID); err != nil {
+			return fmt.Errorf("remove the binding: %w", err)
+		}
+		return d.dropBatches(ctx, accountID)
+	})
 }
 
 // MarkReady records that the pairing has ended well.

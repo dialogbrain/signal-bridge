@@ -7,7 +7,8 @@ This is an unofficial project. It is not affiliated with, endorsed by or
 supported by Signal Messenger or the Signal Technology Foundation.
 
 It is in early development: so far it creates its database, keeps linked accounts
-connected, posts what they receive, and sends messages and files for them.
+connected, posts what they receive, sends messages and files for them, and hands over the
+message history of the phone.
 
 ## Build
 
@@ -60,7 +61,7 @@ was killed, or has lost the lock) first waits 40 seconds. This holds as long as
 the old process runs at all: one that is frozen for longer than that, with its
 machine, and then goes on, is not covered.
 
-The bridge opens up to 71 connections to Postgres.
+The bridge opens up to 74 connections to Postgres.
 
 Files need room. At most two at a time are uploaded, and each is in memory up to three
 times meanwhile: allow 6 times `MAX_OUTBOUND_MEDIA_BYTES`, which is 600 MB by default,
@@ -68,6 +69,10 @@ on top of what the bridge needs without files (two of 100 MB took 520 MB when me
 Received files are never in memory as a whole. The spool holds at most the two files that
 are uploaded and four received ones, one of them larger than 25 MB: 400 MB by default.
 Its files are freed by the system when the process ends, in whatever way.
+
+The archive of a [history](#history) is stored in the system's directory for temporary
+files while it is read, at most two at a time, and has no limit of its own. It has the texts
+but not the files of the phone.
 
 ## Events
 
@@ -78,8 +83,9 @@ until the answer is a 2xx:
      "ts":"2025-01-01T00:00:00.000Z","source":"","data":{...}}
 
 `event` is `message`, `reaction`, `edit`, `delete`, `receipt`, `read_self`,
-`group_changed`, `identity_merged`, `logged_out` or `typing`. A typing notice is
-posted once, has no `id` and may be missed. What to know about `data`:
+`group_changed`, `identity_merged`, `history_available` (see [History](#history)),
+`logged_out` or `typing`. A typing notice is posted once, has no `id` and may be missed.
+What to know about `data`:
 
 - Signal has no message ids: a message is its author and its time in Unix
   milliseconds. `message_ref` is `signal:<author>:<ms>`, and `chat` is
@@ -217,6 +223,55 @@ take a while; a caller who takes nothing for 60 seconds is cut off.
   wait and go out in their turn. After 45 seconds their requests are answered with
   `in_progress`, and `GET /accounts/{id}/sends/{timestamp}` tells later what became of them.
   One whose turn has not come after 5 minutes is `failed` because of a `timeout`.
+
+## History
+
+Whoever links an account can choose on the phone to transfer the message history. The phone
+then uploads an archive, for which it has an hour, and the bridge makes events of it. When
+all are there it posts the event `history_available` with `{"batch_id","total"}`. If the
+user has chosen not to transfer it, nothing is posted. If the archive cannot be read, the
+`last_error` of the account is `history_unreadable`, and the account works all the same.
+
+New messages are delivered meanwhile. Only while the archive itself is being stored, which
+takes some seconds for each 100000 messages, one from somebody who has not written since
+the account was connected waits for the end of that, and those after it too.
+
+| `/accounts/{id}/history/batches...` | |
+|---|---|
+| `GET` | `{"batches":[{"id","status","total","acked","skipped"}]}` |
+| `GET /{batch}/chats` | `{"chats":[{"chat","name","kind","count","oldest","newest"}]}`, to choose from before anything is imported |
+| `GET /{batch}/events?after=0&limit=200` | `{"events":[{"id","event","ts","source":"history","data"}],"next_after"}` |
+| `POST /{batch}/ack` | `{"through":<event id>}`, answers with the batch |
+
+Read a page, store it, acknowledge the last `id` of it, and ask for the next page with
+`next_after`, which is `null` on the last one. `limit` is at most 500. Acknowledged events
+are deleted, and after the last one so is the archive, so acknowledge only what is stored.
+An `ack` can be repeated, and one past the last `id` ends the whole batch. If there are no
+events, `{"through":0}` ends it. A page that was not acknowledged can be read again.
+
+`status` is `ready`, `importing` from the first page on, `done` after the last `ack` (then
+the events and chats answer with 409 `batch_done`), or `expired` when nobody has asked for
+14 days (410 `batch_expired`). A batch goes along when the link moves to another account
+id. It is gone, 404 `unknown_batch`, when the account loses its link.
+
+An event is what it would have been when it was new, with these differences:
+
+- `data` has `"history":true` and `author_name`, which is empty when the phone knows none.
+- The chat with the newest message comes first with all its events, then the next. Inside a
+  chat the oldest come first, in the order of the times in the archive.
+- An edited message comes once, with its newest `text`. `timestamp` and `message_ref` have
+  its first time, and `edit_timestamps` every time it has ever had.
+- The reactions a message has now come right after it, as events of their own.
+- `kind` can also be `deleted`: somebody has deleted the message, and nothing else is known
+  of it.
+- Many older files are no longer on Signal's servers. They have `"available":false` and no
+  `ref`: they are on the phone only. A `ref` can turn out to be `expired`.
+
+In `chats`, `kind` is `person`, `group` or `self`, `count` is the number of messages, and
+`oldest` and `newest` are times in Unix milliseconds. `skipped` counts what no event was made
+of: `no_chat` (Signal's own notes, for one), `no_author`, `no_date`, `system` (changes of a
+group, calls), `empty`, `reaction` and `damaged`. Of calls, changes of a group and answers to
+stories most are left out before anything is counted.
 
 ## Test
 

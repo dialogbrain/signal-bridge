@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
@@ -101,6 +102,8 @@ type Deps struct {
 	Media   *signal.Media
 	Sources *source.Sources
 	Spool   *spool.Dir
+	// HistoryRef makes the references of the files in a history: that of signal.MediaRefs.
+	HistoryRef func(aci uuid.UUID, p *signalpb.AttachmentPointer, plainHash []byte) string
 	// Now and After are the clock; nil means the real one.
 	Now   func() time.Time
 	After func(time.Duration) <-chan time.Time
@@ -153,6 +156,13 @@ type Manager struct {
 	// unlinkFailed is used by the reaper's goroutine only.
 	unlinkFailed map[string]unlinkFailure
 
+	// builds has an element for each history events are being made of.
+	builds chan struct{}
+	// sweeping lets one goroutine at a time remove old history.
+	sweeping sync.Mutex
+	// historyPage is historyItems. Replaced by tests.
+	historyPage int
+
 	// rebind is DB.Rebind. Replaced by tests.
 	rebind func(ctx context.Context, from, to string) error
 }
@@ -181,6 +191,8 @@ func New(deps Deps) *Manager {
 	return &Manager{
 		Deps:         deps,
 		uploads:      make(chan struct{}, maxUploads),
+		builds:       make(chan struct{}, maxBuilds),
+		historyPage:  historyItems,
 		working:      working,
 		endWork:      endWork,
 		accounts:     make(map[string]*account),

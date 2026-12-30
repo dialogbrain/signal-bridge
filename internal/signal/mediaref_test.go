@@ -78,7 +78,7 @@ func TestRef(t *testing.T) {
 		}
 		want := proto.Clone(p).(*signalpb.AttachmentPointer)
 		want.FileName = nil // not needed to fetch the file
-		if got, err := refs.open(testSelf.ACI, ref); err != nil || !proto.Equal(got, want) {
+		if got, _, err := refs.open(testSelf.ACI, ref); err != nil || !proto.Equal(got, want) {
 			t.Errorf("%s: open = %v, %v, want %v", name, got, err, want)
 		}
 		if !proto.Equal(p, before) {
@@ -88,7 +88,7 @@ func TestRef(t *testing.T) {
 	long := refs.Ref(testSelf.ACI, pointer(func(p *signalpb.AttachmentPointer) {
 		p.ContentType = proto.String(strings.Repeat("a", 1<<20))
 	}))
-	if p, err := refs.open(testSelf.ACI, long); err != nil || p.GetContentType() != "" || len(long) > 400 {
+	if p, _, err := refs.open(testSelf.ACI, long); err != nil || p.GetContentType() != "" || len(long) > 400 {
 		t.Errorf("open = %v, %v, want no type instead of a long one", p, err)
 	}
 }
@@ -97,7 +97,7 @@ func TestRefOfAnotherAccountRefused(t *testing.T) {
 	refs := testRefs(t)
 	ref := refs.Ref(testSelf.ACI, pointer(nil))
 	for _, aci := range []uuid.UUID{uuid.New(), testSelf.PNI, uuid.Nil} {
-		if p, err := refs.open(aci, ref); !errors.Is(err, ErrBadMediaRef) || p != nil {
+		if p, _, err := refs.open(aci, ref); !errors.Is(err, ErrBadMediaRef) || p != nil {
 			t.Errorf("open = %v, %v, want ErrBadMediaRef", p, err)
 		}
 	}
@@ -123,7 +123,7 @@ func TestEventWithAnotherRefIsStoredOnce(t *testing.T) {
 	list := Convert(testSelf, message, func(p *signalpb.AttachmentPointer) string { return refs.Ref(testSelf.ACI, p) })
 	files := list[0].Data["attachments"].([]any)
 	fine, bad := files[0].(object), files[1].(object)
-	if _, err := refs.open(testSelf.ACI, fine["ref"].(string)); err != nil || fine["available"] != true {
+	if _, _, err := refs.open(testSelf.ACI, fine["ref"].(string)); err != nil || fine["available"] != true {
 		t.Errorf("attachment = %v, %v, want one that can be fetched", fine, err)
 	}
 	if bad["ref"] != "" || bad["available"] != false {
@@ -143,13 +143,13 @@ func TestTamperedRefRefused(t *testing.T) {
 		bad = append(bad, ref[:i]+string(other)+ref[i+1:])
 	}
 	for _, r := range bad {
-		if p, err := refs.open(testSelf.ACI, r); !errors.Is(err, ErrBadMediaRef) || p != nil {
+		if p, _, err := refs.open(testSelf.ACI, r); !errors.Is(err, ErrBadMediaRef) || p != nil {
 			t.Errorf("open(%.80q) = %v, %v, want ErrBadMediaRef", r, p, err)
 		}
 	}
 	others, err := NewMediaRefs(base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	must(t, err)
-	if _, err := others.open(testSelf.ACI, ref); !errors.Is(err, ErrBadMediaRef) {
+	if _, _, err := others.open(testSelf.ACI, ref); !errors.Is(err, ErrBadMediaRef) {
 		t.Errorf("with another key: %v, want ErrBadMediaRef", err)
 	}
 }

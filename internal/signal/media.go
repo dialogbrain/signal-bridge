@@ -105,7 +105,7 @@ func (s spooled) Close() error {
 
 // Open fetches the file of a reference that was made for the account.
 func (m *Media) Open(ctx context.Context, aci uuid.UUID, ref string) (*MediaFile, error) {
-	p, err := m.refs.open(aci, ref)
+	p, plainHash, err := m.refs.open(aci, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func (m *Media) Open(ctx context.Context, aci uuid.UUID, ref string) (*MediaFile
 	if size <= largeMedia {
 		limit = min(limit, largeMedia) // it has the slot of a small one
 	}
-	if err := download(ctx, p, f, encryptedSize(limit), m.stall); err != nil {
+	if err := download(ctx, p, plainHash, f, encryptedSize(limit), m.stall); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
@@ -170,14 +170,16 @@ func encryptedSize(size int64) int64 { return size + size/20 + 1024 }
 // download writes a file, decrypted, to f, which must be empty. limit is for what comes
 // from the CDN, whatever the sender and the CDN say it is, and nothing over it is
 // written. It fails when nothing comes for the time of stall.
-func download(ctx context.Context, p *signalpb.AttachmentPointer, f *os.File, limit int64, stall time.Duration) error {
+func download(
+	ctx context.Context, p *signalpb.AttachmentPointer, plainHash []byte, f *os.File, limit int64, stall time.Duration,
+) error {
 	fetching, cancel := context.WithCancel(ctx)
 	defer cancel()
 	t := &transfer{left: limit, stall: stall, timer: time.AfterFunc(stall, cancel)}
 	defer t.timer.Stop()
 	err := func() (err error) {
 		defer recovered(&err) // the library panics on some files
-		_, err = signalmeow.DownloadAttachmentWithPointer(context.WithValue(fetching, transferKey{}, t), p, nil, f)
+		_, err = signalmeow.DownloadAttachmentWithPointer(context.WithValue(fetching, transferKey{}, t), p, plainHash, f)
 		return err
 	}()
 	if err == nil {

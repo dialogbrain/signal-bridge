@@ -82,11 +82,8 @@ func (w written) dataMessage(m *signalpb.DataMessage, revision uint32) []store.E
 		e.Data["system"] = map[string]any{"type": "expire_timer", "seconds": m.GetExpireTimer()}
 		list = append(list, e)
 	case reaction != nil && m.GetStoryContext() == nil: // stories never reach the receiver
-		list = append(list, w.event(kindReaction, ms, map[string]any{
-			"target_author":    idText(aciOf(reaction.GetTargetAuthorAci(), reaction.GetTargetAuthorAciBinary())),
-			"target_timestamp": reaction.GetTargetSentTimestamp(),
-			"emoji":            reaction.GetEmoji(), "removed": reaction.GetRemove(), "timestamp": ms,
-		}))
+		target := idText(aciOf(reaction.GetTargetAuthorAci(), reaction.GetTargetAuthorAciBinary()))
+		list = append(list, w.reaction(target, reaction.GetTargetSentTimestamp(), reaction.GetEmoji(), reaction.GetRemove(), ms))
 	case m.GetDelete() != nil: // everybody can delete their own messages only
 		list = append(list, w.event(kindDelete, ms, map[string]any{
 			"target_author": authorName(w.author), "by_admin": false,
@@ -99,23 +96,39 @@ func (w written) dataMessage(m *signalpb.DataMessage, revision uint32) []store.E
 			"target_timestamp": target.GetTargetSentTimestamp(),
 		}))
 	default:
-		if kind := contentKind(m); kind != "" {
-			e := w.message(m, kind)
-			if m.GetStoryContext() != nil {
-				e.Data["story_reply"] = true
-			}
-			if field := firstField(m, besideContent); field != "" {
-				e.Data["unsupported_type"] = field
-			}
-			list = append(list, e)
-		} else if field := unknownContent(m); field != "" {
-			e := w.message(m, "unsupported")
-			e.Data["unsupported_type"] = field
+		if e, ok := w.content(m); ok {
 			list = append(list, e)
 		}
-		// Otherwise it is empty: an update of the profile key, for one.
 	}
 	return list
+}
+
+func (w written) reaction(targetAuthor string, targetMS uint64, emoji string, removed bool, ms uint64) store.Event {
+	return w.event(kindReaction, ms, map[string]any{
+		"target_author": targetAuthor, "target_timestamp": targetMS, "emoji": emoji, "removed": removed, "timestamp": ms,
+	})
+}
+
+// content is the event of a message that has something to say. ok is false for an empty
+// one: an update of the profile key, for one.
+func (w written) content(m *signalpb.DataMessage) (e store.Event, ok bool) {
+	if kind := contentKind(m); kind != "" {
+		e = w.message(m, kind)
+		if m.GetStoryContext() != nil {
+			e.Data["story_reply"] = true
+		}
+		if field := firstField(m, besideContent); field != "" {
+			e.Data["unsupported_type"] = field
+		}
+		return e, true
+	}
+	field := unknownContent(m)
+	if field == "" {
+		return e, false
+	}
+	e = w.message(m, "unsupported")
+	e.Data["unsupported_type"] = field
+	return e, true
 }
 
 // isGroupChange says whether a message tells that its group has changed. A change too

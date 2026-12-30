@@ -146,6 +146,17 @@ func (c *fakeClient) Upload(ctx context.Context, r io.Reader, size int64) (*sign
 	return c.rig.hooks().upload(ctx, content)
 }
 
+func (c *fakeClient) WaitHistory(ctx context.Context) error {
+	c.rig.called("wait for the history")
+	return c.rig.hooks().history(ctx, c)
+}
+
+func (c *fakeClient) GiveUpHistory(context.Context) error {
+	c.rig.called("give the history up")
+	c.rig.forgetHistoryKey(c.rig.t, c.account)
+	return nil
+}
+
 // up is a connect hook, the usual one: the connection is there at once.
 func up(c *fakeClient) error {
 	c.statuses <- signal.Status{Event: signal.Connected}
@@ -167,6 +178,7 @@ type hooks struct {
 	send     func(ctx context.Context, chat string, content *signalpb.Content) (signal.Outcome, error)
 	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
 	upload   func(ctx context.Context, content []byte) (*signalpb.AttachmentPointer, error)
+	history  func(ctx context.Context, c *fakeClient) error
 }
 
 // rig is a Manager over a real database with everything around it played.
@@ -219,6 +231,7 @@ func newRig(t *testing.T) *rig {
 		send: func(context.Context, string, *signalpb.Content) (signal.Outcome, error) {
 			return signal.Outcome{Delivered: 1}, nil
 		},
+		history: func(context.Context, *fakeClient) error { return errNoAnswer },
 		upload: func(context.Context, []byte) (*signalpb.AttachmentPointer, error) {
 			return &signalpb.AttachmentPointer{}, nil
 		},
@@ -249,7 +262,8 @@ func (r *rig) manager() *Manager {
 			r.mu.Unlock()
 			return r.hooks().unlink()
 		},
-		Now: r.now, After: r.after, Log: zerolog.New(r.logs),
+		HistoryRef: func(_ uuid.UUID, p *signalpb.AttachmentPointer, _ []byte) string { return p.GetCdnKey() },
+		Now:        r.now, After: r.after, Log: zerolog.New(r.logs),
 	})
 	m.started = true // without a RestoreAll
 	r.t.Cleanup(func() {

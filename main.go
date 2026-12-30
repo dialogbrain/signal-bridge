@@ -180,6 +180,7 @@ func newBridge(db *store.DB, cfg config, files media, log zerolog.Logger) *bridg
 		Media:           signal.NewMedia(files.refs, files.spool, cfg.MaxInboundMedia),
 		Sources:         files.sources,
 		Spool:           files.spool,
+		HistoryRef:      files.refs.HistoryRef,
 		Log:             log,
 	})
 	b.pairer = signal.NewPairer(db, server, b.manager, cfg.DeviceName, b.manager.PairingEnded, log)
@@ -213,7 +214,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
 	ctx, end := context.WithCancelCause(asked)
 	defer end(nil)
-	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Media: b.manager, Log: log}))
+	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Media: b.manager, History: b.manager, Log: log}))
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
 	var lock *store.ProcessLock // set when working has ended

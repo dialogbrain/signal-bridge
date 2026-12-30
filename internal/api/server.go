@@ -27,10 +27,11 @@ const maxBody = 1 << 20
 // Deps is what the interface works with.
 type Deps struct {
 	// Token is the bearer token callers must send. Without one nobody is let in.
-	Token string
-	Sends Sends
-	Media Media
-	Log   zerolog.Logger
+	Token   string
+	Sends   Sends
+	Media   Media
+	History History
+	Log     zerolog.Logger
 }
 
 type server struct {
@@ -51,6 +52,7 @@ func New(deps Deps) http.Handler {
 	})
 	s.sendRoutes()
 	s.mediaRoutes()
+	s.historyRoutes()
 	return s
 }
 
@@ -145,6 +147,11 @@ var refusals = []struct {
 }{
 	{session.ErrUnknownAccount, refusal{http.StatusNotFound, "unknown_account", "the account is not linked to a Signal account"}},
 	{session.ErrUnknownSend, refusal{http.StatusNotFound, "unknown_send", "nothing is known of such a send"}},
+	{session.ErrUnknownBatch, refusal{
+		http.StatusNotFound, "unknown_batch", "the account has no such history, or it is not ready yet",
+	}},
+	{session.ErrBatchDone, refusal{http.StatusConflict, "batch_done", "all events of this history were acknowledged"}},
+	{session.ErrBatchExpired, refusal{http.StatusGone, "batch_expired", "nobody has asked for this history for 14 days"}},
 	{session.ErrTimestampReused, refusal{
 		http.StatusConflict, "timestamp_reused", "something else was sent to this chat with this timestamp",
 	}},

@@ -22,6 +22,9 @@ var (
 	ErrTooLarge = errors.New("the file is too large")
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
+	// ErrHistoryFailed: the phone has answered, but its archive could not be fetched or
+	// stored. Another try may do better.
+	ErrHistoryFailed = errors.New("the history of the phone was not received")
 	// ErrBadHistory: the history the phone has sent cannot be read. It is given up,
 	// and there is none from now on.
 	ErrBadHistory = errors.New("the history of the phone cannot be read")
@@ -106,9 +109,13 @@ type Client interface {
 	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
 	// WaitHistory returns once the history the phone has offered is stored, or with
-	// ErrNoHistory. After any other error, a stop included, it can be called again,
-	// on another client too.
+	// ErrNoHistory or ErrBadHistory. The phone has an hour. After any other error it can
+	// be called again, on another client too: after an ErrStopped, which it also is when
+	// the client has ended by itself meanwhile, an ErrHistoryFailed, or one about the way
+	// to Signal.
 	WaitHistory(ctx context.Context) error
+	// GiveUpHistory makes every WaitHistory from now on end with ErrNoHistory.
+	GiveUpHistory(ctx context.Context) error
 }
 
 // Factory makes the client of a device, not connected yet. handler gets every

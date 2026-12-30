@@ -67,6 +67,7 @@ func (m *Manager) reap(ctx context.Context) {
 			m.settleUnbound(ctx, id)
 		}
 	}
+	m.sweepHistory(ctx)
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()
 	if err := m.Sender.Prune(ctx); err != nil {
@@ -175,7 +176,7 @@ func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 		m.Log.Error().Err(logid.Error(err)).Str("account", logid.Short(id)).
 			Msg("Device of an account that is gone not unlinked: it stays in the phone's list")
 	}
-	if err := m.deleteKeys(ctx, b.ACI, func(ctx context.Context) error { return m.DB.Unbind(ctx, id) }); err != nil {
+	if err := m.deleteKeys(ctx, id, b.ACI, func(ctx context.Context) error { return m.DB.Unbind(ctx, id) }); err != nil {
 		return err
 	}
 	m.forget(id)

@@ -208,7 +208,7 @@ func TestDownloadOverLimitIsCut(t *testing.T) {
 			f, err := os.Create(filepath.Join(t.TempDir(), "file"))
 			must(t, err)
 			defer f.Close()
-			if err := download(context.Background(), p, f, encryptedSize(min(c.limit, largeMedia)), time.Minute); !errors.Is(err, ErrTooLarge) {
+			if err := download(context.Background(), p, nil, f, encryptedSize(min(c.limit, largeMedia)), time.Minute); !errors.Is(err, ErrTooLarge) {
 				t.Errorf("error = %v, want ErrTooLarge", err)
 			}
 			info, err := f.Stat()

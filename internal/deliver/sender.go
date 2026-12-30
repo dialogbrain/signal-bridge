@@ -486,9 +486,9 @@ type envelope struct {
 	Data      map[string]any `json:"data"`
 }
 
-// envelopeTime formats ts as RFC 3339 in UTC with milliseconds. A year that
+// FormatTime formats ts, the time of an event, as RFC 3339 in UTC with milliseconds. A year that
 // needs more than four digits, or a sign, becomes the nearest time that does not.
-func envelopeTime(ts time.Time) string {
+func FormatTime(ts time.Time) string {
 	ts = ts.UTC()
 	if ts.Year() > 9999 {
 		ts = time.Date(9999, 12, 31, 23, 59, 59, 999_000_000, time.UTC)
@@ -546,7 +546,7 @@ func (s *Sender) post(ctx context.Context, e *store.Event) (a answer) {
 	}
 	body, err := json.Marshal(envelope{
 		ID: e.ID, AccountID: e.AccountID, Provider: provider, Event: e.Kind,
-		TS: envelopeTime(e.TS), Source: e.Source, Data: data,
+		TS: FormatTime(e.TS), Source: e.Source, Data: data,
 	})
 	if err != nil {
 		return answer{err: err}

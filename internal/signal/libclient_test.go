@@ -507,7 +507,7 @@ func TestUploadAndDownload(t *testing.T) {
 		f, err := os.Create(filepath.Join(t.TempDir(), "file"))
 		must(t, err)
 		defer f.Close()
-		if err := download(context.Background(), p, f, 1<<20, time.Minute); err != nil {
+		if err := download(context.Background(), p, nil, f, 1<<20, time.Minute); err != nil {
 			return nil, err
 		}
 		return os.ReadFile(f.Name())

@@ -14,7 +14,7 @@ import (
 
 var ourTables = []string{
 	"signalmeow_device",
-	"bindings", "outbox", "suspended", "history_batches", "history_events", "sends", "chats",
+	"bindings", "outbox", "suspended", "history_batches", "history_events", "history_chats", "sends", "chats",
 }
 
 // queryStrings returns the first column of every row.
