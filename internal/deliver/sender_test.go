@@ -663,3 +663,20 @@ func TestPostNowGivesUp(t *testing.T) {
 		r.PostNow(context.Background(), store.Event{AccountID: "a", Kind: "typing"})
 	}), "PostNow to give up")
 }
+
+type panicsAsJSON struct{}
+
+func (panicsAsJSON) MarshalJSON() ([]byte, error) { panic("on the text of a stranger") }
+
+// Events are posted by goroutines of their own: a panic would end the process, for
+// all accounts.
+func TestPanicOnAnEventIsNoAnswer(t *testing.T) {
+	r := newRig(t)
+	a := r.post(context.Background(), &store.Event{Kind: "message", Data: map[string]any{"text": panicsAsJSON{}}})
+	if a.err == nil || a.delivered() {
+		t.Errorf("answer = %+v, want an error", a)
+	}
+	if text := a.failure(); strings.Contains(text, "stranger") {
+		t.Errorf("failure = %q, want nothing of the event", text)
+	}
+}

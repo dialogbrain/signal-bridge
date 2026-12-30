@@ -3,6 +3,7 @@ package signal
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -147,7 +148,15 @@ func unknownType(evt events.SignalEvent) string {
 }
 
 // typing posts a typing notice past the outbox, or drops it: it is worth nothing later.
+// It runs in a goroutine of its own, where nothing else keeps a panic from ending the
+// process.
 func (h *Handler) typing(ctx context.Context, accountID string, evt events.SignalEvent) {
+	defer func() {
+		if r := recover(); r != nil {
+			h.log.Error().Str("account", logid.Short(accountID)).Str("event", kindTyping).Str("panic", fmt.Sprintf("%T", r)).
+				Bytes("stack", debug.Stack()).Msg("The handler of events has panicked, the event is dropped")
+		}
+	}()
 	list, err := h.convert(ctx, accountID, evt, h.typingWithin)
 	if err != nil {
 		return

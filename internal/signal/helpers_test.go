@@ -208,6 +208,15 @@ func (b *logBuffer) String() string {
 	return b.buf.String()
 }
 
+func waitUntil(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(patience); !is(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited in vain until %s", what)
+		}
+	}
+}
+
 var errNoAnswer = errors.New("no answer")
 
 // rig is a Pairer over a real database with everything around it played.

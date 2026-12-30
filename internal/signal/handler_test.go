@@ -41,6 +41,8 @@ type handlerRig struct {
 	posted   chan store.Event
 	// proceed, if set, is what the poster waits for.
 	proceed chan struct{}
+	// panics makes the poster panic.
+	panics bool
 }
 
 func (r *handlerRig) Accept(_ context.Context, e store.Event) bool {
@@ -51,6 +53,9 @@ func (r *handlerRig) Accept(_ context.Context, e store.Event) bool {
 func (r *handlerRig) PostNow(_ context.Context, e store.Event) {
 	if r.proceed != nil {
 		<-r.proceed
+	}
+	if r.panics {
+		panic("on " + peerNumber)
 	}
 	r.posted <- e
 }
@@ -276,6 +281,21 @@ func TestTypingDoesNotWaitForTheDatabase(t *testing.T) {
 	if len(r.posted) != 0 {
 		t.Errorf("posted %+v, want it dropped", <-r.posted)
 	}
+}
+
+// It runs outside of what the client guards: a panic would end the process, for all
+// accounts.
+func TestPanicOnATypingNoticeDropsIt(t *testing.T) {
+	r := newHandlerRig(t)
+	r.panics = true
+	r.handle(t, conversions["typing"].event, true)
+	waitUntil(t, "the panic is logged", func() bool { return strings.Contains(r.logs.String(), "panicked") })
+	if logs := r.logs.String(); !strings.Contains(logs, "typing") || strings.Contains(logs, peerNumber) || strings.Contains(logs, peerACI) {
+		t.Errorf("log = %s, want the kind and nothing of the event", logs)
+	}
+	r.panics = false
+	r.handle(t, conversions["typing"].event, true)
+	waitFor(t, r.posted, "the next typing notice")
 }
 
 func TestIgnoredEvents(t *testing.T) {

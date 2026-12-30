@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -40,6 +41,8 @@ const (
 	ReasonGone = "account_gone"
 	goneKept   = 7 * 24 * time.Hour
 )
+
+var errPanicked = errors.New("posting the event has panicked")
 
 // Outbox is what the sender needs of the store. A *store.DB is one.
 type Outbox interface {
@@ -496,6 +499,8 @@ func (a answer) failure() string {
 	switch {
 	case a.err == nil:
 		return fmt.Sprintf("HTTP %d", a.status)
+	case a.err == errPanicked:
+		return a.err.Error()
 	case errors.Is(a.err, context.DeadlineExceeded):
 		return "no answer in time"
 	case errors.Is(a.err, io.EOF):
@@ -510,8 +515,16 @@ func (a answer) failure() string {
 	}
 }
 
-// post sends one event, once.
-func (s *Sender) post(ctx context.Context, e *store.Event) answer {
+// post sends one event, once. A panic on what is in it is no answer: it would end the
+// process, for all accounts.
+func (s *Sender) post(ctx context.Context, e *store.Event) (a answer) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error().Str("account", logid.Short(e.AccountID)).Str("event", e.Kind).Str("panic", fmt.Sprintf("%T", r)).
+				Bytes("stack", debug.Stack()).Msg("Posting an event has panicked")
+			a = answer{err: errPanicked}
+		}
+	}()
 	data := e.Data
 	if data == nil {
 		data = map[string]any{} // the receiver always gets an object
@@ -537,7 +550,7 @@ func (s *Sender) post(ctx context.Context, e *store.Event) answer {
 	// The status decides. Of the body only the code matters, and a body that
 	// breaks off has none.
 	text, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
-	a := answer{status: resp.StatusCode}
+	a = answer{status: resp.StatusCode}
 	if a.status == http.StatusGone || a.status == http.StatusUnprocessableEntity {
 		var refusal struct {
 			Code string `json:"code"`
