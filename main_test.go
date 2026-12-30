@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 
+	"github.com/dialogbrain/signal-bridge/internal/signal"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -95,13 +96,18 @@ func (i *instance) Write(p []byte) (int, error) {
 
 func start(t *testing.T, database string) *instance {
 	t.Helper()
+	return startWith(t, database, time.Hour) // which nobody waits for
+}
+
+func startWith(t *testing.T, database string, takeOver time.Duration) *instance {
+	t.Helper()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	stop := func() { cancel(errors.New("terminated")) } // as signal.NotifyContext does
 	i := &instance{stop: stop, done: make(chan error, 1)}
 	go func() {
 		i.done <- run(ctx, config{
 			DatabaseURL: database, Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
-		}, zerolog.New(i))
+		}, takeOver, zerolog.New(i))
 	}()
 	t.Cleanup(stop)
 	line := i.waitLog(t, "Listening")
@@ -179,16 +185,7 @@ func TestSecondInstanceWaitsForTheFirst(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	first := start(t, database)
 	first.waitLog(t, "Started")
-	ctx := context.Background()
-	if err := errors.Join(
-		db.Bind(ctx, store.Binding{AccountID: "a", ACI: uuid.New(), DeviceID: 2}), db.MarkReady(ctx, "a"),
-	); err != nil {
-		t.Fatal(err)
-	}
-	touched := func() bool {
-		b, err := db.ByAccount(ctx, "a")
-		return err == nil && b.LoggedOutAt != nil
-	}
+	touched := bound(t, db)
 	second := start(t, database)
 	second.waitLog(t, "Another process")
 	second.wantLive(t)
@@ -222,8 +219,7 @@ func TestInstanceEndsWithItsLock(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	i := start(t, database)
 	i.waitLog(t, "Started")
-	store.TestExec(t, db, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted
-		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
+	store.TestExec(t, db, killHolder)
 	if err := i.wait(t); !errors.Is(err, errLockLost) {
 		t.Errorf("run = %v, want errLockLost", err)
 	}
@@ -255,10 +251,117 @@ func TestSlowRequestDoesNotHoldUpTheEnd(t *testing.T) {
 	}
 }
 
-// The README names 70 seconds.
-func TestTimeToStop(t *testing.T) {
-	if sum := accountsWithin + requestsWithin + store.CloseWithin + store.ReleaseWithin; sum > 70*time.Second {
-		t.Errorf("a stop may take %v", sum)
+// bound gives the bridge something to take care of: see
+// TestSecondInstanceWaitsForTheFirst.
+func bound(t *testing.T, db *store.DB) (touched func() bool) {
+	t.Helper()
+	ctx := context.Background()
+	if err := errors.Join(
+		db.Bind(ctx, store.Binding{AccountID: "a", ACI: uuid.New(), DeviceID: 2}), db.MarkReady(ctx, "a"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	return func() bool {
+		b, err := db.ByAccount(ctx, "a")
+		return err == nil && b.LoggedOutAt != nil
+	}
+}
+
+const killHolder = `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted
+	AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+
+// The one before has lost its lock, and may still be stopping its clients.
+func TestTakingOverWithoutACleanRelease(t *testing.T) {
+	db, database := store.TestDBAddress(t)
+	first := start(t, database)
+	first.waitLog(t, "Started")
+	touched := bound(t, db)
+	store.TestExec(t, db, killHolder)
+	if err := first.wait(t); !errors.Is(err, errLockLost) {
+		t.Errorf("run = %v, want errLockLost", err)
+	}
+
+	second := startWith(t, database, time.Hour)
+	second.waitLog(t, "may still be stopping")
+	second.wantLive(t)
+	time.Sleep(50 * time.Millisecond)
+	if touched() {
+		t.Fatal("it has not waited")
+	}
+	second.stop() // which ends the wait, but does not make it unnecessary
+	if err := second.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+
+	third := startWith(t, database, time.Hour)
+	third.waitLog(t, "may still be stopping")
+	store.TestExec(t, db, killHolder) // and so does the loss of the lock
+	if err := third.wait(t); !errors.Is(err, errLockLost) {
+		t.Errorf("run = %v, want errLockLost", err)
+	}
+	if touched() {
+		t.Fatal("it has not waited")
+	}
+
+	fourth := startWith(t, database, 50*time.Millisecond)
+	fourth.waitLog(t, "may still be stopping")
+	waitUntil(t, "the account is taken care of", touched)
+	fourth.stop()
+	if err := fourth.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+	start(t, database).waitLog(t, "Started") // no wait after a clean end
+}
+
+// The next process does not wait longer because this one was already stopping.
+func TestLossOfTheLockShortensAStop(t *testing.T) {
+	lost, told := make(chan struct{}), make(chan struct{})
+	ctx, cancel := stopLimit(lost, func() { close(told) }, time.Hour, 20*time.Millisecond)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		t.Fatal("ended without a loss")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(lost)
+	select {
+	case <-ctx.Done():
+	case <-time.After(20 * time.Second):
+		t.Fatal("the stop goes on")
+	}
+	<-told
+}
+
+// Whoever changes one of these has to look at the others, and at the README.
+func TestTimes(t *testing.T) {
+	stop := accountsWithin + requestsWithin + store.ReleaseWithin + store.CloseWithin
+	if stop != 69*time.Second {
+		t.Errorf("a stop may take %v; the README names 70 seconds", stop)
+	}
+	// From the moment a process may have lost its lock until it has ended.
+	loss := store.NoticeWithin + lossWithin + store.CloseWithin
+	if store.NoticeWithin != 10*time.Second || lossWithin != 25*time.Second || store.CloseWithin != 2*time.Second {
+		t.Errorf("a loss is noticed within %v, the stop takes %v and %v", store.NoticeWithin, lossWithin, store.CloseWithin)
+	}
+	if takeOverAfter != 40*time.Second || takeOverAfter <= loss {
+		t.Errorf("the next process waits %v, want 40 s, and more than %v", takeOverAfter, loss)
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, said := range []string{"70 seconds", "40 seconds"} {
+		if !strings.Contains(string(readme), said) {
+			t.Errorf("the README does not name %s", said)
+		}
+	}
+}
+
+func TestLostEvent(t *testing.T) {
+	sent := time.UnixMilli(1735689600000)
+	e := lostEvent("a", signal.LostEnvelope{ID: "id", SentAt: sent})
+	if e.AccountID != "a" || e.Kind != "message" || !strings.Contains(e.DedupKey, "id") || !e.TS.Equal(sent) || e.Data["kind"] != "undecryptable" {
+		t.Errorf("event = %+v", e)
 	}
 }
 

@@ -3,12 +3,15 @@ package store
 import (
 	"context"
 	"errors"
+	"math"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 )
@@ -156,7 +159,7 @@ func TestCloseWaitsForAStatementThatWasCut(t *testing.T) {
 // reported makes k count its failures, and returns how many there were.
 func reported(k *DeviceKeys) func() int {
 	var n atomic.Int32
-	k.OnFailure = func(error) { n.Add(1) }
+	k.OnFailure = func(context.Context, error, bool) { n.Add(1) }
 	return func() int { return int(n.Load()) }
 }
 
@@ -191,6 +194,21 @@ func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
 			_, err := k.Device.EventBuffer.GetBufferedEvent(ctx, [32]byte{})
 			return err
 		}},
+		"query, after the first row": {func(t *testing.T, d *DB) {
+			TestExec(t, d, `CREATE FUNCTION fail_later(n int) RETURNS int LANGUAGE plpgsql
+				AS $$ BEGIN IF n = 3 THEN RAISE EXCEPTION 'made to fail'; END IF; RETURN n; END $$`)
+		}, func(ctx context.Context, k *DeviceKeys) error {
+			var n int
+			return k.db.QueryRowContext(ctx, `SELECT fail_later(n) FROM generate_series(1, 3) n`).Scan(&n)
+		}},
+		"statement whose connection breaks": {func(t *testing.T, d *DB) {
+			unlock := TestLockTable(t, d, "signalmeow_groups")
+			go func() {
+				defer unlock()
+				TestWaitForLockWaiter(t, d, "relation")
+				TestExec(t, d, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE NOT granted`)
+			}()
+		}, storeKey},
 		"connection": {func(_ *testing.T, d *DB) { d.clients.Close() }, storeKey},
 		"begin": {func(_ *testing.T, d *DB) { d.clients.Close() }, func(ctx context.Context, k *DeviceKeys) error {
 			return k.Device.DoDecryptionTxn(ctx, func(context.Context) error { return nil })
@@ -212,33 +230,106 @@ func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
 	}
 }
 
-// What is about the values, or about the caller, is not the database's failure:
-// it would be the same on every other try.
-func TestWhatIsNoFailure(t *testing.T) {
+// There is no answer of Postgres then, as for a value pgx cannot send.
+func TestCutConnectionIsReported(t *testing.T) {
 	d, ctx := TestDB(t), context.Background()
 	k := openTestDevice(t, d)
 	defer k.Close()
 	failures := reported(k)
-
-	stranger, err := libsignalgo.NewACIServiceID(uuid.New()).Address(1)
+	conn, err := k.db.Conn(ctx)
 	must(t, err)
-	if session, err := k.Device.ACISessionStore.LoadSession(ctx, stranger); err != nil || session != nil {
-		t.Errorf("no rows: %v, %v", session, err)
+	defer conn.Close()
+	var socket net.Conn
+	must(t, conn.Raw(func(c any) error {
+		socket = c.(*keysConn).Conn.Conn().PgConn().Conn()
+		return nil
+	}))
+	unlock := TestLockTable(t, d, "signalmeow_groups")
+	defer unlock()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := conn.ExecContext(ctx, `DELETE FROM signalmeow_groups`)
+		ended <- err
+	}()
+	TestWaitForLockWaiter(t, d, "relation")
+	_ = socket.Close()
+	if err := receive(t, ended, "the statement to end"); err == nil {
+		t.Error("no error")
+	}
+	if failures() == 0 {
+		t.Error("not reported")
+	}
+}
+
+// What is about the values, or about the caller, is not the database's failure:
+// it would be the same on every other try, and most values come from strangers.
+func TestWhatIsNoFailure(t *testing.T) {
+	ctx, group := context.Background(), types.GroupIdentifier("group")
+	recipient := func(r types.Recipient) func(k *DeviceKeys) error {
+		r.ACI = uuid.New()
+		return func(k *DeviceKeys) error { return k.Device.RecipientStore.StoreRecipient(ctx, &r) }
 	}
 	pni := uuid.New()
-	must(t, k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), PNI: pni}))
-	if k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), PNI: pni}) == nil {
-		t.Error("no unique conflict")
+	for name, use := range map[string]func(k *DeviceKeys) error{
+		"number pgx cannot encode": func(k *DeviceKeys) error {
+			_, err := k.Device.ACIPreKeyStore.LoadSignedPreKey(ctx, 1<<31)
+			return err
+		},
+		"time pgx cannot encode": func(k *DeviceKeys) error {
+			return k.Device.EventBuffer.PutBufferedEvent(ctx, [32]byte{}, nil, math.MaxUint64)
+		},
+		"in a transaction": func(k *DeviceKeys) error {
+			return k.Device.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+				return k.Device.EventBuffer.PutBufferedEvent(ctx, [32]byte{}, nil, math.MaxUint64)
+			})
+		},
+		// Postgres answers the COMMIT with a rollback then.
+		"in a transaction that goes on": func(k *DeviceKeys) error {
+			return k.Device.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+				_ = k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), ContactName: "a\x00"})
+				_ = k.Device.GroupStore.StoreMasterKey(ctx, group, "key")
+				return nil
+			})
+		},
+		"text with NUL":          recipient(types.Recipient{ContactName: "a\x00"}),
+		"text that is not UTF-8": recipient(types.Recipient{E164: "\xff\xfe"}),
+		"second row with a PNI": func(k *DeviceKeys) error {
+			if err := recipient(types.Recipient{PNI: pni})(k); err != nil {
+				return nil // which fails the test
+			}
+			return recipient(types.Recipient{PNI: pni})(k)
+		},
+		"row that names a missing one": func(k *DeviceKeys) error {
+			return k.Device.BackupStore.AddBackupChat(ctx, &backuppb.Chat{Id: 1, RecipientId: 99})
+		},
+		"caller that has given up": func(k *DeviceKeys) error {
+			ended, end := context.WithCancel(ctx)
+			end()
+			return k.Device.GroupStore.StoreMasterKey(ended, group, "key")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := TestDB(t)
+			k := openTestDevice(t, d)
+			defer k.Close()
+			failures := reported(k)
+			if use(k) == nil {
+				t.Error("no error")
+			}
+			if n := failures(); n != 0 {
+				t.Errorf("%d failures reported, want none", n)
+			}
+			must(t, k.Device.GroupStore.StoreMasterKey(ctx, group, "key")) // it goes on
+		})
 	}
-	if k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), ContactName: "a\x00"}) == nil {
-		t.Error("a text Postgres cannot store was stored")
-	}
-	ended, end := context.WithCancel(ctx)
-	end()
-	if k.Device.DoDecryptionTxn(ended, func(context.Context) error { return nil }) == nil {
-		t.Error("a transaction of an ended context")
-	}
-	if n := failures(); n != 0 {
-		t.Errorf("%d failures reported, want none", n)
-	}
+	t.Run("no rows", func(t *testing.T) {
+		k := openTestDevice(t, TestDB(t))
+		defer k.Close()
+		failures := reported(k)
+		stranger, err := libsignalgo.NewACIServiceID(uuid.New()).Address(1)
+		must(t, err)
+		if session, err := k.Device.ACISessionStore.LoadSession(ctx, stranger); err != nil || session != nil || failures() != 0 {
+			t.Errorf("no rows: %v, %v, %d failures", session, err, failures())
+		}
+	})
 }

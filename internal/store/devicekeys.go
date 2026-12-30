@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -31,8 +34,10 @@ var ErrNoDevice = errors.New("no device is stored for the Signal account")
 type DeviceKeys struct {
 	Device *signalstore.Device
 	// OnFailure, unless nil, is told of every connection, statement or commit that
-	// has failed, before the one who asked for it is. Set it before Device is used.
-	OnFailure func(err error)
+	// has failed, before the one who asked for it is. ctx is that of the one who
+	// asked; byStatement: it was not for want of a connection. Set it before Device
+	// is used.
+	OnFailure func(ctx context.Context, err error, byStatement bool)
 
 	db *sql.DB
 }
@@ -68,21 +73,29 @@ func (k *DeviceKeys) Close() {
 	}
 }
 
-// failed reports err, if it is a failure of the database.
-//
-// Not one is what comes of the caller's own context, and what would be the same
-// on every other try: a value Postgres cannot store, or a second row where only
-// one may be. "No rows" is no error down here.
-func (k *DeviceKeys) failed(ctx context.Context, err error) {
-	if err == nil || k.OnFailure == nil || ctx.Err() != nil || refusesTheRow(err) || isUniqueConflict(err) {
-		return
+// failed reports that a connection, BEGIN or COMMIT has failed.
+func (k *DeviceKeys) failed(ctx context.Context, err error, byStatement bool) {
+	if err != nil && k.OnFailure != nil && ctx.Err() == nil {
+		k.OnFailure(ctx, err, byStatement)
 	}
-	k.OnFailure(err)
 }
 
-func isUniqueConflict(err error) bool {
+// aboutTheValues says whether a statement has failed because of the values it was
+// given. That is no failure of the database: it would be the same on every
+// other try, and most values are chosen by whoever writes to the account. broken:
+// the connection has ended.
+//
+// Such are a value Postgres refuses or that breaks a constraint, and one that
+// pgx cannot even send, which has no error type of its own: so everything that
+// is neither Postgres's answer nor about the connection counts.
+func aboutTheValues(err error, broken bool) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+	if errors.As(err, &pgErr) {
+		return refusesTheRow(err) || strings.HasPrefix(pgErr.Code, "23")
+	}
+	var network net.Error
+	return !broken && !errors.Is(err, driver.ErrBadConn) && !errors.As(err, &network) &&
+		!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 // keysConnector makes the connections of a DeviceKeys. They differ from pgx's own
@@ -101,71 +114,102 @@ type keysConnector struct {
 func (c keysConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
-		c.keys.failed(ctx, err)
+		c.keys.failed(ctx, err, false)
 		return nil, err
 	}
-	return keysConn{conn.(*stdlib.Conn), c.keys}, nil
+	return &keysConn{Conn: conn.(*stdlib.Conn), keys: c.keys}, nil
 }
 
 type keysConn struct {
 	*stdlib.Conn
 	keys *DeviceKeys
+	// spoilt: in this transaction a statement has failed because of its values.
+	// Postgres then refuses all that follow, and the COMMIT.
+	spoilt bool
 }
 
-func (c keysConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+// statement reports the error of a statement, if it is a failure.
+func (c *keysConn) statement(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	if aboutTheValues(err, c.Conn.Conn().IsClosed()) {
+		c.spoilt = true
+		return
+	}
+	var pgErr *pgconn.PgError
+	if c.spoilt && errors.As(err, &pgErr) && pgErr.Code == "25P02" { // in a failed transaction
+		return
+	}
+	c.keys.failed(ctx, err, true)
+}
+
+func (c *keysConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.spoilt = false
 	// The context given here is also the one of the COMMIT or ROLLBACK.
 	tx, err := c.Conn.BeginTx(context.WithoutCancel(ctx), opts)
-	c.keys.failed(ctx, err)
 	if err != nil {
+		c.keys.failed(ctx, err, false)
 		return nil, err
 	}
-	return keysTx{tx, ctx, c.keys}, nil
+	return keysTx{tx, ctx, c}, nil
 }
 
-func (c keysConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (c *keysConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	result, err := c.Conn.ExecContext(context.WithoutCancel(ctx), query, args)
-	c.keys.failed(ctx, err)
+	c.statement(ctx, err)
 	return result, err
 }
 
-func (c keysConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+func (c *keysConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	rows, err := c.Conn.QueryContext(context.WithoutCancel(ctx), query, args)
-	c.keys.failed(ctx, err)
 	if err != nil {
+		c.statement(ctx, err)
 		return nil, err
 	}
-	return keysRows{rows.(*stdlib.Rows), ctx, c.keys}, nil
+	return keysRows{rows.(*stdlib.Rows), ctx, c}, nil
 }
 
 // PrepareContext: the library prepares nothing, and what a prepared statement
 // does would not be seen here.
-func (c keysConn) PrepareContext(context.Context, string) (driver.Stmt, error) {
+func (c *keysConn) PrepareContext(context.Context, string) (driver.Stmt, error) {
 	return nil, errors.New("prepared statements are not supported")
 }
 
 type keysTx struct {
 	driver.Tx
 	ctx  context.Context
-	keys *DeviceKeys
+	conn *keysConn
 }
 
 func (t keysTx) Commit() error {
 	err := t.Tx.Commit()
-	t.keys.failed(t.ctx, err)
+	if t.conn.spoilt && errors.Is(err, pgx.ErrTxCommitRollback) || aboutTheValues(err, true) {
+		return err // the second is a constraint that is checked only now
+	}
+	t.conn.keys.failed(t.ctx, err, true)
 	return err
 }
 
 type keysRows struct {
 	*stdlib.Rows
 	ctx  context.Context
-	keys *DeviceKeys
+	conn *keysConn
 }
 
 func (r keysRows) Next(dest []driver.Value) error {
 	err := r.Rows.Next(dest)
 	if err != io.EOF {
-		r.keys.failed(r.ctx, err)
+		r.conn.statement(r.ctx, err)
 	}
+	return err
+}
+
+// Close reads what is left, for a caller that wanted one row only, and so can
+// meet the statement's error.
+func (r keysRows) Close() error {
+	err := r.Rows.Close()
+	r.conn.statement(r.ctx, err)
 	return err
 }
 

@@ -90,6 +90,8 @@ type Deps struct {
 	// Manager to be made and so comes after it.
 	PairState       func(accountID string) signal.PairState
 	CleanIncomplete func(ctx context.Context) error
+	// StopPairings ends those nobody has scanned and waits for the others.
+	StopPairings func(ctx context.Context) error
 	// Unlink removes a device from its Signal account.
 	Unlink func(ctx context.Context, creds signal.Creds) error
 	// Now and After are the clock; nil means the real one.
@@ -494,9 +496,10 @@ func (m *Manager) confirm(accountID string) error {
 	return nil
 }
 
-// Shutdown stops every client, all at once, waits for the operations that have
-// begun, and stops the sender. Nothing is started any more. When ctx ends first, its error is returned and what still
-// runs goes on stopping.
+// Shutdown stops every client, all at once, ends the pairings, waits for the
+// operations that have begun, and stops the sender. Nothing is started any more.
+// When ctx ends first, its error is returned and what still runs goes on
+// stopping. When it returns nil, nothing uses any keys.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	m.closed = true
@@ -515,6 +518,8 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		idle = m.idle
 	}
 	m.mu.Unlock()
+	pairings := make(chan error, 1)
+	go func() { pairings <- m.StopPairings(ctx) }()
 	var failed error
 	for id, r := range running {
 		select {
@@ -532,7 +537,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 			failed = fmt.Errorf("end the operations: %w", ctx.Err())
 		}
 	}
-	return errors.Join(failed, m.Sender.StopAll(ctx))
+	return errors.Join(failed, <-pairings, m.Sender.StopAll(ctx))
 }
 
 // startSender starts delivering the account's events, unless the process ends.

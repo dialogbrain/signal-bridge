@@ -300,6 +300,62 @@ func (r *rig) stopping(account string) bool {
 	return last != nil && last.ctx.Err() != nil
 }
 
+// Else the event a stop refuses would cut the client's running sends.
+func TestClientIsToldBeforeItsEventsAreRefused(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	c := r.connect(t, "a")
+	handling, order := make(chan struct{}), make(chan string, 10)
+	r.set(func(h *hooks) {
+		h.handle = func(ctx context.Context) bool {
+			close(handling)
+			<-ctx.Done()
+			order <- "refused"
+			return false
+		}
+		h.prepare = func(*fakeClient) {
+			time.Sleep(20 * time.Millisecond)
+			order <- "told"
+		}
+		h.stop = func(*fakeClient) error {
+			order <- "stopped"
+			return nil
+		}
+	})
+	go c.handler(&events.QueueEmpty{})
+	waitFor(t, handling, "the event")
+	must(t, r.Stop("a"))
+	if first := <-order; first != "told" {
+		t.Errorf("first the event was %s", first)
+	}
+}
+
+func TestShutdownStopsThePairings(t *testing.T) {
+	r := newRig(t)
+	proceed := make(chan struct{})
+	r.set(func(h *hooks) {
+		h.pairings = func(ctx context.Context) error {
+			select {
+			case <-proceed:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	ended, end := context.WithCancel(context.Background())
+	end()
+	wantErr(t, r.Shutdown(ended), context.Canceled)
+	stopped := inBackground(func() error { return r.Shutdown(context.Background()) })
+	select {
+	case <-stopped:
+		t.Error("Shutdown has not waited")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(proceed)
+	must(t, waitFor(t, stopped, "Shutdown"))
+}
+
 func TestConnectionIsNotCutBeforeStop(t *testing.T) {
 	r := newRig(t)
 	r.linked(t, "a")

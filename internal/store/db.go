@@ -46,6 +46,8 @@ type DB struct {
 	signal  *signalstore.Container
 	// process is how the connection of the process lock is made.
 	process *pgx.ConnConfig
+	// checkEvery is lockCheckEvery. Replaced by tests.
+	checkEvery time.Duration
 }
 
 // Open connects to Postgres. Every connection looks only into Schema, whatever
@@ -79,6 +81,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 	maps.Copy(process.RuntimeParams, lockKeepAlive)
 	return &DB{
 		db: db, locks: locks, clients: clients, signal: signalstore.NewStore(db, dbutil.NoopLogger), process: process,
+		checkEvery: lockCheckEvery,
 	}, nil
 }
 

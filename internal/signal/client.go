@@ -23,6 +23,9 @@ var (
 	ErrTooLarge = errors.New("the file is too large")
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
+	// ErrBadHistory: the history the phone has sent cannot be read. It is given up,
+	// and there is none from now on.
+	ErrBadHistory = errors.New("the history of the phone cannot be read")
 	// ErrStopped: the client is stopping, or has stopped or ended. A send that was running may
 	// have reached somebody.
 	ErrStopped = errors.New("the Signal client has stopped")
@@ -56,6 +59,10 @@ type Client interface {
 	// which must not hang on that. After an error nothing runs, and Stop is not
 	// called.
 	Connect(ctx context.Context) (<-chan Status, error)
+	// PrepareStop tells that Stop follows, and returns at once. From now on calls are
+	// refused, and an event the handler refuses is no failure any more: the context
+	// of the handler ends after PrepareStop, so that running sends can still finish.
+	PrepareStop()
 	// Stop ends the connection. When it returns nil, no goroutine uses the keys of
 	// the device any more, and the other methods fail from then on. That includes the
 	// library's goroutine that decrypts and handles messages, which the library's own
@@ -94,6 +101,16 @@ type Client interface {
 // only when it answers true. When it answers false the client ends, with the
 // status NotStored: so it answers true to what is not worth storing.
 type Factory func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error)
+
+// LostEnvelope is something Signal has sent that could not be stored in any of
+// several tries. The client goes on without it, so that it does not stop its
+// account for good.
+type LostEnvelope struct {
+	// ID tells it from the account's other envelopes.
+	ID string
+	// SentAt is the time its sender has given.
+	SentAt time.Time
+}
 
 // Status is a change of a client's connection.
 type Status struct {

@@ -32,6 +32,9 @@ type clientRig struct {
 	// event but QueueEmpty and what is about contacts; store says what is answered.
 	events chan string
 	store  func(e events.SignalEvent) bool
+	// lost gets every LostEnvelope; storeLost says what is answered.
+	lost      chan LostEnvelope
+	storeLost bool
 	// Sending on these ends a wait of a client.
 	stopOver, sendsOver, answersOver, refusalOver, endOver chan time.Time
 }
@@ -40,7 +43,8 @@ func newClientRig(t *testing.T) *clientRig {
 	t.Helper()
 	r := &clientRig{
 		rig: newRig(t), server: newServer(t), events: make(chan string, 100),
-		store:    func(events.SignalEvent) bool { return true },
+		store: func(events.SignalEvent) bool { return true },
+		lost:  make(chan LostEnvelope, 100), storeLost: true,
 		stopOver: make(chan time.Time), sendsOver: make(chan time.Time), answersOver: make(chan time.Time),
 		refusalOver: make(chan time.Time), endOver: make(chan time.Time),
 	}
@@ -66,10 +70,19 @@ func (r *clientRig) read(t *testing.T, aci uuid.UUID) *signalstore.Device {
 
 func (r *clientRig) client(t *testing.T) *libClient {
 	t.Helper()
-	made, err := NewFactory(r.db, zerolog.New(r.logs))("a", r.device, func(e events.SignalEvent) bool {
+	lost := func(_ context.Context, account string, e LostEnvelope) bool {
+		if account != "a" {
+			t.Errorf("an envelope of %q is lost, want a", account)
+		}
+		r.lost <- e
+		return r.storeLost
+	}
+	made, err := NewFactory(r.db, lost, zerolog.New(r.logs))("a", r.device, func(e events.SignalEvent) bool {
 		switch e := e.(type) {
 		case *events.ChatEvent:
-			r.events <- e.Event.(*signalpb.DataMessage).GetBody()
+			if m, ok := e.Event.(*signalpb.DataMessage); ok {
+				r.events <- m.GetBody()
+			}
 		case *events.QueueEmpty, *events.PrimaryDeviceSeen, *events.ContactList, *events.ProfileKeyChanged:
 		default:
 			r.events <- fmt.Sprintf("%T", e)
@@ -290,12 +303,14 @@ func TestStopLetsASendFinish(t *testing.T) {
 		sent <- err
 	}()
 	waitFor(t, asked, "the send")
-	stopped := stopping(c)
-	wantRunning(t, stopped)
-	// The manager refuses events from the moment it stops the client.
+	// The manager refuses events from the moment it has said that it stops the client.
+	c.PrepareStop()
+	c.PrepareStop()
 	r.store = func(events.SignalEvent) bool { return false }
 	conn.deliver(encrypt(t, r.peer, r.device, text("refused")))
 	waitFor(t, r.events, "the event")
+	stopped := stopping(c)
+	wantRunning(t, stopped)
 	close(release)
 	must(t, waitFor(t, sent, "the send to finish"))
 	must(t, waitFor(t, stopped, "Stop"))
@@ -425,6 +440,16 @@ func TestLinkFoundLostByTheLibrary(t *testing.T) {
 	}
 	wantStatus(t, statuses, LoggedOut)
 	wantClosed(t, statuses)
+}
+
+// It would end the process, for all accounts, and again when the event comes back.
+func TestPanicInTheHandlerIsARefusal(t *testing.T) {
+	r := newClientRig(t)
+	r.store = func(events.SignalEvent) bool { panic("on this event") }
+	client, conn, statuses := r.connect(t)
+	conn.deliver(r.fromPeer(t, "hello"))
+	waitFor(t, r.events, "the event")
+	r.wantEnded(t, client, statuses)
 }
 
 func TestUploadAndDownload(t *testing.T) {

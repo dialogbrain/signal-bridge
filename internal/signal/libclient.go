@@ -10,8 +10,10 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -43,6 +45,7 @@ const (
 	endSettles = 30 * time.Second
 
 	keysTimeout = 10 * time.Second
+	countWithin = 5 * time.Second
 )
 
 // closedForRate is the code with which Signal's contact discovery ends a
@@ -93,11 +96,15 @@ var (
 // of it: then it can confirm nothing any more, and gets no further event either.
 // The status is NotStored, and Signal sends everything that was not confirmed
 // again to the next client, in order.
+//
+// An envelope that fails every time would keep that going for ever: see letGo.
 type libClient struct {
 	lib     *signalmeow.Client
+	db      *store.DB
 	keys    *store.DeviceKeys
 	aci     uuid.UUID // the library changes its Device when it likes
 	handler func(events.SignalEvent) bool
+	ownLog  zerolog.Logger
 	log     zerolog.Logger                       // for the library
 	after   func(time.Duration) <-chan time.Time // replaced by tests
 
@@ -110,6 +117,12 @@ type libClient struct {
 	handling  sync.Mutex // one event at a time
 	loggedOut chan error // the library has found out that the link is gone
 
+	buffer     *eventBuffer
+	backup     *backupStore
+	recordLost func(ctx context.Context, e LostEnvelope) bool
+	lettingGo  sync.Mutex
+	gone       map[string]bool // what letGo has decided, by envelope
+
 	// Set by Connect. The library's own fields can become nil at any time.
 	authed, unauthed *web.SignalWebsocket
 	grpc             *web.GRPCClient
@@ -121,10 +134,16 @@ type libClient struct {
 	sends    sync.WaitGroup // those of them that send a message
 
 	stopAsked, stopped chan struct{}
+	shutDownOnce       sync.Once
 }
 
 // NewFactory returns the Factory of the clients that talk to Signal.
-func NewFactory(db *store.DB, log zerolog.Logger) Factory {
+//
+// lost records a LostEnvelope for the receiver of the events, and says whether it
+// is stored.
+func NewFactory(
+	db *store.DB, lost func(ctx context.Context, accountID string, e LostEnvelope) bool, log zerolog.Logger,
+) Factory {
 	return func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), keysTimeout)
 		defer cancel()
@@ -133,21 +152,23 @@ func NewFactory(db *store.DB, log zerolog.Logger) Factory {
 		if err != nil {
 			return nil, err
 		}
-		return newLibClient(keys, handler, log.With().Str("account", logid.Short(accountID)).Logger()), nil
+		buffer, backup := &eventBuffer{EventBuffer: keys.Device.EventBuffer}, &backupStore{BackupStore: keys.Device.BackupStore}
+		keys.Device.EventBuffer, keys.Device.BackupStore = buffer, backup
+		c := &libClient{
+			db: db, keys: keys, aci: keys.Device.ACI, handler: handler, after: time.After,
+			ownLog: log.With().Str("account", logid.Short(accountID)).Logger(),
+			lost:   make(chan error, 1), loggedOut: make(chan error, 1),
+			buffer: buffer, backup: backup, gone: make(map[string]bool),
+			recordLost: func(ctx context.Context, e LostEnvelope) bool { return lost(ctx, accountID, e) },
+			stopAsked:  make(chan struct{}), stopped: make(chan struct{}),
+		}
+		c.log = libraryLog(c.ownLog)
+		c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
+		keys.OnFailure = c.storageFailed
+		c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
+		c.lib.SyncContactsOnConnect = true
+		return c, nil
 	}
-}
-
-func newLibClient(keys *store.DeviceKeys, handler func(events.SignalEvent) bool, log zerolog.Logger) *libClient {
-	c := &libClient{
-		keys: keys, aci: keys.Device.ACI, handler: handler, log: libraryLog(log), after: time.After,
-		lost: make(chan error, 1), loggedOut: make(chan error, 1),
-		stopAsked: make(chan struct{}), stopped: make(chan struct{}),
-	}
-	c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
-	keys.OnFailure = c.giveUp
-	c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
-	c.lib.SyncContactsOnConnect = true
-	return c
 }
 
 func (c *libClient) Connect(ctx context.Context) (<-chan Status, error) {
@@ -272,6 +293,23 @@ func (c *libClient) giveUp(err error) {
 	c.end()
 }
 
+// storageFailed is told of a failure of the database, before the library is. The
+// want of a connection is never an envelope's fault.
+func (c *libClient) storageFailed(ctx context.Context, err error, byStatement bool) {
+	if !byStatement || c.isStopping() || !c.letGo(envelopeOf(ctx)) {
+		c.giveUp(err)
+	}
+}
+
+func (c *libClient) isStopping() bool {
+	select {
+	case <-c.stopAsked:
+		return true
+	default:
+		return false
+	}
+}
+
 // handle takes the library's events, which come from several goroutines.
 func (c *libClient) handle(e events.SignalEvent) bool {
 	if e, ok := e.(*events.LoggedOut); ok {
@@ -283,29 +321,47 @@ func (c *libClient) handle(e events.SignalEvent) bool {
 	}
 	c.handling.Lock()
 	defer c.handling.Unlock()
-	if c.life.Err() == nil && c.handler(e) {
-		return true
-	}
-	select {
-	case <-c.stopAsked:
-		// Events are refused from here on. That does not cut the sends a stop still
-		// lets finish: it ends the client's life right after them.
-		<-c.life.Done()
-	default:
+	if c.life.Err() == nil {
+		if c.accepts(e) {
+			return true
+		}
+		if c.isStopping() {
+			// Events are refused from here on. That does not cut the sends a stop still
+			// lets finish: it ends the client's life right after them.
+			<-c.life.Done()
+		} else if c.letGo(c.buffer.envelopeOfEvent(e)) {
+			return true
+		}
 	}
 	c.giveUp(errEventRefused)
 	return false
 }
 
-func (c *libClient) Stop() error {
+// accepts gives the event to the handler. A panic there would end the process,
+// and end it again when the event comes back: it counts as a refusal.
+func (c *libClient) accepts(e events.SignalEvent) (accepted bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.ownLog.Error().Str("event", fmt.Sprintf("%T", e)).Str("panic", fmt.Sprintf("%T", r)).
+				Bytes("stack", debug.Stack()).Msg("The handler of events has panicked")
+			accepted = false
+		}
+	}()
+	return c.handler(e)
+}
+
+func (c *libClient) PrepareStop() {
 	c.mu.Lock()
-	first := !c.stopping
-	c.stopping = true
-	c.mu.Unlock()
-	if first {
+	defer c.mu.Unlock()
+	if !c.stopping {
+		c.stopping = true
 		close(c.stopAsked)
-		go c.shutDown()
 	}
+}
+
+func (c *libClient) Stop() error {
+	c.PrepareStop()
+	c.shutDownOnce.Do(func() { go c.shutDown() })
 	select {
 	case <-c.stopped:
 		return nil
@@ -552,11 +608,7 @@ func (c *libClient) WaitHistory(ctx context.Context) error {
 			err = transferError(archive.Error)
 		}
 		if err == nil {
-			// The library forgets the key before the import is committed.
-			key := c.keys.Device.EphemeralBackupKey
-			if err = c.lib.FetchAndProcessTransfer(ctx, archive); err != nil {
-				c.keys.Device.EphemeralBackupKey = key
-			}
+			err = c.importHistory(ctx, archive)
 		}
 		if errors.Is(err, signalmeow.ErrNoEphemeralBackupKey) {
 			err = ErrNoHistory
@@ -564,6 +616,41 @@ func (c *libClient) WaitHistory(ctx context.Context) error {
 		return struct{}{}, err
 	})
 	return err
+}
+
+func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.TransferArchiveMetadata) error {
+	device := c.keys.Device
+	c.backup.importing.Store(false)
+	// The library forgets the key before the import is committed.
+	key := device.EphemeralBackupKey
+	err := c.lib.FetchAndProcessTransfer(ctx, archive)
+	if err == nil {
+		return nil
+	}
+	device.EphemeralBackupKey = key
+	if !c.backup.importing.Load() || ctx.Err() != nil {
+		return err // it was not received, or not for a reason of its own
+	}
+	// The archive was received whole, and the database works: it would be the same
+	// every time.
+	device.EphemeralBackupKey = nil
+	if dropErr := device.DeviceStore.PutDevice(ctx, &device.DeviceData); dropErr != nil {
+		device.EphemeralBackupKey = key
+		return fmt.Errorf("give the history up: %w", dropErr)
+	}
+	return fmt.Errorf("%w: %w", ErrBadHistory, err)
+}
+
+// backupStore notes when the library has received and checked an archive and
+// begins to store it.
+type backupStore struct {
+	signalstore.BackupStore
+	importing atomic.Bool
+}
+
+func (b *backupStore) ClearBackup(ctx context.Context) error {
+	b.importing.Store(true)
+	return b.BackupStore.ClearBackup(ctx)
 }
 
 // transferError is what the phone's answer means when it has sent no history.

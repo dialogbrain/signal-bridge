@@ -250,7 +250,7 @@ func (m *Manager) open(r *run) (*openClient, *store.Binding, error) {
 		return nil, b, errLoggedOut // without keys only a new pairing helps
 	}
 
-	c := &openClient{handler: newHandler(r.ctx, func(ctx context.Context, e events.SignalEvent) bool {
+	c := &openClient{handler: newHandler(func(ctx context.Context, e events.SignalEvent) bool {
 		return m.Handle(ctx, r.accountID, e)
 	})}
 	if c.client, err = m.Factory(r.accountID, device, c.handler.handle); err != nil {
@@ -340,6 +340,7 @@ func (m *Manager) close(r *run, c *openClient) {
 	m.mu.Lock()
 	r.client, r.connected = nil, false
 	m.mu.Unlock()
+	c.client.PrepareStop() // before its events are refused
 	c.handler.cancel()
 	for failures := 0; ; failures++ {
 		err := c.client.Stop()
@@ -364,9 +365,9 @@ type handler struct {
 	running sync.WaitGroup
 }
 
-func newHandler(ctx context.Context, handle func(context.Context, events.SignalEvent) bool) *handler {
+func newHandler(handle func(context.Context, events.SignalEvent) bool) *handler {
 	h := &handler{handleEvent: handle}
-	h.ctx, h.cancel = context.WithCancel(ctx)
+	h.ctx, h.cancel = context.WithCancel(context.Background())
 	return h
 }
 

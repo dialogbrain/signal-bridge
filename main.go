@@ -34,6 +34,20 @@ const (
 	accountsWithin = 65 * time.Second
 	// requestsWithin is for the requests that are left when the accounts have stopped.
 	requestsWithin = time.Second
+
+	// lossWithin replaces accountsWithin when the process lock is lost: then another
+	// process can have it. Whatever still runs after that is ended with the process.
+	lossWithin = 25 * time.Second
+	// takeOverAfter is how long a process that gets the lock waits before it touches
+	// any keys, unless the one before has left the mark of a clean release. By then
+	// the other has ended, even if it had only just lost the lock:
+	//
+	//	10 s to notice (store.NoticeWithin)
+	//	25 s to stop (lossWithin)
+	//	 2 s to close the database (store.CloseWithin)
+	//
+	// are 37 s. TestTimes ties these together.
+	takeOverAfter = 40 * time.Second
 )
 
 var errLockLost = errors.New("the process lock is lost, another process may be working on the database")
@@ -85,22 +99,30 @@ func routes() http.Handler {
 type bridge struct {
 	pairer  *signal.Pairer
 	manager *session.Manager
+	// alone: no process before this one can still be using the keys. Set by work.
+	alone bool
+	// lockLost is closed when the process lock is lost.
+	lockLost chan struct{}
 }
 
 func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
-	b := &bridge{}
+	b := &bridge{lockLost: make(chan struct{})}
 	server := control.New(cfg.ControlURL, cfg.ControlToken)
 	sender := deliver.New(db, server, cfg.EventsURL, cfg.EventsSecret, log)
 	intake := deliver.NewIntake(db, sender.Wake, log)
+	lost := func(ctx context.Context, accountID string, e signal.LostEnvelope) bool {
+		return intake.Accept(ctx, lostEvent(accountID, e))
+	}
 	b.manager = session.New(session.Deps{
 		DB:              db,
 		Sender:          sender,
 		Intake:          intake,
 		Control:         server,
-		Factory:         signal.NewFactory(db, log),
+		Factory:         signal.NewFactory(db, lost, log),
 		Handle:          refuseData,
 		PairState:       func(accountID string) signal.PairState { return b.pairer.State(accountID) },
 		CleanIncomplete: func(ctx context.Context) error { return b.pairer.CleanIncomplete(ctx) },
+		StopPairings:    func(ctx context.Context) error { return b.pairer.Shutdown(ctx) },
 		Unlink:          signal.Unlink,
 		Log:             log,
 	})
@@ -110,7 +132,8 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 
 // refuseData stands in until events are converted and stored: it confirms none
 // that carries data, so Signal keeps them all. Each of them ends its client, which
-// is connected again after ever longer pauses.
+// is connected again after ever longer pauses. An event that has ended 5 of them is
+// recorded as lost and confirmed all the same: do not leave accounts to it.
 func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 	switch e.(type) {
 	case *events.QueueEmpty, *events.PrimaryDeviceSeen:
@@ -119,9 +142,19 @@ func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 	return false
 }
 
+// lostEvent tells the receiver that a message, or something else, has come that
+// could not be stored. Nothing is known of it but its time.
+func lostEvent(accountID string, e signal.LostEnvelope) store.Event {
+	return store.Event{
+		AccountID: accountID, Kind: "message", DedupKey: "lost:" + e.ID, TS: e.SentAt,
+		Data: map[string]any{"kind": "undecryptable", "timestamp": e.SentAt.UnixMilli()},
+	}
+}
+
 // run works until asked ends, and then stops everything in order. It also ends, with
 // an error, when it can no longer be sure to be the only process on the database.
-func run(asked context.Context, cfg config, log zerolog.Logger) error {
+// takeOver is how long it waits when the one before it has not ended in order.
+func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.Logger) error {
 	db, err := store.Open(asked, cfg.DatabaseURL)
 	if err != nil {
 		return err
@@ -140,7 +173,17 @@ func run(asked context.Context, cfg config, log zerolog.Logger) error {
 
 	var lock *store.ProcessLock // set when working has ended
 	var working sync.WaitGroup
-	working.Go(func() { lock = b.work(ctx, end, db, log) })
+	over := make(chan struct{})
+	defer close(over)
+	watch := func(lock *store.ProcessLock) {
+		select {
+		case <-lock.Lost():
+			close(b.lockLost)
+			end(errLockLost)
+		case <-over:
+		}
+	}
+	working.Go(func() { lock = b.work(ctx, watch, db, takeOver, log) })
 
 	<-ctx.Done()
 	failed := context.Cause(ctx)
@@ -149,23 +192,74 @@ func run(asked context.Context, cfg config, log zerolog.Logger) error {
 	}
 	log.Info().Msg("Stopping")
 	_ = ln.Close()
-	stopping, cancel := context.WithTimeout(context.Background(), accountsWithin)
+	stopping, cancel := stopLimit(b.lockLost, b.pairer.CancelAll, accountsWithin, lossWithin)
 	defer cancel()
-	if err := b.manager.Shutdown(stopping); err != nil {
+	err = b.manager.Shutdown(stopping)
+	if err == nil {
+		err = wait(stopping, &working)
+	}
+	if err != nil {
 		// What still runs ends with the process, and the lock only then.
 		return errors.Join(failed, err)
 	}
-	working.Wait()
 	endRequests(server, requestsWithin)
 	if lock != nil {
-		lock.Release()
+		b.release(lock, log)
 	}
 	return failed
 }
 
+// stopLimit limits a stop to normal, or to loss from the moment the process lock is
+// lost, which can also be while everything is stopping already.
+func stopLimit(lost <-chan struct{}, onLoss func(), normal, loss time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), normal)
+	go func() {
+		select {
+		case <-lost:
+		case <-ctx.Done():
+			return
+		}
+		onLoss()
+		select {
+		case <-time.After(loss):
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+func wait(ctx context.Context, working *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		working.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("end the work on the accounts: %w", ctx.Err())
+	}
+}
+
+// release gives the lock up once everything has stopped.
+func (b *bridge) release(lock *store.ProcessLock, log zerolog.Logger) {
+	if !b.alone {
+		lock.Release() // the one before may still run, for all we know
+		return
+	}
+	if err := lock.ReleaseClean(); err != nil {
+		log.Warn().Err(logid.Error(err)).Msg("The next process has to wait before it starts")
+	}
+}
+
 // work waits until this is the only process on the database, and then takes care
-// of the accounts until ctx ends. It returns the lock, nil if it never had it.
-func (b *bridge) work(ctx context.Context, end context.CancelCauseFunc, db *store.DB, log zerolog.Logger) *store.ProcessLock {
+// of the accounts until ctx ends, which watch sees to when the lock is lost. It
+// returns the lock, nil if it never had it.
+func (b *bridge) work(
+	ctx context.Context, watch func(*store.ProcessLock), db *store.DB, takeOver time.Duration, log zerolog.Logger,
+) *store.ProcessLock {
 	lock, err := db.LockProcess(ctx, func(err error) {
 		if err != nil {
 			log.Warn().Err(logid.Error(err)).Msg("The process lock cannot be asked for, trying on")
@@ -176,6 +270,16 @@ func (b *bridge) work(ctx context.Context, end context.CancelCauseFunc, db *stor
 	if err != nil {
 		return nil // ctx has ended
 	}
+	go watch(lock) // which ends ctx when it is lost
+	if lock.Unclean {
+		log.Warn().Msg("The process before has not ended in order and may still be stopping, waiting for that")
+		select {
+		case <-time.After(takeOver):
+		case <-ctx.Done():
+			return lock
+		}
+	}
+	b.alone = true
 	log.Info().Msg("Started")
 	var working sync.WaitGroup
 	defer working.Wait()
@@ -185,11 +289,7 @@ func (b *bridge) work(ctx context.Context, end context.CancelCauseFunc, db *stor
 		}
 	})
 	working.Go(func() { b.manager.RunReaper(ctx) })
-	select {
-	case <-lock.Lost():
-		end(errLockLost)
-	case <-ctx.Done():
-	}
+	<-ctx.Done()
 	return lock
 }
 
@@ -208,7 +308,7 @@ func main() {
 	defer stop()
 	cfg, err := loadConfig(os.Getenv)
 	if err == nil {
-		err = run(ctx, cfg, log)
+		err = run(ctx, cfg, takeOverAfter, log)
 	}
 	if err != nil {
 		log.Fatal().Err(logid.Error(err)).Msg("Stopped")

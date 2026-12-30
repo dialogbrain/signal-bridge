@@ -16,6 +16,8 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
+
+	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
 func TestQRRenewsEvery45s(t *testing.T) {
@@ -610,6 +612,83 @@ func TestNoPairingBeforeTheCleaning(t *testing.T) {
 	}
 	r.Cancel("a")
 	r.settle(t)
+}
+
+func TestShutdownOfThePairings(t *testing.T) {
+	r := newRig(t)
+	r.start(t, "pending")
+	s := scan{device: device(t, uuid.New(), 2, "new"), written: make(chan struct{}), proceed: make(chan struct{})}
+	r.start(t, "scanned")
+	r.start(t, "third")
+	r.scan(t, s) // one of the three
+	waitFor(t, s.written, "the device to be stored")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan error, 10)
+	go func() { stopped <- r.Shutdown(ctx) }()
+	cancelled := func() (n int) {
+		for _, a := range []string{"pending", "scanned", "third"} {
+			if r.State(a).Code == CodeCancelled {
+				n++
+			}
+		}
+		return n
+	}
+	for deadline := time.Now().Add(patience); cancelled() != 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d pairings cancelled, want 2", cancelled())
+		}
+	}
+	r.wantState(t, r.start(t, "another"), StateFailed, CodeStopping)
+	cancel()
+	if err := waitFor(t, stopped, "Shutdown to give up"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Shutdown = %v, want that of the context", err)
+	}
+	go func() { stopped <- r.Shutdown(context.Background()) }()
+	select {
+	case <-stopped:
+		t.Error("Shutdown has not waited for the scanned one")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(s.proceed)
+	must(t, waitFor(t, stopped, "Shutdown"))
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM bindings WHERE ready_at IS NOT NULL`); n != 1 {
+		t.Errorf("%d accounts paired, want 1", n)
+	}
+}
+
+// What is left is for the next process to remove.
+func TestShutdownDoesNotWaitForUndoing(t *testing.T) {
+	r := newRig(t)
+	r.failOn(t, "INSERT", "signalmeow_pre_keys", "")
+	r.unlinkErrors = 100
+	d := device(t, uuid.New(), 2, "new")
+	r.start(t, "a")
+	r.scan(t, scan{device: d})
+	r.waitState(t, "a", StateFailed, CodeLinkFailed)
+	waitFor(t, r.paused, "the pause before another try")
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.Shutdown(context.Background()) }()
+	must(t, waitFor(t, stopped, "Shutdown"))
+	r.wantPassword(t, d.ACI, "new")
+	if b, err := r.db.ByAccount(context.Background(), "a"); err != nil || b.ReadyAt != nil {
+		t.Errorf("binding = %+v, %v, want one that is not ready", b, err)
+	}
+	must(t, r.pairer().CleanIncomplete(context.Background()))
+	r.wantNoBinding(t, "a")
+}
+
+func TestCancelAllEndsAScannedPairing(t *testing.T) {
+	r := newRig(t)
+	d := device(t, uuid.New(), 2, "new")
+	r.start(t, "a")
+	r.scan(t, scan{device: d, written: make(chan struct{}), proceed: make(chan struct{})})
+	r.waitState(t, "a", StateScanned, "")
+	r.CancelAll()
+	r.settle(t)
+	r.wantState(t, r.State("a"), StateFailed, CodeLinkFailed)
+	r.wantUnlinked(t, d)
+	r.wantNoBinding(t, "a")
 }
 
 // Its client is to be started again.

@@ -99,7 +99,11 @@ type fakeClient struct {
 	handler       func(events.SignalEvent) bool
 	statuses      chan signal.Status
 	life          context.Context
+	// handling is the context an event was handled with.
+	handling context.Context
 }
+
+func (c *fakeClient) PrepareStop() { c.rig.hooks().prepare(c) }
 
 func (c *fakeClient) Connect(ctx context.Context) (<-chan signal.Status, error) {
 	c.life = ctx
@@ -127,15 +131,17 @@ func up(c *fakeClient) error {
 }
 
 type hooks struct {
-	factory func(account string) error
-	connect func(c *fakeClient) error
-	stop    func(c *fakeClient) error
-	handle  func(ctx context.Context) bool
-	accept  func(e store.Event) bool
-	unlink  func() error
-	control func(account string) (exists, known bool)
-	pairing func(account string) string // the state
-	clean   func() error
+	factory  func(account string) error
+	connect  func(c *fakeClient) error
+	prepare  func(c *fakeClient)
+	stop     func(c *fakeClient) error
+	pairings func(ctx context.Context) error
+	handle   func(ctx context.Context) bool
+	accept   func(e store.Event) bool
+	unlink   func() error
+	control  func(account string) (exists, known bool)
+	pairing  func(account string) string // the state
+	clean    func() error
 }
 
 // rig is a Manager over a real database with everything around it played.
@@ -170,15 +176,17 @@ func newRig(t *testing.T) *rig {
 		live: map[string]int{},
 	}
 	r.h = hooks{
-		factory: func(string) error { return nil },
-		connect: up,
-		stop:    func(*fakeClient) error { return nil },
-		handle:  func(context.Context) bool { return true },
-		accept:  func(store.Event) bool { return true },
-		unlink:  func() error { return nil },
-		control: func(string) (bool, bool) { return true, true },
-		pairing: func(string) string { return "" },
-		clean:   func() error { return nil },
+		factory:  func(string) error { return nil },
+		connect:  up,
+		prepare:  func(*fakeClient) {},
+		stop:     func(*fakeClient) error { return nil },
+		pairings: func(context.Context) error { return nil },
+		handle:   func(context.Context) bool { return true },
+		accept:   func(store.Event) bool { return true },
+		unlink:   func() error { return nil },
+		control:  func(string) (bool, bool) { return true, true },
+		pairing:  func(string) string { return "" },
+		clean:    func() error { return nil },
 	}
 	r.Manager = r.manager()
 	return r
@@ -199,6 +207,7 @@ func (r *rig) manager() *Manager {
 			r.called("clean")
 			return r.hooks().clean()
 		},
+		StopPairings: func(ctx context.Context) error { return r.hooks().pairings(ctx) },
 		Unlink: func(_ context.Context, creds signal.Creds) error {
 			r.mu.Lock()
 			r.unlinked = append(r.unlinked, creds)

@@ -200,6 +200,15 @@ func (s *server) wantUnconfirmed(t *testing.T) {
 // for to's keys.
 func introduce(t *testing.T, from, to *signalstore.Device) {
 	t.Helper()
+	introduceWith(t, from, to, keyIDs{signed: 1, kyber: 1})
+}
+
+// keyIDs is which of the device's keys somebody says to have used. once is a
+// one-time key, 0 for none.
+type keyIDs struct{ once, signed, kyber uint32 }
+
+func introduceWith(t *testing.T, from, to *signalstore.Device, ids keyIDs) {
+	t.Helper()
 	ctx := context.Background()
 	signed, err := to.ACIPreKeyStore.LoadSignedPreKey(ctx, 1)
 	must(t, err)
@@ -213,9 +222,13 @@ func introduce(t *testing.T, from, to *signalstore.Device) {
 	must(t, err)
 	kyberSignature, err := kyber.GetSignature()
 	must(t, err)
+	var onceKey *libsignalgo.PublicKey
+	if ids.once != 0 {
+		onceKey = signedKey // any will do
+	}
 	bundle, err := libsignalgo.NewPreKeyBundle(
-		uint32(to.ACIRegistrationID), uint32(to.DeviceID), 0, nil, 1, signedKey, signedSignature,
-		1, kyberKey, kyberSignature, to.ACIIdentityKeyPair.GetIdentityKey(),
+		uint32(to.ACIRegistrationID), uint32(to.DeviceID), ids.once, onceKey, ids.signed, signedKey, signedSignature,
+		ids.kyber, kyberKey, kyberSignature, to.ACIIdentityKeyPair.GetIdentityKey(),
 	)
 	must(t, err)
 	must(t, libsignalgo.ProcessPreKeyBundle(

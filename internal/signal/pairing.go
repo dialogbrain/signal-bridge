@@ -46,6 +46,8 @@ const (
 	CodeCleaningUp = "cleaning_up"
 	// CodeStarting: no pairing was started, because CleanIncomplete is not over yet.
 	CodeStarting = "starting"
+	// CodeStopping: no pairing was started, because the process is ending.
+	CodeStopping = "stopping"
 )
 
 const (
@@ -124,9 +126,12 @@ type Pairer struct {
 
 	// work counts the goroutines that are running.
 	work sync.WaitGroup
+	// closing is closed by Shutdown and CancelAll: nothing is tried again any more.
+	closing chan struct{}
 
 	mu       sync.Mutex
-	cleaned  bool                // CleanIncomplete is over
+	cleaned  bool // CleanIncomplete is over
+	closed   bool
 	attempts map[string]*attempt // the last one of each account
 }
 
@@ -161,6 +166,7 @@ func NewPairer(
 		now:           time.Now,
 		after:         time.After,
 		cleanLockWait: 5 * time.Second,
+		closing:       make(chan struct{}),
 		attempts:      make(map[string]*attempt),
 	}
 }
@@ -168,8 +174,8 @@ func NewPairer(
 // Start begins a pairing and returns its state once there is a code to scan. If
 // one is running for the account already, its state is returned. When ctx ends
 // first, the state has no code yet and the pairing goes on. An error means that
-// none was started, and so do the codes cleaning_up and starting, which State does
-// not tell.
+// none was started, and so do the codes cleaning_up, starting and stopping, which
+// State does not tell.
 func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error) {
 	suspended, err := p.db.Suspended(ctx, accountID)
 	if err != nil {
@@ -193,7 +199,9 @@ func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error)
 func (p *Pairer) begin(accountID string, suspended bool) (a *attempt, refused string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.cleaned {
+	if p.closed {
+		return nil, CodeStopping
+	} else if !p.cleaned {
 		return nil, CodeStarting
 	}
 	for id, a := range p.attempts {
@@ -245,9 +253,57 @@ func (p *Pairer) forgotten(a *attempt) bool {
 func (p *Pairer) Cancel(accountID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if a := p.attempts[accountID]; a != nil && a.state.State == StatePending {
+	if a := p.attempts[accountID]; a != nil {
+		p.cancelLocked(a)
+	}
+}
+
+func (p *Pairer) cancelLocked(a *attempt) {
+	if a.state.State == StatePending {
 		p.endLocked(a, PairState{State: StateFailed, Code: CodeCancelled})
 		a.cancel()
+	}
+}
+
+// Shutdown accepts no more pairings, cancels those nobody has scanned, and waits
+// for the others, as long as ctx lasts. What could not be undone at the first try
+// is left for the CleanIncomplete of the next process. When it returns nil, no
+// pairing uses any keys.
+func (p *Pairer) Shutdown(ctx context.Context) error {
+	p.close(p.cancelLocked)
+	done := make(chan struct{})
+	go func() {
+		p.work.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("end the pairings: %w", ctx.Err())
+	}
+}
+
+// CancelAll is for a process that must end soon: it also cancels the pairings
+// that were scanned. Shutdown then waits for them.
+func (p *Pairer) CancelAll() {
+	p.close(func(a *attempt) {
+		p.cancelLocked(a)
+		a.cancel()
+	})
+}
+
+func (p *Pairer) close(end func(a *attempt)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.closed = true
+		close(p.closing)
+	}
+	for _, a := range p.attempts {
+		if a.ended.IsZero() {
+			end(a)
+		}
 	}
 }
 
@@ -443,16 +499,20 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 	// that starts meanwhile finishes the job with CleanIncomplete. The lock is held
 	// as long, so another scan of the same Signal account waits.
 	if unlinkErr != nil {
-		retry := func() {
-			if p.again(unlinkErr, "unlink a device", log, unlinkCreated) {
+		retry := func() (over bool) {
+			unlinked, over := p.again(unlinkErr, "unlink a device", log, unlinkCreated)
+			if unlinked {
 				p.extraDeviceGone(a)
 			}
+			return over
 		}
 		if !stored {
-			p.work.Go(retry)
+			p.work.Go(func() { retry() })
 			return
 		}
-		retry()
+		if !retry() {
+			return // the process ends, and the row is what the next one goes by
+		}
 		dropErr = drop()
 	}
 	if dropErr != nil {
@@ -549,15 +609,19 @@ func (p *Pairer) tryUnlink(creds Creds) error {
 }
 
 // again repeats what has failed with err, 4 times within 2 minutes, and says
-// whether it succeeded.
-func (p *Pairer) again(err error, what string, log zerolog.Logger, try func() error) bool {
+// whether it succeeded. over is false when the process has begun to end instead.
+func (p *Pairer) again(err error, what string, log zerolog.Logger, try func() error) (done, over bool) {
 	for _, pause := range retryPauses {
 		log.Warn().Err(logid.Error(err)).Msg("Could not " + what + ", trying again")
-		<-p.after(pause)
+		select {
+		case <-p.after(pause):
+		case <-p.closing:
+			return false, false
+		}
 		if err = try(); err == nil {
-			return true
+			return true, true
 		}
 	}
 	log.Error().Err(logid.Error(err)).Msg("Could not " + what + ", given up")
-	return false
+	return false, true
 }

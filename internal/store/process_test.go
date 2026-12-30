@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const holder = `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted
@@ -81,4 +83,45 @@ func TestLostProcessLock(t *testing.T) {
 	TestExec(t, d, `SELECT pg_terminate_backend(pid) FROM (`+holder+`) holders`)
 	receive(t, l.Lost(), "the loss to be seen")
 	l.Release()
+}
+
+func TestHealthyLockIsKept(t *testing.T) {
+	d := TestDB(t)
+	d.checkEvery = 5 * time.Millisecond
+	l, err := d.LockProcess(context.Background(), nil)
+	must(t, err)
+	select {
+	case <-l.Lost():
+		t.Error("lost by asking for it")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if n := TestCount(t, d, `SELECT count(*) FROM (`+holder+`) holders`); n != 1 {
+		t.Errorf("%d holders, want 1", n)
+	}
+	l.Release()
+}
+
+func TestCleanRelease(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	lock := func(want bool) *ProcessLock {
+		t.Helper()
+		l, err := d.LockProcess(ctx, nil)
+		must(t, err)
+		if l.Unclean != want {
+			t.Errorf("unclean = %v, want %v", l.Unclean, want)
+		}
+		return l
+	}
+	lock(false).Release() // an empty database: nobody has used any keys
+	must(t, d.Bind(ctx, Binding{AccountID: "a", ACI: uuid.New(), DeviceID: 2}))
+	must(t, lock(true).ReleaseClean())
+	l := lock(false)
+	l.Release() // the mark of the one before does not count for this one
+	l = lock(true)
+	TestExec(t, d, `SELECT pg_terminate_backend(pid) FROM (`+holder+`) holders`)
+	receive(t, l.Lost(), "the loss")
+	if l.ReleaseClean() == nil {
+		t.Error("a mark without the lock")
+	}
+	lock(true).Release()
 }

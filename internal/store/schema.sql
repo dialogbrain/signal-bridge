@@ -93,6 +93,23 @@ CREATE TABLE IF NOT EXISTS chats (
     PRIMARY KEY (account_id, chat)
 );
 
+-- How often something in an envelope of Signal could not be stored. The empty
+-- envelope stands for whatever does not come from one.
+CREATE TABLE IF NOT EXISTS envelope_failures (
+    aci      UUID NOT NULL,
+    envelope TEXT NOT NULL,
+    times    INT NOT NULL DEFAULT 1,
+    last_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (aci, envelope)
+);
+
+-- Has a row while the last process that worked on the database is known to have
+-- stopped everything.
+CREATE TABLE IF NOT EXISTS clean_release (
+    only_row    BOOLEAN PRIMARY KEY DEFAULT true CHECK (only_row),
+    released_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- The library's version table. Created here because the library looks for it by
 -- name in every schema: beside another installation's table it would take ours
 -- for present and fail on it.

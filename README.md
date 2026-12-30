@@ -44,10 +44,17 @@ that still run, 1 to give the database's lock free and 2 to close the database.
 Usually it takes a few seconds.
 
 Only one process at a time works on a database, because two connections with the
-same keys break the encryption of an account for good. Another one that is
-started answers `/live` and waits until the first has ended, so a deployment may
-start the new one before it stops the old. A process that loses its connection to
-that lock stops, and exits with a status that is not 0: let it be started again.
+same keys break the encryption of an account for good. A process holds a lock in
+the database for that. Another one that is started answers `/live` and waits until
+the first has ended, so a deployment may start the new one before it stops the
+old.
+
+A process that loses its connection to that lock stops within 37 seconds, and
+exits with a status that is not 0: let it be started again. It cannot stop at
+once, so whoever gets the lock after a process that has not ended in order (it
+was killed, or has lost the lock) first waits 40 seconds. This holds as long as
+the old process runs at all: one that is frozen for longer than that, with its
+machine, and then goes on, is not covered.
 
 The bridge opens up to 71 connections to Postgres.
 

@@ -10,11 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
@@ -267,8 +269,8 @@ func TestWaitHistory(t *testing.T) {
 	}
 }
 
-// withHistory makes the phone offer a history without any chats.
-func (r *clientRig) withHistory(t *testing.T) {
+// withHistory makes the phone offer a history of these frames.
+func (r *clientRig) withHistory(t *testing.T, frames ...*backuppb.Frame) {
 	t.Helper()
 	once, media := [32]byte{1}, [32]byte{2}
 	r.device.EphemeralBackupKey = libsignalgo.BytesToBackupKey(once[:])
@@ -283,11 +285,17 @@ func (r *clientRig) withHistory(t *testing.T) {
 	macKey, err := key.GetHMACKey()
 	must(t, err)
 
-	info, err := proto.Marshal(&backuppb.BackupInfo{Version: signalmeow.BackupVersion, MediaRootBackupKey: media[:]})
-	must(t, err)
 	var zipped bytes.Buffer
 	w := gzip.NewWriter(&zipped)
-	_, _ = w.Write(append(binary.AppendUvarint(nil, uint64(len(info))), info...))
+	add := func(m proto.Message) {
+		part, err := proto.Marshal(m)
+		must(t, err)
+		_, _ = w.Write(append(binary.AppendUvarint(nil, uint64(len(part))), part...))
+	}
+	add(&backuppb.BackupInfo{Version: signalmeow.BackupVersion, MediaRootBackupKey: media[:]})
+	for _, f := range frames {
+		add(f)
+	}
 	must(t, w.Close())
 	pad := aes.BlockSize - zipped.Len()%aes.BlockSize
 	plain := append(zipped.Bytes(), bytes.Repeat([]byte{byte(pad)}, pad)...)
@@ -340,4 +348,164 @@ func TestHistoryImportIsRepeatedAfterAFailure(t *testing.T) {
 		}
 		must(t, client.WaitHistory(context.Background()))
 	})
+}
+
+func TestHistoryThatCannotBeRead(t *testing.T) {
+	chat := func(c *backuppb.Chat) *backuppb.Frame { return &backuppb.Frame{Item: &backuppb.Frame_Chat{Chat: c}} }
+	for name, frame := range map[string]*backuppb.Frame{
+		"a chat with nobody": chat(&backuppb.Chat{Id: 1, RecipientId: 99}),
+		"an id out of range": chat(&backuppb.Chat{Id: math.MaxUint64, RecipientId: 99}),
+		"a name with NUL": {Item: &backuppb.Frame_Recipient{Recipient: &backuppb.Recipient{
+			Id: 1, Destination: &backuppb.Recipient_Contact{Contact: &backuppb.Contact{
+				Aci: bytes.Repeat([]byte{1}, 16), ProfileGivenName: proto.String("a\x00"),
+			}},
+		}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newClientRig(t)
+			r.withHistory(t, frame)
+			client, conn, statuses := r.connect(t)
+			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrBadHistory) {
+				t.Errorf("WaitHistory = %v, want ErrBadHistory", err)
+			}
+			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
+				t.Errorf("again: %v, want ErrNoHistory", err)
+			}
+			r.receive(t, conn, "hello") // the account goes on
+			stop(t, client)
+			wantClosed(t, statuses)
+			client, _, _ = r.connect(t)
+			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
+				t.Errorf("another client: %v, want ErrNoHistory", err)
+			}
+		})
+	}
+}
+
+// Whatever is wrong with an envelope, it does not stop its account for good.
+func TestEnvelopeThatCanNeverBeStored(t *testing.T) {
+	profileKey := bytes.Repeat([]byte{7}, libsignalgo.ProfileKeyLength)
+	message := func(r *clientRig, t *testing.T) *signalpb.Envelope {
+		m := text("hello").GetDataMessage()
+		m.ProfileKey = profileKey
+		return r.fromPhone(t, r.sentTo(m))
+	}
+	failing := func(t *testing.T, r *clientRig) {
+		r.failOn(t, "INSERT OR UPDATE", "signalmeow_recipients", `WHEN (NEW.profile_key = decode(repeat('07', 32), 'hex'))`)
+	}
+	// ends has the envelope end one client after another.
+	ends := func(t *testing.T, r *clientRig, e *signalpb.Envelope, times int) {
+		t.Helper()
+		for range times {
+			client, conn, statuses := r.connect(t)
+			conn.deliver(e)
+			wantStatus(t, statuses, NotStored)
+			stop(t, client)
+			r.server.wantUnconfirmed(t)
+		}
+	}
+	// passes has it confirmed, and the next one handled, by a client that lives on.
+	passes := func(t *testing.T, r *clientRig, e *signalpb.Envelope) {
+		t.Helper()
+		for len(r.events) > 0 {
+			<-r.events
+		}
+		client, conn, statuses := r.connect(t)
+		id := conn.deliver(e)
+		if got := waitFor(t, r.server.confirmed, "the confirmation"); got != id {
+			t.Errorf("event %d was confirmed, want %d", got, id)
+		}
+		if got := waitFor(t, r.lost, "what is lost"); got.ID == "" || !got.SentAt.Equal(time.UnixMilli(1735689600000)) {
+			t.Errorf("lost = %+v, want an id and the time", got)
+		}
+		r.store = func(events.SignalEvent) bool { return true }
+		conn.deliver(encrypt(t, r.peer, r.device, text("next")))
+		for waitFor(t, r.events, "the next message") != "next" {
+		}
+		stop(t, client)
+		wantClosed(t, statuses)
+		if len(r.lost) != 0 {
+			t.Errorf("lost more than once: %+v", <-r.lost)
+		}
+	}
+	t.Run("by the library", func(t *testing.T) {
+		r := newClientRig(t)
+		failing(t, r)
+		e := message(r, t)
+		ends(t, r, e, 5)
+		passes(t, r, e)
+	})
+	// The library does not confirm this one, but goes on to the next.
+	t.Run("by the library, somebody's", func(t *testing.T) {
+		r := newClientRig(t)
+		failing(t, r)
+		m := text("hello")
+		m.GetDataMessage().ProfileKey = profileKey
+		e := encrypt(t, r.peer, r.device, m)
+		ends(t, r, e, 5)
+		client, conn, statuses := r.connect(t)
+		conn.deliver(e)
+		waitFor(t, r.lost, "what is lost")
+		r.receive(t, conn, "next")
+		stop(t, client)
+		wantClosed(t, statuses)
+	})
+	t.Run("by the handler", func(t *testing.T) {
+		r := newClientRig(t)
+		r.store = func(e events.SignalEvent) bool { _, message := e.(*events.ChatEvent); return !message }
+		e := r.fromPeer(t, "hello")
+		ends(t, r, e, 5)
+		passes(t, r, e)
+	})
+	t.Run("while the database takes nothing", func(t *testing.T) {
+		r := newClientRig(t)
+		failing(t, r)
+		e := message(r, t)
+		ends(t, r, e, 5)
+		repair := r.failOnMore(t, "envelope_failures")
+		ends(t, r, e, 2)
+		repair()
+		passes(t, r, e)
+	})
+	t.Run("while the loss cannot be recorded", func(t *testing.T) {
+		r := newClientRig(t)
+		failing(t, r)
+		e := message(r, t)
+		ends(t, r, e, 5)
+		r.storeLost = false
+		ends(t, r, e, 2)
+		r.storeLost = true
+		for range 2 {
+			waitFor(t, r.lost, "the tries to record it")
+		}
+		passes(t, r, e)
+	})
+	t.Run("without an envelope", func(t *testing.T) { // nothing is lost then
+		r := newClientRig(t)
+		client, conn, statuses := r.connect(t)
+		for range 5 {
+			_, err := r.db.CountEnvelope(context.Background(), r.device.ACI, "")
+			must(t, err)
+		}
+		r.failOn(t, "INSERT OR UPDATE", "signalmeow_recipients", `WHEN (NEW.aci_uuid = '`+testUUID+`')`)
+		if _, err := client.Contact(context.Background(), uuid.MustParse(testUUID)); err == nil {
+			t.Error("no error")
+		}
+		r.receive(t, conn, "hello")
+		stop(t, client)
+		wantClosed(t, statuses)
+		if len(r.lost) != 0 {
+			t.Errorf("lost: %+v", <-r.lost)
+		}
+	})
+}
+
+// failOnMore is failOn for another table, while one fails already.
+func (r *clientRig) failOnMore(t *testing.T, table string) (repair func()) {
+	t.Helper()
+	r.exec(t, `CREATE TRIGGER fail_more BEFORE INSERT OR UPDATE ON `+table+` FOR EACH ROW EXECUTE FUNCTION fail()`)
+	return func() {
+		t.Helper()
+		r.exec(t, `DROP TRIGGER fail_more ON `+table)
+	}
 }

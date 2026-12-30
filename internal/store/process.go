@@ -13,6 +13,9 @@ const (
 	lockTryEvery    = time.Second
 	lockCheckEvery  = 5 * time.Second
 	lockCheckWithin = 5 * time.Second
+	// NoticeWithin is how long a process may take to notice that it has lost the
+	// lock.
+	NoticeWithin = lockCheckEvery + lockCheckWithin
 	// ReleaseWithin is how long ProcessLock.Release may take.
 	ReleaseWithin = time.Second
 )
@@ -31,8 +34,15 @@ var errLockTaken = errors.New("another process has the lock")
 type ProcessLock struct {
 	conn *pgx.Conn
 	lost chan struct{}
-	end  context.CancelFunc
 	done chan struct{}
+
+	watching context.Context
+	end      context.CancelFunc
+	every    time.Duration // lockCheckEvery, but in tests
+
+	// Unclean: the process that had the lock before has not said that it was done,
+	// and may still be using the keys.
+	Unclean bool
 }
 
 // LockProcess takes the lock, waiting for it as long as ctx lasts. waiting,
@@ -40,9 +50,10 @@ type ProcessLock struct {
 // process has it, else with what went wrong.
 func (d *DB) LockProcess(ctx context.Context, waiting func(err error)) (*ProcessLock, error) {
 	for told := false; ; told = true {
-		conn, err := d.tryLockProcess(ctx)
+		l, err := d.tryLockProcess(ctx)
 		if err == nil {
-			return watchProcessLock(conn), nil
+			go l.watch()
+			return l, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -61,43 +72,58 @@ func (d *DB) LockProcess(ctx context.Context, waiting func(err error)) (*Process
 	}
 }
 
-func (d *DB) tryLockProcess(ctx context.Context) (*pgx.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, lockCheckWithin)
+func (d *DB) tryLockProcess(ctx context.Context) (*ProcessLock, error) {
+	limited, cancel := context.WithTimeout(ctx, lockCheckWithin)
 	defer cancel()
-	conn, err := pgx.ConnectConfig(ctx, d.process)
+	conn, err := pgx.ConnectConfig(limited, d.process)
 	if err != nil {
 		return nil, fmt.Errorf("connect for the process lock: %w", err)
 	}
-	var taken bool
-	err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey("signal_bridge process")).Scan(&taken)
-	if err == nil && !taken {
-		err = errLockTaken
-	}
+	unclean, err := takeProcessLock(limited, conn)
 	if err != nil {
 		closeWithin(conn, ReleaseWithin)
 		return nil, err
 	}
-	return conn, nil
+	l := &ProcessLock{
+		conn: conn, every: d.checkEvery, Unclean: unclean, lost: make(chan struct{}), done: make(chan struct{}),
+	}
+	l.watching, l.end = context.WithCancel(context.Background())
+	return l, nil
 }
 
-func watchProcessLock(conn *pgx.Conn) *ProcessLock {
-	ctx, end := context.WithCancel(context.Background())
-	l := &ProcessLock{conn: conn, lost: make(chan struct{}), end: end, done: make(chan struct{})}
-	go func() {
-		defer close(l.done)
-		for l.held(ctx) {
-		}
-		if ctx.Err() == nil {
-			close(l.lost)
-		}
-	}()
-	return l
+// takeProcessLock takes the lock on conn, and the mark of the one before away:
+// from now on it is this process that has to leave one.
+func takeProcessLock(ctx context.Context, conn *pgx.Conn) (unclean bool, err error) {
+	var taken bool
+	err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey("signal_bridge process")).Scan(&taken)
+	if err != nil {
+		return false, err
+	} else if !taken {
+		return false, errLockTaken
+	}
+	// Without a binding nobody has used any keys.
+	err = conn.QueryRow(ctx, `
+		WITH mark AS (DELETE FROM clean_release RETURNING 1)
+		SELECT NOT EXISTS (SELECT 1 FROM mark) AND EXISTS (SELECT 1 FROM bindings)`).Scan(&unclean)
+	if err != nil {
+		return false, fmt.Errorf("look for the mark of a clean release: %w", err)
+	}
+	return unclean, nil
 }
 
-// held returns false as soon as the connection breaks, and true after 5 seconds
+func (l *ProcessLock) watch() {
+	defer close(l.done)
+	for l.held(l.watching) {
+	}
+	if l.watching.Err() == nil {
+		close(l.lost)
+	}
+}
+
+// held returns false as soon as the connection breaks, and true after a while
 // if the server still answers on it.
 func (l *ProcessLock) held(ctx context.Context) bool {
-	quiet, cancel := context.WithTimeout(ctx, lockCheckEvery)
+	quiet, cancel := context.WithTimeout(ctx, l.every)
 	defer cancel()
 	if _, err := l.conn.WaitForNotification(quiet); err != nil && quiet.Err() == nil {
 		return false
@@ -112,11 +138,27 @@ func (l *ProcessLock) held(ctx context.Context) bool {
 // process can have the lock now.
 func (l *ProcessLock) Lost() <-chan struct{} { return l.lost }
 
-// Release gives the lock up. Call it when nothing uses the keys any more.
+// Release gives the lock up without a word about what may still run.
 func (l *ProcessLock) Release() {
 	l.end()
 	<-l.done
 	closeWithin(l.conn, ReleaseWithin)
+}
+
+// ReleaseClean gives the lock up and leaves the mark that nothing of this process
+// uses the keys any more, so that the next one need not wait. It is written
+// while the lock is held, or not at all.
+func (l *ProcessLock) ReleaseClean() error {
+	l.end()
+	<-l.done
+	ctx, cancel := context.WithTimeout(context.Background(), ReleaseWithin)
+	defer cancel()
+	_, err := l.conn.Exec(ctx, `INSERT INTO clean_release DEFAULT VALUES ON CONFLICT DO NOTHING`)
+	_ = l.conn.Close(ctx)
+	if err != nil {
+		return fmt.Errorf("mark the release as clean: %w", err)
+	}
+	return nil
 }
 
 func closeWithin(conn *pgx.Conn, limit time.Duration) {
