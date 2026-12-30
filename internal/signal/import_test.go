@@ -303,6 +303,8 @@ func TestStopDuringAnImport(t *testing.T) {
 	select {
 	case <-stopped:
 		t.Error("stopped while a statement of the import still ran")
+	case r.answersOver <- time.Time{}: // which would be the end of its patience with calls
+		t.Error("the keys of the import were not waited for")
 	case <-time.After(50 * time.Millisecond):
 	}
 	unlock()

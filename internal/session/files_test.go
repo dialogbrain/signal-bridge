@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -370,12 +372,21 @@ func TestTextWaitsForFilesToOthers(t *testing.T) {
 		}
 	})
 	var files []<-chan sendAnswer
+	r.takeCalls()
 	for i := range maxSends {
 		req := r.sendFile(sentAt, r.file("/a"))
-		req.Chat = "signal:u:" + newID()
+		req.Chat = "signal:g:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{byte(i + 1)}, 32))
 		files = append(files, r.sending(req))
 		r.waitQueued(t, i+1)
 	}
+	// Each has its turn once it has asked for its group: from then on only the text waits
+	// for one.
+	waitUntil(t, "all files have their turn", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		asked := slices.DeleteFunc(slices.Clone(r.calls), func(call string) bool { return call != "group 0" })
+		return len(asked) == maxSends
+	})
 	text := r.sending(helloTo(peerChat, sentAt))
 	send(t, r.turnOver, time.Time{}, "the wait for the turn")
 	r.wantResult(t, waitFor(t, text, "the answer").SendResult, "in_progress", "")
