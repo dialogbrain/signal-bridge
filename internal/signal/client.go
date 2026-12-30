@@ -29,6 +29,9 @@ var (
 	// ErrHistoryFailed: the phone has answered, but its archive could not be fetched or
 	// read. Another try may do better.
 	ErrHistoryFailed = errors.New("the history of the phone was not received")
+	// ErrHistoryRefused: Signal has refused to say whether there is an archive, and not
+	// because it was asked too often. It may do so for ever.
+	ErrHistoryRefused = errors.New("Signal refuses the request for the history")
 	// ErrStopped: the client is stopping, or has stopped or ended, and the call was not
 	// begun.
 	ErrStopped = errors.New("the Signal client has stopped")
@@ -112,8 +115,8 @@ type Client interface {
 	// WaitHistory returns once the history the phone has offered is stored, or with
 	// ErrNoHistory. After any other error it can be called again, on another client too:
 	// after an ErrStopped, which it also is when the client has ended by itself meanwhile,
-	// an ErrHistoryFailed, or one of the database or of the way to Signal, which all say
-	// nothing of whether the phone has sent it.
+	// an ErrHistoryFailed or ErrHistoryRefused, or one of the database or of the way to
+	// Signal, which all say nothing of whether the phone has sent it.
 	//
 	// ErrNoArchive says that it has not. That takes the time within, and then a minute in
 	// which there is a connection.

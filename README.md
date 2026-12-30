@@ -236,8 +236,8 @@ events of it. When all are there it posts the event `history_available` with
 `{"batch_id","total"}`. If the user has chosen not to transfer it, or Signal has nothing
 after the hour, nothing is posted. A time in which Signal or the database cannot be reached
 costs no history: it is asked for until there is an answer. If the archive as a whole cannot
-be read, which is tried 5 times within two hours, the `last_error` of the account is
-`history_unreadable`, and the account works all the same. One message or chat that cannot be
+be read, which is tried 5 times within two hours, or Signal still refuses after the hour to
+give it, the `last_error` of the account is `history_unreadable`, and the account works all the same. One message or chat that cannot be
 read is left out and counted.
 
 Messages are received and sent meanwhile. The bridge also takes from the archive what it does

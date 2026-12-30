@@ -463,3 +463,31 @@ func TestAnswerIsNotedBeforeTheFetch(t *testing.T) {
 		t.Errorf("noted: %v, fetched %v", err, fetched)
 	}
 }
+
+// The library has no type for the status of the answer: this goes through its own request,
+// so that another text of its error is noticed here.
+func TestRefusedRequestForTheHistory(t *testing.T) {
+	for status, refused := range map[uint32]bool{400: true, 403: true, 404: true, 422: true, 429: false, 500: false, 503: false} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			r := newClientRig(t)
+			r.withHistory(t)
+			r.server.answer = func(q request) (uint32, string) {
+				if strings.HasPrefix(q.path, "/v1/devices/transfer_archive") {
+					return status, ""
+				}
+				return answer(q)
+			}
+			c, _, _ := r.connect(t)
+			err := c.WaitHistory(context.Background(), 0, func(context.Context) error {
+				t.Error("the phone has answered")
+				return nil
+			})
+			if err == nil || errors.Is(err, ErrHistoryRefused) != refused || errors.Is(err, ErrHistoryFailed) || errors.Is(err, ErrNoArchive) {
+				t.Errorf("WaitHistory = %v, want a refusal: %v", err, refused)
+			}
+			if !r.hasHistoryKey(t) {
+				t.Error("the key is gone: that is for the caller to decide")
+			}
+		})
+	}
+}

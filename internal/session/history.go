@@ -106,7 +106,8 @@ func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accoun
 			return 0, err
 		}
 		return 0, m.DB.NoHistory(ctx, accountID)
-	case errors.Is(err, signal.ErrNoArchive), errors.Is(err, signal.ErrHistoryFailed):
+	case errors.Is(err, signal.ErrNoArchive), errors.Is(err, signal.ErrHistoryFailed),
+		errors.Is(err, signal.ErrHistoryRefused) && left == 0:
 	default: // which says nothing of the history, however often it comes
 		return 0, err
 	}

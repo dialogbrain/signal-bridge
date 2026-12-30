@@ -20,7 +20,7 @@ const (
 	CodeProtocol = "protocol"
 	// CodeStorage: something Signal has sent could not be stored. It comes again.
 	CodeStorage = "storage"
-	// CodeHistory: the phone has sent its history, and it is given up.
+	// CodeHistory: the history of the phone is given up, though there may be one.
 	CodeHistory = "history_unreadable"
 )
 
@@ -31,7 +31,7 @@ var messages = map[string]string{
 	CodeLoggedOut: "The device is no longer linked to the Signal account",
 	CodeStuck:     "The bridge could not read or store its data",
 	CodeProtocol:  "The connection to Signal ended with an unexpected error",
-	CodeHistory:   "The message history the phone has sent could not be read",
+	CodeHistory:   "The message history of the phone could not be read",
 	CodeStorage:   "Something Signal has sent could not be stored yet",
 }
 

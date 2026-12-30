@@ -849,6 +849,37 @@ func TestArchiveThatIsGoneAgain(t *testing.T) {
 	}
 }
 
+// Signal refuses to say whether there is an archive. In the hour of the phone that costs
+// nothing, after it only so many refusals are waited out. What is no answer never counts.
+func TestRefusalForEverIsGivenUp(t *testing.T) {
+	r := newRig(t)
+	var refused int // after the hour
+	r.set(func(h *hooks) {
+		h.history = func(context.Context, *fakeClient) error {
+			waited := r.waited()
+			if waited[len(waited)-1] > 0 {
+				return signal.ErrHistoryRefused
+			}
+			if len(waited)%2 == 0 {
+				return errNoAnswer
+			}
+			refused++
+			return signal.ErrHistoryRefused
+		}
+	})
+	r.offered(t, "a")
+	r.connect(t, "a")
+	waitUntil(t, "it is given up", func() bool { _, _, last := r.status("a"); return last != nil })
+	r.wantCode(t, "a", true, "history_unreadable")
+	if first := r.waited()[0]; first != time.Hour || refused != maxHistoryTries {
+		t.Errorf("waited for %v first, and %d refusals after the hour, want an hour and %d", first, refused, maxHistoryTries)
+	}
+	if !slices.Contains(r.takeCalls(), "give the history up") {
+		t.Error("the key stays")
+	}
+	r.wantNoBatch(t, "a")
+}
+
 func TestBuildThatAlwaysFailsIsGivenUp(t *testing.T) {
 	for name, fail := range map[string]func([]*backuppb.Recipient) error{
 		"with an error": func([]*backuppb.Recipient) error { return errNoAnswer },

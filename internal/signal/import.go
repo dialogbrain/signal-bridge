@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -33,12 +34,18 @@ const lastAsk = time.Minute
 var (
 	errNoUpload        = errors.New("the user has chosen to send no history")
 	errTransferRefused = errors.New("the phone has not sent the history")
+
+	// archiveAnswer is the whole text of the library's error for an answer of Signal that
+	// is none about the archive. It has no type.
+	archiveAnswer = regexp.MustCompile(`^unexpected status code (\d{3})$`)
 )
 
 func (c *libClient) WaitHistory(ctx context.Context, within time.Duration, answered func(ctx context.Context) error) error {
 	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
 		archive, err := c.awaitArchive(ctx, within)
-		if err == nil {
+		if err != nil {
+			err = requestError(err)
+		} else {
 			err = transferError(archive.Error)
 		}
 		if err == nil {
@@ -233,6 +240,16 @@ func (s deviceStore) PutDevice(ctx context.Context, device *signalstore.DeviceDa
 		return err
 	}
 	return s.c.keys.ForgetHistoryKey(ctx)
+}
+
+// requestError marks a refusal of the request for the archive that may last. If the library
+// words its error in another way one day, nothing is marked, and it is asked for ever.
+func requestError(err error) error {
+	answer := archiveAnswer.FindStringSubmatch(err.Error())
+	if answer == nil || answer[1][0] != '4' || answer[1] == "429" {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrHistoryRefused, err)
 }
 
 // transferError is what the phone's answer means when it has sent no history.
