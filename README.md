@@ -61,7 +61,10 @@ was killed, or has lost the lock) first waits 40 seconds. This holds as long as
 the old process runs at all: one that is frozen for longer than that, with its
 machine, and then goes on, is not covered.
 
-The bridge opens up to 74 connections to Postgres.
+The bridge opens up to 74 connections to Postgres. While a [history](#history) is stored, one
+of them has a transaction that is open and idle, for a minute or more. The bridge lifts
+`idle_in_transaction_session_timeout` for it, but not the `transaction_timeout` of Postgres
+17: leave that off, as it is by default.
 
 Files need room. At most two at a time are uploaded, and each is in memory up to three
 times meanwhile: allow 6 times `MAX_OUTBOUND_MEDIA_BYTES`, which is 600 MB by default,
@@ -230,10 +233,12 @@ take a while; a caller who takes nothing for 60 seconds is cut off.
 Whoever links an account can choose on the phone to transfer the message history. The phone
 then uploads an archive, for which it has an hour from the pairing on, and the bridge makes
 events of it. When all are there it posts the event `history_available` with
-`{"batch_id","total"}`. If the user has chosen not to transfer it, or the hour is over,
-nothing is posted. If the archive as a whole cannot be read, which is tried 5 times within
-two hours, the `last_error` of the account is `history_unreadable`, and the account works all
-the same. One message or chat that cannot be read is left out and counted.
+`{"batch_id","total"}`. If the user has chosen not to transfer it, or Signal has nothing
+after the hour, nothing is posted. A time in which Signal or the database cannot be reached
+costs no history: it is asked for until there is an answer. If the archive as a whole cannot
+be read, which is tried 5 times within two hours, the `last_error` of the account is
+`history_unreadable`, and the account works all the same. One message or chat that cannot be
+read is left out and counted.
 
 Messages are received and sent meanwhile. The bridge also takes from the archive what it does
 not know yet of people, of groups and of the timers of the chats.

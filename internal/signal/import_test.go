@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,9 @@ import (
 
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
+
+// errNothing: Signal was asked, and has no archive.
+var errNothing = ErrNoArchive
 
 func recipientFrame(id uint64, r *backuppb.Recipient) *backuppb.Frame {
 	r.Id = id
@@ -36,7 +41,9 @@ func itemFrame(chat, author, ms uint64) *backuppb.Frame {
 	})}}
 }
 
-func waitHistory(c Client) error { return c.WaitHistory(context.Background(), time.Hour) }
+func noted(context.Context) error { return nil }
+
+func waitHistory(c Client) error { return c.WaitHistory(context.Background(), time.Hour, noted) }
 
 // storedItems are the times of the items the archive has got.
 func (r *clientRig) storedItems(t *testing.T) (times []int) {
@@ -314,5 +321,145 @@ func TestStopDuringAnImport(t *testing.T) {
 	}
 	if n := store.TestCount(t, r.db, `SELECT count(*) FROM history_batches WHERE status = 'waiting'`); n != 1 {
 		t.Error("the history is not waited for any more")
+	}
+}
+
+// asksForever makes Signal hold every request for the archive, and tells of each.
+func (r *clientRig) asksForever(t *testing.T) (asked chan struct{}) {
+	t.Helper()
+	asked = make(chan struct{}, 100)
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	r.server.answer = func(q request) (uint32, string) {
+		if strings.HasPrefix(q.path, "/v1/devices/transfer_archive") {
+			asked <- struct{}{}
+			<-never
+		}
+		return answer(q)
+	}
+	return asked
+}
+
+func (r *clientRig) waitInTests(c *libClient) <-chan error {
+	result := make(chan error, 1)
+	go func() { result <- c.WaitHistory(context.Background(), historyInTests, noted) }()
+	return result
+}
+
+func (r *clientRig) hasHistoryKey(t *testing.T) bool {
+	t.Helper()
+	return store.TestCount(t, r.db, `SELECT count(*) FROM signalmeow_device WHERE ephemeral_backup_key IS NOT NULL`) == 1
+}
+
+func TestNoUploadInTime(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	r.await(t)
+	asked := r.asksForever(t)
+	c, _, _ := r.connect(t)
+	result := r.waitInTests(c)
+	waitFor(t, asked, "the request")
+	send(t, r.historyOver, time.Time{}, "the end of the hour")
+	select {
+	case err := <-result:
+		t.Fatalf("WaitHistory = %v before the last minute was over", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	send(t, r.lastAskOver, time.Time{}, "the end of the last minute")
+	if err := waitFor(t, result, "the end of the wait"); !errors.Is(err, errNothing) {
+		t.Errorf("WaitHistory = %v, want that there is nothing", err)
+	}
+	if !r.hasHistoryKey(t) {
+		t.Error("the key is gone: that is for the caller to decide")
+	}
+}
+
+// The hour is long over when the process starts, and Signal cannot be reached at first.
+func TestLastMinuteBeginsWithTheConnection(t *testing.T) {
+	skipWithRaceDetector(t)
+	r := newClientRig(t)
+	r.withHistory(t, recipientFrame(idPeer, testRecipients()[idPeer]), chatFrame(1, idPeer), itemFrame(1, idPeer, sentAt))
+	r.await(t)
+	reachable := make(chan struct{})
+	r.server.refuse = func(bool) int { <-reachable; return 0 }
+	c := r.client(t)
+	_, err := c.Connect(context.Background())
+	must(t, err)
+	t.Cleanup(func() { stop(t, c) })
+	result := r.waitInTests(c)
+	send(t, r.historyOver, time.Time{}, "the end of the hour")
+	select {
+	case err := <-result:
+		t.Errorf("WaitHistory = %v although Signal was not asked", err)
+	case r.lastAskOver <- time.Time{}:
+		t.Error("the last minute runs without a connection")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if !r.hasHistoryKey(t) {
+		t.Error("the key is gone")
+	}
+	close(reachable)
+	if err := waitFor(t, result, "the history"); err != nil {
+		t.Errorf("WaitHistory = %v, want the archive that was there", err)
+	}
+}
+
+// Servers that end idle transactions would end the library's, which does nothing until the
+// archive is stored.
+func TestImportOutlastsTheLimitOfIdleTransactions(t *testing.T) {
+	r := newClientRig(t)
+	r.exec(t, `DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET idle_in_transaction_session_timeout = 100', current_database()); END $$`)
+	_, _, goOn := r.duringImport(t)
+	time.Sleep(300 * time.Millisecond)
+	goOn()
+}
+
+// The last minute is one of a connection that lasts.
+func TestLastMinuteBeginsAnewWithEachConnection(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	asked := r.asksForever(t)
+	c, _, _ := r.connect(t)
+	result := make(chan error, 1)
+	go func() { result <- c.WaitHistory(context.Background(), 0, noted) }()
+	waitFor(t, asked, "the request")
+	c.live.set(false)
+	time.Sleep(20 * time.Millisecond) // for the wait to see it
+	select {
+	case r.lastAskOver <- time.Time{}:
+		t.Fatal("the last minute goes on without a connection")
+	case <-time.After(20 * time.Millisecond):
+	}
+	c.live.set(true)
+	send(t, r.lastAskOver, time.Time{}, "the end of the last minute")
+	if err := waitFor(t, result, "the end of the wait"); !errors.Is(err, ErrNoArchive) {
+		t.Errorf("WaitHistory = %v, want ErrNoArchive", err)
+	}
+}
+
+// That the phone has answered is noted before anything is fetched.
+func TestAnswerIsNotedBeforeTheFetch(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	r.await(t)
+	fetched := false
+	r.server.setCDN(func(w http.ResponseWriter, _ *http.Request) {
+		fetched = true
+		_, _ = w.Write(r.server.file)
+	})
+	c, _, _ := r.connect(t)
+	down := errors.New("no answer")
+	err := c.WaitHistory(context.Background(), time.Hour, func(context.Context) error { return down })
+	if !errors.Is(err, down) || errors.Is(err, ErrHistoryFailed) || fetched || !r.hasHistoryKey(t) {
+		t.Errorf("not noted: %v, fetched %v, want its error and nothing done", err, fetched)
+	}
+	err = c.WaitHistory(context.Background(), time.Hour, func(context.Context) error {
+		if fetched {
+			t.Error("the archive was fetched before")
+		}
+		return nil
+	})
+	if err != nil || !fetched {
+		t.Errorf("noted: %v, fetched %v", err, fetched)
 	}
 }

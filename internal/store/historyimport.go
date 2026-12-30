@@ -63,10 +63,24 @@ func (k *DeviceKeys) ImportHistory(ctx context.Context, ending func()) {
 
 func (i *HistoryImport) aci() string { return i.keys.Device.ACI.String() }
 
-func (i *HistoryImport) ClearBackup(context.Context) error {
+// ClearBackup is the beginning of an import. A batch that is being built is of the archive
+// that is removed here, and cannot go on without it.
+func (i *HistoryImport) ClearBackup(ctx context.Context) error {
 	i.recipients, i.chats = make(map[uint64]bool), make(map[uint64]bool)
 	i.queue, i.skipped = nil, make(map[string]int64)
-	return i.db.clearArchive(i.ctx, i.aci(), "")
+	// The library's transaction does nothing until the end of the import, for which some
+	// servers would end it.
+	if _, err := i.db.db.Exec(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`); err != nil {
+		return fmt.Errorf("let the import take its time: %w", err)
+	}
+	return i.db.Txn(i.ctx, func(ctx context.Context) error {
+		if _, err := i.db.affected(ctx, "drop the history before", `
+			UPDATE history_batches h SET status = 'dropped' FROM bindings b
+			 WHERE b.aci::text = $1 AND h.account_id = b.account_id AND h.status = 'building'`, i.aci()); err != nil {
+			return err
+		}
+		return i.db.clearArchive(ctx, i.aci(), "")
+	})
 }
 
 // add stores a part with the next ones.
@@ -178,8 +192,7 @@ func (i *HistoryImport) RecalculateChatCounts(context.Context) error {
 // PutDevice is the end of an import. The library stores the whole device then, only to
 // remove the one-time key, and would undo what the connected client has stored since.
 //
-// The waiting batch becomes one to build in the same transaction. A batch that is being
-// built already is of the archive before this one, and is dropped.
+// The waiting batch becomes one to build in the same transaction.
 func (i *HistoryImport) PutDevice(ctx context.Context, _ *signalstore.DeviceData) error {
 	skipped, err := json.Marshal(i.skipped)
 	if err != nil {
@@ -187,11 +200,8 @@ func (i *HistoryImport) PutDevice(ctx context.Context, _ *signalstore.DeviceData
 	}
 	i.ending()
 	if _, err := i.db.affected(ctx, "begin with the history", `
-		UPDATE history_batches h
-		   SET status = CASE status WHEN 'waiting' THEN 'building' ELSE 'dropped' END,
-		       tries = 0, skipped = CASE status WHEN 'waiting' THEN $2::jsonb ELSE skipped END
-		  FROM bindings b
-		 WHERE b.aci::text = $1 AND h.account_id = b.account_id AND h.status IN ('waiting', 'building')`,
+		UPDATE history_batches h SET status = 'building', tries = 0, skipped = $2 FROM bindings b
+		 WHERE b.aci::text = $1 AND h.account_id = b.account_id AND h.status = 'waiting'`,
 		i.aci(), string(skipped)); err != nil {
 		return err
 	}

@@ -23,9 +23,10 @@ import (
 // that ends with a batch to build, and then a HistoryBuild makes events of it.
 
 // AwaitHistory notes, at the time now, that the account's phone has offered its history. If
-// that is noted already it returns since when, and how many tries have failed. It must come
-// before an import, whose archive SweepHistory would take for a left over one.
-func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) (began time.Time, tries int, err error) {
+// that is noted already it returns since when, and whether HistoryAnswered was called
+// since. It must come before an import, whose archive SweepHistory would take for a left
+// over one.
+func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) (began time.Time, answered bool, err error) {
 	h := d.history
 	err = h.Txn(ctx, func(ctx context.Context) error {
 		if _, err := h.affected(ctx, "wait for the history", `
@@ -34,13 +35,20 @@ func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) 
 			return err
 		}
 		err := h.db.QueryRow(ctx, `
-			SELECT began_at, tries FROM history_batches WHERE account_id = $1 AND status = 'waiting'`, accountID).Scan(&began, &tries)
+			SELECT began_at, answered FROM history_batches WHERE account_id = $1 AND status = 'waiting'`, accountID).Scan(&began, &answered)
 		if err != nil {
 			return fmt.Errorf("read since when the history is waited for: %w", err)
 		}
 		return nil
 	})
-	return began, tries, err
+	return began, answered, err
+}
+
+// HistoryAnswered notes that the phone has sent an archive.
+func (d *DB) HistoryAnswered(ctx context.Context, accountID string) error {
+	_, err := d.history.affected(ctx, "note that the history has come",
+		`UPDATE history_batches SET answered = true WHERE account_id = $1 AND status = 'waiting'`, accountID)
+	return err
 }
 
 // HistoryFailed counts a try to receive the archive that has failed, and returns how many

@@ -280,29 +280,6 @@ func (r *clientRig) wantNoHistoryKey(t *testing.T) {
 	}
 }
 
-func TestNoUploadInTime(t *testing.T) {
-	r := newClientRig(t)
-	r.withHistory(t)
-	asked, never := make(chan struct{}, 1), make(chan struct{})
-	defer close(never)
-	r.server.answer = func(q request) (uint32, string) {
-		if strings.HasPrefix(q.path, "/v1/devices/transfer_archive") {
-			asked <- struct{}{}
-			<-never
-		}
-		return answer(q)
-	}
-	c, _, _ := r.connect(t)
-	result := make(chan error, 1)
-	go func() { result <- c.WaitHistory(context.Background(), historyInTests) }()
-	waitFor(t, asked, "the request")
-	send(t, r.historyOver, time.Time{}, "the end of the time")
-	if err := waitFor(t, result, "the end of the wait"); !errors.Is(err, ErrNoHistory) {
-		t.Errorf("WaitHistory = %v, want ErrNoHistory", err)
-	}
-	r.wantNoHistoryKey(t)
-}
-
 func TestGiveUpHistory(t *testing.T) {
 	r := newClientRig(t)
 	r.withHistory(t)
@@ -388,7 +365,7 @@ func TestHistoryImportIsRepeatedAfterAFailure(t *testing.T) {
 		unlock := store.TestLockTable(t, r.db, "signalmeow_device")
 		ctx, cancel := context.WithCancel(context.Background())
 		result := make(chan error, 1)
-		go func() { result <- client.WaitHistory(ctx, time.Hour) }()
+		go func() { result <- client.WaitHistory(ctx, time.Hour, noted) }()
 		store.TestWaitForLockWaiter(t, r.db, "relation") // the key is gone from memory by now
 		cancel()
 		time.Sleep(20 * time.Millisecond)

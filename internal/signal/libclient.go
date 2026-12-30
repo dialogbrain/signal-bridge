@@ -137,6 +137,7 @@ type libClient struct {
 	imports chan struct{}
 	// importKeys, guarded by mu, are those of a running import of this one.
 	importKeys *store.DeviceKeys
+	live       liveness
 	// keyUsed: the one-time key of the history is gone, and must not be stored again.
 	keyUsed atomic.Bool
 
@@ -210,6 +211,7 @@ func (c *libClient) Connect(ctx context.Context) (<-chan Status, error) {
 // slowly they are read here: the library waits for that.
 func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuses chan<- Status, syncStorage bool) {
 	defer close(statuses)
+	defer c.live.set(false)
 	var (
 		waiting []Status
 		ended   bool // no more statuses come
@@ -249,6 +251,7 @@ func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuse
 			switch {
 			case c.life.Err() != nil: // it only tells of the end
 			case !open:
+				c.live.set(false)
 				raw = nil
 				if refused != nil {
 					last(*refused)
@@ -262,6 +265,7 @@ func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuse
 					refused, settled = nil, nil
 				}
 				status := statusOf(s)
+				c.live.set(status.Event == Connected)
 				if status.Event == LoggedOut {
 					refused, settled = &status, c.after(refusalSettles)
 					break

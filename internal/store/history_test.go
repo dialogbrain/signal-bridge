@@ -131,9 +131,9 @@ func TestWayOfABatch(t *testing.T) {
 	device := mustLink(t, d, "a")
 	began := time.UnixMilli(1735689600000)
 	for _, now := range []time.Time{began, began.Add(time.Hour)} {
-		since, tries, err := d.AwaitHistory(ctx, "a", now)
-		if err != nil || !since.Equal(began) || tries != 0 {
-			t.Errorf("waited for since %v, %d tries, %v", since, tries, err)
+		since, answered, err := d.AwaitHistory(ctx, "a", now)
+		if err != nil || !since.Equal(began) || answered {
+			t.Errorf("waited for since %v, answered %v, %v", since, answered, err)
 		}
 	}
 	mustArchive(t, d, device, false, itemPlace{5, 1}) // which has not ended
@@ -332,4 +332,26 @@ func TestDroppedBatchGoesAfterItsEvents(t *testing.T) {
 	wantStates(t, d, "done done", "late dropped")
 	must(t, d.SweepHistory(ctx))
 	wantStates(t, d, "done done")
+}
+
+// A new archive takes the place of the one before as soon as it begins to be stored. If it
+// then never ends, the history before must not go on with what is left.
+func TestHistoryIsNotBuiltFromAClearedArchive(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	device := mustLink(t, d, "a")
+	mustAwait(t, d, "a")
+	mustArchive(t, d, device, true, itemPlace{5, 1}, itemPlace{6, 1})
+	b, chats := mustOpenBuild(t, d, "a")
+	items, err := b.Items(ctx, chats[0], 1)
+	must(t, err)
+	must(t, b.Store(ctx, chats[0], items, HistoryChat{}, nil, nil))
+
+	mustAwait(t, d, "a")
+	mustArchive(t, d, device, false, itemPlace{7, 1})
+	must(t, d.NoHistory(ctx, "a")) // it is given up
+	if b, err := d.OpenHistoryBuild(ctx, "a"); err != nil || b != nil {
+		t.Errorf("build = %+v, %v, want none on another archive", b, err)
+	}
+	wantStates(t, d, "a dropped")
 }

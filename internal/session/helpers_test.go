@@ -105,6 +105,8 @@ type fakeClient struct {
 	life          context.Context
 	// handling is the context an event was handled with.
 	handling context.Context
+	// tellAnswer is what the running WaitHistory was given.
+	tellAnswer func(ctx context.Context) error
 }
 
 func (c *fakeClient) PrepareStop() { c.rig.hooks().prepare(c) }
@@ -147,7 +149,8 @@ func (c *fakeClient) Upload(ctx context.Context, r io.Reader, size int64) (*sign
 	return c.rig.hooks().upload(ctx, content)
 }
 
-func (c *fakeClient) WaitHistory(ctx context.Context, within time.Duration) error {
+func (c *fakeClient) WaitHistory(ctx context.Context, within time.Duration, answered func(context.Context) error) error {
+	c.tellAnswer = answered
 	c.rig.called("wait for the history")
 	c.rig.mu.Lock()
 	c.rig.withins = append(c.rig.withins, within)
@@ -164,6 +167,12 @@ func (c *fakeClient) GiveUpHistory(context.Context) error {
 func (c *fakeClient) LearnContacts(_ context.Context, list []*backuppb.Recipient) error {
 	return c.rig.hooks().learn(list)
 }
+
+// errNothingThere: Signal was asked, and has no archive.
+var errNothingThere = signal.ErrNoArchive
+
+// answered tells that the phone has sent an archive.
+func (c *fakeClient) answered(ctx context.Context) error { return c.tellAnswer(ctx) }
 
 // up is a connect hook, the usual one: the connection is there at once.
 func up(c *fakeClient) error {

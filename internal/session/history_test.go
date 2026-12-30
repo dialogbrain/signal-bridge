@@ -728,7 +728,8 @@ func (r *rig) waited() []time.Duration {
 	return slices.Clone(r.withins)
 }
 
-// The hour of the phone goes on over errors and restarts.
+// The hour of the phone goes on over errors and restarts. It ends when Signal has nothing
+// after it, and never because Signal could not be asked.
 func TestPhoneHasOneHour(t *testing.T) {
 	r := newRig(t)
 	r.holdPauses = true
@@ -751,23 +752,37 @@ func TestPhoneHasOneHour(t *testing.T) {
 	r.connect(t, "a")
 	wait(3, 10*time.Minute)
 	must(t, r.Disconnect("a"))
-	r.wantNoBatch(t, "a")
 	r.pass(24 * time.Hour)
 	r.takeCalls()
 	r.connect(t, "a")
-	wait(4, time.Minute) // once more, because it may have come since
+	wait(4, 0)
+	for n := 5; n < 15; n++ {
+		send(t, r.tryAgain, time.Time{}, "the pause")
+		wait(n, 0)
+	}
+	if slices.Contains(r.takeCalls(), "give the history up") {
+		t.Fatal("it is given up although Signal was not asked")
+	}
+	r.set(func(h *hooks) { h.history = func(context.Context, *fakeClient) error { return errNothingThere } })
+	send(t, r.tryAgain, time.Time{}, "the pause")
 	waitUntil(t, "it is given up", func() bool { return store.TestCount(t, r.db, `SELECT count(*) FROM history_batches`) == 0 })
 	r.wantCalls(t, "wait for the history", "give the history up")
 	r.wantCode(t, "a", true, "")
+	r.wantNoBatch(t, "a")
 }
 
-// Once the phone has sent an archive, fetching it again has all the time it needs.
-func TestFailedArchiveIsNotBoundByTheHour(t *testing.T) {
+// The archive comes in the hour, and its import fails after it because of the database.
+func TestArchiveThatCameInTimeIsNotGivenUp(t *testing.T) {
 	r := newRig(t)
 	r.set(func(h *hooks) {
-		h.history = func(_ context.Context, c *fakeClient) error {
-			if len(r.waited()) < maxHistoryTries {
-				return signal.ErrHistoryFailed
+		h.history = func(ctx context.Context, c *fakeClient) error {
+			must(t, c.answered(ctx))
+			switch len(r.waited()) {
+			case 1:
+				r.pass(61 * time.Minute)
+				return errNoAnswer
+			case 2, 3, 4, 5, 6, 7:
+				return errNoAnswer // more often than an archive is tried
 			}
 			r.archive(t, c.account)
 			return nil
@@ -776,7 +791,60 @@ func TestFailedArchiveIsNotBoundByTheHour(t *testing.T) {
 	r.offered(t, "a")
 	r.connect(t, "a")
 	r.batch(t, "a")
-	r.wantCode(t, "a", true, "")
+	if slices.Contains(r.takeCalls(), "give the history up") {
+		t.Error("it was given up")
+	}
+}
+
+// The process ends between the phone's answer and the import, and starts again much later.
+func TestRestartAfterThePhoneHasAnswered(t *testing.T) {
+	r := newRig(t)
+	r.set(func(h *hooks) {
+		h.history = func(ctx context.Context, c *fakeClient) error {
+			must(t, c.answered(ctx))
+			<-ctx.Done()
+			return signal.ErrCutOff
+		}
+	})
+	r.offered(t, "a")
+	r.connect(t, "a")
+	waitUntil(t, "it is waited for", func() bool { return len(r.waited()) == 1 })
+	r.restart(t)
+	r.pass(3 * time.Hour)
+	r.set(func(h *hooks) {
+		h.history = func(_ context.Context, c *fakeClient) error {
+			if len(r.waited()) == 2 {
+				return errNoAnswer
+			}
+			r.archive(t, c.account)
+			return nil
+		}
+	})
+	r.connect(t, "a")
+	r.batch(t, "a")
+}
+
+// Once the phone has sent an archive, only the tries end it: also when Signal no longer
+// has it.
+func TestArchiveThatIsGoneAgain(t *testing.T) {
+	r := newRig(t)
+	r.set(func(h *hooks) {
+		h.history = func(ctx context.Context, c *fakeClient) error {
+			if len(r.waited()) == 1 {
+				must(t, c.answered(ctx))
+				r.pass(2 * time.Hour)
+				return errNoAnswer
+			}
+			return errNothingThere
+		}
+	})
+	r.offered(t, "a")
+	r.connect(t, "a")
+	waitUntil(t, "it is given up", func() bool { _, _, last := r.status("a"); return last != nil })
+	r.wantCode(t, "a", true, "history_unreadable")
+	if n := len(r.waited()); n != 1+maxHistoryTries {
+		t.Errorf("waited for %d times, want once and then %d", n, maxHistoryTries)
+	}
 }
 
 func TestBuildThatAlwaysFailsIsGivenUp(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,17 +26,23 @@ import (
 // takes two of their database connections for as long as that lasts.
 const maxImports = 2
 
+// lastAsk is for how long there has to be a connection, once the time of the phone is over,
+// to say that Signal has nothing. It answers at once when it has.
+const lastAsk = time.Minute
+
 var (
 	errNoUpload        = errors.New("the user has chosen to send no history")
-	errNotInTime       = errors.New("the phone has sent no history in the time it had")
 	errTransferRefused = errors.New("the phone has not sent the history")
 )
 
-func (c *libClient) WaitHistory(ctx context.Context, within time.Duration) error {
+func (c *libClient) WaitHistory(ctx context.Context, within time.Duration, answered func(ctx context.Context) error) error {
 	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
 		archive, err := c.awaitArchive(ctx, within)
 		if err == nil {
 			err = transferError(archive.Error)
+		}
+		if err == nil {
+			err = answered(ctx)
 		}
 		if err == nil {
 			err = c.importHistory(ctx, archive)
@@ -46,7 +53,7 @@ func (c *libClient) WaitHistory(ctx context.Context, within time.Duration) error
 			err = fmt.Errorf("%w: %v", ErrCutOff, err)
 		case errors.Is(err, signalmeow.ErrNoEphemeralBackupKey):
 			err = ErrNoHistory
-		case noneComes(err):
+		case errors.Is(err, errNoUpload):
 			if err = c.forgetHistory(ctx); err == nil {
 				err = ErrNoHistory
 			}
@@ -57,7 +64,8 @@ func (c *libClient) WaitHistory(ctx context.Context, within time.Duration) error
 }
 
 // awaitArchive waits for the phone's answer. The library's own wait does not end with its
-// context while a request is open, which Signal answers after 5 minutes at most.
+// context while a request is open, which Signal answers after 5 minutes at most. Without a
+// connection the library keeps the request, so the time that passes then says nothing.
 func (c *libClient) awaitArchive(ctx context.Context, within time.Duration) (*signalmeow.TransferArchiveMetadata, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -72,14 +80,63 @@ func (c *libClient) awaitArchive(ctx context.Context, within time.Duration) (*si
 		defer recovered(&o.err)
 		o.archive, o.err = c.lib.WaitForTransfer(ctx)
 	}()
-	select {
-	case o := <-answer:
-		return o.archive, o.err
-	case <-c.after(within):
-		return nil, errNotInTime
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	var hourOver <-chan time.Time
+	if within > 0 {
+		hourOver = c.after(within)
 	}
+	for {
+		connected, changed := c.live.state()
+		var lastOver <-chan time.Time
+		if hourOver == nil && connected {
+			lastOver = c.after(lastAsk)
+		}
+		select {
+		case o := <-answer:
+			return o.archive, o.err
+		case <-hourOver:
+			hourOver = nil
+		case <-lastOver:
+			select {
+			case o := <-answer: // just in time
+				return o.archive, o.err
+			default:
+				return nil, ErrNoArchive
+			}
+		case <-changed: // the last minute begins anew
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// liveness tells whether there is a connection, and when that changes. The zero value has
+// none.
+type liveness struct {
+	mu        sync.Mutex
+	connected bool
+	changed   chan struct{} // closed at the next change
+}
+
+func (l *liveness) set(connected bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.connected == connected {
+		return
+	}
+	l.connected = connected
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
+	}
+}
+
+func (l *liveness) state() (connected bool, changed <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.changed == nil {
+		l.changed = make(chan struct{})
+	}
+	return l.connected, l.changed
 }
 
 // importHistory has the library fetch the archive and store it, beside the connected
@@ -176,12 +233,6 @@ func (s deviceStore) PutDevice(ctx context.Context, device *signalstore.DeviceDa
 		return err
 	}
 	return s.c.keys.ForgetHistoryKey(ctx)
-}
-
-// noneComes says whether an error of the wait means that the phone sends no history: the
-// user did not want it to, or it has not in time.
-func noneComes(err error) bool {
-	return errors.Is(err, errNoUpload) || errors.Is(err, errNotInTime) || errors.Is(err, signalmeow.ErrTransferTimedOut)
 }
 
 // transferError is what the phone's answer means when it has sent no history.

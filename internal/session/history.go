@@ -21,11 +21,9 @@ const (
 	maxHistoryTries = 5
 	// maxBuilds is how many archives are made events of at once, for all accounts.
 	maxBuilds = 2
-	// historyWithin is how long the phone has for its archive, from the pairing on.
+	// historyWithin is how long the phone has for its archive, from the pairing on. Once it
+	// has sent one, only the tries to receive that are limited.
 	historyWithin = time.Hour
-	// lastAsk is how long it is asked for when that time was over before it could be: the
-	// archive may be there since.
-	lastAsk = time.Minute
 	// historyItems is how many items of an archive are worked on in one transaction.
 	historyItems = 200
 	// historyStepWithin is how long one of these, or something as small, may take.
@@ -83,15 +81,18 @@ func (m *Manager) untilDone(ctx context.Context, log zerolog.Logger, step func()
 // receiveHistory waits until the library has stored the archive of the phone, or it is
 // certain that none will come.
 func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client) (longer time.Duration, err error) {
-	began, tries, err := m.DB.AwaitHistory(ctx, accountID, m.Now())
+	began, answered, err := m.DB.AwaitHistory(ctx, accountID, m.Now())
 	if err != nil {
 		return 0, err
 	}
-	left := began.Add(historyWithin).Sub(m.Now())
-	if tries > 0 {
-		left = historyWithin // the phone has sent it in time, and it is asked for only to be fetched again
+	left := max(0, began.Add(historyWithin).Sub(m.Now()))
+	if answered {
+		left = 0 // Signal has it, and gives it at once
 	}
-	err = c.WaitHistory(ctx, max(left, lastAsk))
+	err = c.WaitHistory(ctx, left, func(ctx context.Context) error {
+		answered = true
+		return m.DB.HistoryAnswered(ctx, accountID)
+	})
 	switch {
 	case err == nil:
 		return 0, nil
@@ -99,25 +100,26 @@ func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accoun
 		return 0, m.DB.NoHistory(ctx, accountID)
 	case ctx.Err() != nil || errors.Is(err, signal.ErrStopped):
 		return 0, err
-	case errors.Is(err, signal.ErrHistoryFailed):
-		tries, countErr := m.DB.HistoryFailed(ctx, accountID)
-		if countErr != nil {
-			return 0, countErr
-		} else if tries < maxHistoryTries {
-			return historyPause(tries), err
-		}
+	case errors.Is(err, signal.ErrNoArchive) && !answered:
+		log.Info().Msg("The phone has sent no history in its time")
 		if err := c.GiveUpHistory(ctx); err != nil {
 			return 0, err
 		}
-		m.historyUnreadable(log, accountID, err)
-	case tries > 0 || m.Now().Before(began.Add(historyWithin)):
+		return 0, m.DB.NoHistory(ctx, accountID)
+	case errors.Is(err, signal.ErrNoArchive), errors.Is(err, signal.ErrHistoryFailed):
+	default: // which says nothing of the history, however often it comes
 		return 0, err
-	default:
-		log.Warn().Err(logid.Error(err)).Msg("The phone has sent no history in its time")
-		if err := c.GiveUpHistory(ctx); err != nil {
-			return 0, err
-		}
 	}
+	tries, countErr := m.DB.HistoryFailed(ctx, accountID)
+	if countErr != nil {
+		return 0, countErr
+	} else if tries < maxHistoryTries {
+		return historyPause(tries), err
+	}
+	if err := c.GiveUpHistory(ctx); err != nil {
+		return 0, err
+	}
+	m.historyUnreadable(log, accountID, err)
 	return 0, m.DB.NoHistory(ctx, accountID)
 }
 

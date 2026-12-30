@@ -23,6 +23,9 @@ var (
 	ErrTooLarge = errors.New("the file is too large")
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
+	// ErrNoArchive: Signal was asked on a connection that has lasted, and the phone has sent
+	// no archive in its time.
+	ErrNoArchive = errors.New("Signal has no archive of the phone")
 	// ErrHistoryFailed: the phone has answered, but its archive could not be fetched or
 	// read. Another try may do better.
 	ErrHistoryFailed = errors.New("the history of the phone was not received")
@@ -107,11 +110,17 @@ type Client interface {
 	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
 	// WaitHistory returns once the history the phone has offered is stored, or with
-	// ErrNoHistory, also when the phone has not sent it within the given time. After any
-	// other error it can be called again, on another client too: after an ErrStopped, which
-	// it also is when the client has ended by itself meanwhile, an ErrHistoryFailed, or one
-	// of the database or of the way to Signal.
-	WaitHistory(ctx context.Context, within time.Duration) error
+	// ErrNoHistory. After any other error it can be called again, on another client too:
+	// after an ErrStopped, which it also is when the client has ended by itself meanwhile,
+	// an ErrHistoryFailed, or one of the database or of the way to Signal, which all say
+	// nothing of whether the phone has sent it.
+	//
+	// ErrNoArchive says that it has not. That takes the time within, and then a minute in
+	// which there is a connection.
+	//
+	// answered is called when the phone has sent an archive, before that is fetched. An
+	// error of it ends the call.
+	WaitHistory(ctx context.Context, within time.Duration, answered func(ctx context.Context) error) error
 	// GiveUpHistory makes every WaitHistory from now on end with ErrNoHistory.
 	GiveUpHistory(ctx context.Context) error
 	// LearnContacts takes from an archive what is not known yet of people and groups.
