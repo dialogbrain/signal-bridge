@@ -75,7 +75,7 @@ func newHandlerRig(t *testing.T) *handlerRig {
 	must(t, err)
 	_, err = keys.RecipientStore.UpdateRecipientE164(ctx, uuid.MustParse(peerACI), uuid.MustParse(peerPNI), peerNumber)
 	must(t, err)
-	r.Handler = NewHandler(r.db, r, r, testRef, zerolog.New(r.logs))
+	r.Handler = NewHandler(r.db, r, r, testRefOf(testSelf.ACI), zerolog.New(r.logs))
 	r.now = func() time.Time { return time.UnixMilli(sentAt) }
 	return r
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -28,8 +29,11 @@ func requiredEnv() map[string]string {
 	return map[string]string{
 		"DATABASE_URL": "postgres://db", "BRIDGE_TOKEN": "t",
 		"EVENTS_URL": "http://events", "EVENTS_SECRET": "s", "CONTROL_URL": "http://control", "CONTROL_TOKEN": "c",
+		"MEDIA_REF_KEY": testRefKey,
 	}
 }
+
+const testRefKey = "a2tra2tra2tra2tra2tra2tra2tra2tra2tra2tra2s="
 
 func TestConfigNamesTheMissingVariable(t *testing.T) {
 	for name := range requiredEnv() {
@@ -47,14 +51,44 @@ func TestConfig(t *testing.T) {
 	want := config{
 		DatabaseURL: "postgres://db", Token: "t", EventsURL: "http://events", EventsSecret: "s",
 		ControlURL: "http://control", ControlToken: "c", Listen: ":8096", DeviceName: "signal-bridge",
+		MediaRefKey: testRefKey, MaxInboundMedia: 104857600, MaxOutboundMedia: 104857600,
 	}
 	if cfg, err := loadConfig(env(values)); err != nil || cfg != want {
 		t.Errorf("config = %+v, %v, want %+v", cfg, err, want)
 	}
 	values["LISTEN"], values["DEVICE_NAME"] = "127.0.0.1:9000", "My bridge"
 	want.Listen, want.DeviceName = "127.0.0.1:9000", "My bridge"
+	values["MEDIA_SPOOL_DIR"], values["MEDIA_SOURCE_HOSTS"] = "/spool", "a,b"
+	want.MediaSpoolDir, want.MediaSourceHosts = "/spool", "a,b"
+	values["MAX_INBOUND_MEDIA_BYTES"], values["MAX_OUTBOUND_MEDIA_BYTES"] = "1", "4294967295"
+	want.MaxInboundMedia, want.MaxOutboundMedia = 1, 4294967295
 	if cfg, err := loadConfig(env(values)); err != nil || cfg != want {
 		t.Errorf("config = %+v, %v, want %+v", cfg, err, want)
+	}
+	for _, name := range []string{"MAX_INBOUND_MEDIA_BYTES", "MAX_OUTBOUND_MEDIA_BYTES"} {
+		for _, bad := range []string{"0", "-1", "100MB", "4294967296"} {
+			values := requiredEnv()
+			values[name] = bad
+			if _, err := loadConfig(env(values)); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("%s=%s: error = %v, want one naming it", name, bad, err)
+			}
+		}
+	}
+}
+
+// The process does not start with what it could not work with later.
+func TestMediaThatCannotWork(t *testing.T) {
+	for name, change := range map[string]func(cfg *config){
+		"MEDIA_REF_KEY":      func(cfg *config) { cfg.MediaRefKey = "my-secret" },
+		"MEDIA_SPOOL_DIR":    func(cfg *config) { cfg.MediaSpoolDir = "/dev/null/spool" },
+		"MEDIA_SOURCE_HOSTS": func(cfg *config) { cfg.MediaSourceHosts = "*.example.com" },
+	} {
+		cfg := config{DatabaseURL: "postgres://127.0.0.1:1/none", MediaRefKey: testRefKey, MediaSpoolDir: t.TempDir()}
+		change(&cfg)
+		err := run(context.Background(), cfg, 0, zerolog.Nop())
+		if err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "my-secret") {
+			t.Errorf("error = %v, want one naming %s", err, name)
+		}
 	}
 }
 
@@ -86,6 +120,7 @@ func startWith(t *testing.T, database string, takeOver time.Duration) *instance 
 	go func() {
 		i.done <- run(ctx, config{
 			DatabaseURL: database, Token: "t", Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
+			MediaRefKey: testRefKey, MediaSourceHosts: "files.example.com",
 		}, takeOver, zerolog.New(i))
 	}()
 	t.Cleanup(stop)
@@ -136,6 +171,23 @@ func (i *instance) wantLive(t *testing.T) {
 	}
 }
 
+// ask returns the body of an answer.
+func (i *instance) ask(t *testing.T, token, method, path, body string) string {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://"+i.address+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	answer, _ := io.ReadAll(resp.Body)
+	return string(answer)
+}
+
 func (i *instance) wait(t *testing.T) error {
 	t.Helper()
 	select {
@@ -160,23 +212,11 @@ func TestRunStopsWhenAsked(t *testing.T) {
 
 // The real manager is behind the routes, and only for those who have the token.
 func TestRequestsReachTheManager(t *testing.T) {
-	_, database := store.TestDBAddress(t)
+	db, database := store.TestDBAddress(t)
 	i := start(t, database)
 	i.waitLog(t, "Started")
 	ask := func(token string) string {
-		req, err := http.NewRequest(http.MethodPost, "http://"+i.address+"/accounts/a/typing",
-			strings.NewReader(`{"chat":"signal:u:11111111-1111-4111-8111-111111111111"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		return string(body)
+		return i.ask(t, token, "POST", "/accounts/a/typing", `{"chat":"signal:u:11111111-1111-4111-8111-111111111111"}`)
 	}
 	if body := ask("other"); !strings.Contains(body, `"unauthorized"`) {
 		t.Errorf("answer = %s, want unauthorized", body)
@@ -184,6 +224,28 @@ func TestRequestsReachTheManager(t *testing.T) {
 	waitUntil(t, "requests are accepted", func() bool { return !strings.Contains(ask("t"), `"starting"`) })
 	if body := ask("t"); !strings.Contains(body, `"unknown_account"`) {
 		t.Errorf("answer = %s, want unknown_account", body)
+	}
+
+	ctx := context.Background()
+	if err := db.Bind(ctx, store.Binding{AccountID: "b", ACI: uuid.New(), DeviceID: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if body := i.ask(t, "t", "GET", "/accounts/b/media/some-ref", ""); !strings.Contains(body, `"bad_ref"`) {
+		t.Errorf("answer = %s, want bad_ref", body)
+	}
+	file := fmt.Sprintf(`{"chat":"signal:u:11111111-1111-4111-8111-111111111111","timestamp":%d,"files":[{"url":"%%s"}]}`,
+		time.Now().UnixMilli())
+	for url, code := range map[string]string{
+		"https://example.org/some-path": "media_source_not_allowed", "https://files.example.com/some-path": "not_connected",
+	} {
+		if body := i.ask(t, "t", "POST", "/accounts/b/send-media", fmt.Sprintf(file, url)); !strings.Contains(body, `"`+code+`"`) {
+			t.Errorf("answer = %s, want %s", body, code)
+		}
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if strings.Contains(i.log.String(), "some-") {
+		t.Errorf("the log tells too much: %s", i.log.String())
 	}
 }
 

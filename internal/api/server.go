@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/dialogbrain/signal-bridge/internal/session"
+	"github.com/dialogbrain/signal-bridge/internal/signal"
 )
 
 const maxBody = 1 << 20
@@ -28,17 +29,20 @@ type Deps struct {
 	// Token is the bearer token callers must send. Without one nobody is let in.
 	Token string
 	Sends Sends
+	Media Media
 	Log   zerolog.Logger
 }
 
 type server struct {
 	Deps
 	mux *http.ServeMux
+	// stall is how long a caller may take nothing of a file. Replaced by tests.
+	stall time.Duration
 }
 
 // New returns the interface. Everything but GET /live needs the token.
 func New(deps Deps) http.Handler {
-	s := &server{Deps: deps, mux: http.NewServeMux()}
+	s := &server{Deps: deps, mux: http.NewServeMux(), stall: callerStallsAfter}
 	s.mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, http.StatusOK, map[string]bool{"ok": true})
 	})
@@ -46,6 +50,7 @@ func New(deps Deps) http.Handler {
 		fail(w, &refusal{http.StatusNotFound, "unknown_route", "there is no such route"})
 	})
 	s.sendRoutes()
+	s.mediaRoutes()
 	return s
 }
 
@@ -146,8 +151,19 @@ var refusals = []struct {
 	{session.ErrStarting, refusal{http.StatusServiceUnavailable, "starting", "the bridge is starting, nothing was done"}},
 	{session.ErrShutdown, refusal{http.StatusServiceUnavailable, "stopping", "the bridge is stopping, nothing was done"}},
 	{session.ErrStorage, refusal{
-		http.StatusServiceUnavailable, "storage", "the bridge's database has failed, nothing was done: repeat the same request",
+		http.StatusServiceUnavailable, "storage", "the bridge's storage has failed, nothing was done: repeat the same request",
 	}},
+	{session.ErrNoSources, refusal{
+		http.StatusForbidden, "media_source_not_allowed", "the bridge is not told of any server it may fetch files from",
+	}},
+	{signal.ErrBadMediaRef, refusal{http.StatusBadRequest, "bad_ref", "this is not a ref of a file of this account"}},
+	{signal.ErrMediaExpired, refusal{http.StatusGone, "expired", "Signal no longer has the file"}},
+	{signal.ErrTooLarge, refusal{http.StatusRequestEntityTooLarge, "too_large", "the file is larger than the bridge fetches"}},
+	{signal.ErrMediaDamaged, refusal{
+		http.StatusUnprocessableEntity, "damaged", "the file is not the one its sender has described",
+	}},
+	{signal.ErrCDN, refusal{http.StatusBadGateway, "cdn", "Signal's file server has failed: try again later"}},
+	{signal.ErrMediaBusy, refusal{http.StatusServiceUnavailable, "busy", "too many files are being fetched: try again later"}},
 	{context.Canceled, refusal{statusCallerGone, "gone", "the caller has gone"}},
 }
 

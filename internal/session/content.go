@@ -56,11 +56,13 @@ type SendRequest struct {
 	// ResendUnknown sends again what may have been sent already.
 	ResendUnknown bool
 
-	// Of a message and an edit. The text may be empty when there are attachments.
-	Text        string
-	Mentions    []Mention
-	Quote       *Quote
-	Attachments []*signalpb.AttachmentPointer
+	// Of a message and an edit. The text may be empty when there are files.
+	Text     string
+	Mentions []Mention
+	Quote    *Quote
+	// Files are fetched and uploaded when the turn of the message has come. Only a
+	// message has them.
+	Files []File
 
 	// Target is the message that is edited, deleted or reacted to.
 	Target Target
@@ -147,7 +149,7 @@ func checkTarget(t Target) (author uuid.UUID, err error) {
 
 func (o *outgoing) checkText() error {
 	switch {
-	case strings.TrimSpace(o.Text) == "" && len(o.Attachments) == 0:
+	case strings.TrimSpace(o.Text) == "" && len(o.Files) == 0:
 		return &BadRequest{"text_required", "text is missing"}
 	case len(o.Text) > maxText:
 		return &BadRequest{"text_too_long", "text is longer than 65536 bytes"}
@@ -194,17 +196,17 @@ func parseACI(text string) (uuid.UUID, bool) {
 	return id, err == nil && id != uuid.Nil && id.String() == text
 }
 
-// hash tells one content from another. Of an attachment it has what the caller has
-// chosen: the rest is new after every upload of the same file.
+// hash tells one content from another. Of the files it has the number, and of each the
+// name, the type and whether it is a voice message. It does not have the address: a
+// repeated request may name the same file by a freshly signed one.
 func (o *outgoing) hash() string {
 	type file struct {
-		Mime, Name    string
-		Size, Flags   uint32
-		Width, Height uint32
+		Mime, Name string
+		Voice      bool
 	}
 	files := []file{}
-	for _, a := range o.Attachments {
-		files = append(files, file{a.GetContentType(), a.GetFileName(), a.GetSize(), a.GetFlags(), a.GetWidth(), a.GetHeight()})
+	for _, f := range o.Files {
+		files = append(files, file{f.Mime, f.Filename, f.Voice})
 	}
 	mentions := append([]Mention{}, o.Mentions...) // none is none, however it is written
 	// Which cannot fail.
@@ -213,8 +215,10 @@ func (o *outgoing) hash() string {
 }
 
 // content makes what the library sends. It has to be made anew for every attempt,
-// because the library changes it.
-func (o *outgoing) content(ctx context.Context, c signal.Client, t timer) (*signalpb.Content, error) {
+// because the library changes it. files are the uploaded ones.
+func (o *outgoing) content(
+	ctx context.Context, c signal.Client, t timer, files []*signalpb.AttachmentPointer,
+) (*signalpb.Content, error) {
 	m := &signalpb.DataMessage{Timestamp: proto.Uint64(uint64(o.Timestamp))}
 	switch o.Kind {
 	case KindDelete:
@@ -228,7 +232,7 @@ func (o *outgoing) content(ctx context.Context, c signal.Client, t timer) (*sign
 		}
 		return signalmeow.WrapDataMessage(m), nil
 	}
-	m.BodyRanges, m.Attachments = o.mentions, slices.Clone(o.Attachments)
+	m.BodyRanges, m.Attachments = o.mentions, files
 	if o.Text != "" {
 		m.Body = proto.String(o.Text)
 	}

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"regexp"
 	"runtime/debug"
 	"strconv"
@@ -641,23 +640,18 @@ func (c *libClient) Upload(ctx context.Context, r io.Reader, size int64) (*signa
 	if size > math.MaxUint32 {
 		return nil, ErrTooLarge
 	}
-	content, err := io.ReadAll(io.LimitReader(r, size+1))
-	if err != nil {
-		return nil, fmt.Errorf("read the file: %w", err)
-	} else if int64(len(content)) > size {
+	// With room for the padding, so that the library needs one copy less.
+	content := make([]byte, size+1, encryptedSize(size))
+	n, err := io.ReadFull(r, content)
+	if err == nil {
 		return nil, ErrTooLarge
+	} else if err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, fmt.Errorf("read the file: %w", err)
 	}
+	content = content[:n]
 	return call(ctx, c, func(ctx context.Context) (*signalpb.AttachmentPointer, error) {
 		return c.lib.UploadAttachment(ctx, content)
 	})
-}
-
-func (c *libClient) Download(ctx context.Context, p *signalpb.AttachmentPointer, f *os.File) error {
-	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
-		_, err := signalmeow.DownloadAttachmentWithPointer(ctx, p, nil, f)
-		return struct{}{}, err
-	})
-	return err
 }
 
 func (c *libClient) WaitHistory(ctx context.Context) error {

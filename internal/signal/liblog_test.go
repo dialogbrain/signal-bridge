@@ -48,6 +48,13 @@ func TestLibraryLog(t *testing.T) {
 			},
 			`{"level":"error","error":"Get \"https://example.org/v1/\": refused","message":"Failed"}`,
 		},
+		"place of a file": {
+			func(log zerolog.Logger) {
+				log.Error().Err(errors.New(`Put "https://cdn3.signal.org/attachments/secret": reset`)).
+					Msg(`Put "https://example.org/v1?signature=secret": reset`)
+			},
+			`{"level":"error","error":"Put \"https://cdn3.signal.org/\": reset","message":"Put \"https://example.org/v1?\": reset"}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs logBuffer

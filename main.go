@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"os"
 	ossignal "os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
 	"github.com/dialogbrain/signal-bridge/internal/api"
 	"github.com/dialogbrain/signal-bridge/internal/control"
@@ -24,6 +24,8 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/session"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
+	"github.com/dialogbrain/signal-bridge/internal/source"
+	"github.com/dialogbrain/signal-bridge/internal/spool"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -64,12 +66,29 @@ type config struct {
 	Listen       string
 	// DeviceName is what the phone's list of linked devices shows.
 	DeviceName string
+
+	// MediaRefKey is that of signal.MediaRefs.
+	MediaRefKey string
+	// MediaSpoolDir is for files on their way, "" for the system's directory for that.
+	MediaSpoolDir string
+	// MediaSourceHosts are those files to be sent can be fetched from: see source.New.
+	MediaSourceHosts string
+	// The largest file that is received and sent, in bytes.
+	MaxInboundMedia, MaxOutboundMedia int64
 }
+
+// defaultMaxMedia is what Signal's own apps send at most.
+const defaultMaxMedia = 100 << 20
 
 func loadConfig(getenv func(string) string) (config, error) {
 	cfg := config{
 		Listen:     cmp.Or(getenv("LISTEN"), ":8096"),
 		DeviceName: cmp.Or(getenv("DEVICE_NAME"), "signal-bridge"),
+
+		MediaSpoolDir:    getenv("MEDIA_SPOOL_DIR"),
+		MediaSourceHosts: getenv("MEDIA_SOURCE_HOSTS"),
+		MaxInboundMedia:  defaultMaxMedia,
+		MaxOutboundMedia: defaultMaxMedia,
 	}
 	for name, value := range map[string]*string{
 		"DATABASE_URL":  &cfg.DatabaseURL,
@@ -78,10 +97,25 @@ func loadConfig(getenv func(string) string) (config, error) {
 		"EVENTS_SECRET": &cfg.EventsSecret,
 		"CONTROL_URL":   &cfg.ControlURL,
 		"CONTROL_TOKEN": &cfg.ControlToken,
+		"MEDIA_REF_KEY": &cfg.MediaRefKey,
 	} {
 		if *value = getenv(name); *value == "" {
 			return cfg, errors.New(name + " is not set")
 		}
+	}
+	for name, value := range map[string]*int64{
+		"MAX_INBOUND_MEDIA_BYTES": &cfg.MaxInboundMedia, "MAX_OUTBOUND_MEDIA_BYTES": &cfg.MaxOutboundMedia,
+	} {
+		text := getenv(name)
+		if text == "" {
+			continue
+		}
+		// Signal has 32 bits for the size of a file.
+		n, err := strconv.ParseUint(text, 10, 32)
+		if err != nil || n == 0 {
+			return cfg, errors.New(name + " is not a number of bytes from 1 to 4294967295")
+		}
+		*value = int64(n)
 	}
 	return cfg, nil
 }
@@ -96,7 +130,27 @@ type bridge struct {
 	lockLost chan struct{}
 }
 
-func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
+// media is what files pass through on their way in and out.
+type media struct {
+	refs    *signal.MediaRefs
+	spool   *spool.Dir
+	sources *source.Sources
+}
+
+func newMedia(cfg config) (m media, err error) {
+	if m.refs, err = signal.NewMediaRefs(cfg.MediaRefKey); err != nil {
+		return m, fmt.Errorf("MEDIA_REF_KEY: %w", err)
+	}
+	if m.spool, err = spool.Open(cfg.MediaSpoolDir); err != nil {
+		return m, fmt.Errorf("MEDIA_SPOOL_DIR: %w", err)
+	}
+	if m.sources, err = source.New(cfg.MediaSourceHosts, cfg.MaxOutboundMedia); err != nil {
+		return m, fmt.Errorf("MEDIA_SOURCE_HOSTS: %w", err)
+	}
+	return m, nil
+}
+
+func newBridge(db *store.DB, cfg config, files media, log zerolog.Logger) *bridge {
 	b := &bridge{lockLost: make(chan struct{})}
 	server := control.New(cfg.ControlURL, cfg.ControlToken)
 	sender := deliver.New(db, server, cfg.EventsURL, cfg.EventsSecret, log)
@@ -118,19 +172,19 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 		Intake:          intake,
 		Control:         server,
 		Factory:         signal.NewFactory(db, lost, log),
-		Handle:          signal.NewHandler(db, intake, sender, noAttachments, log).Handle,
+		Handle:          signal.NewHandler(db, intake, sender, files.refs.Ref, log).Handle,
 		PairState:       func(accountID string) signal.PairState { return b.pairer.State(accountID) },
 		CleanIncomplete: func(ctx context.Context) error { return b.pairer.CleanIncomplete(ctx) },
 		StopPairings:    func(ctx context.Context) error { return b.pairer.Shutdown(ctx) },
 		Unlink:          signal.Unlink,
+		Media:           signal.NewMedia(files.refs, files.spool, cfg.MaxInboundMedia),
+		Sources:         files.sources,
+		Spool:           files.spool,
 		Log:             log,
 	})
 	b.pairer = signal.NewPairer(db, server, b.manager, cfg.DeviceName, b.manager.PairingEnded, log)
 	return b
 }
-
-// noAttachments names no attachment: none can be fetched yet.
-func noAttachments(*signalpb.AttachmentPointer) string { return "" }
 
 // newServer limits how long a request may take to arrive. A route that takes in more
 // than a small body can lift that with http.ResponseController.SetReadDeadline.
@@ -142,12 +196,16 @@ func newServer(handler http.Handler) *http.Server {
 // an error, when it can no longer be sure to be the only process on the database.
 // takeOver is how long it waits when the one before it has not ended in order.
 func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.Logger) error {
+	files, err := newMedia(cfg)
+	if err != nil {
+		return err
+	}
 	db, err := store.Open(asked, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	b := newBridge(db, cfg, log)
+	b := newBridge(db, cfg, files, log)
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -155,7 +213,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
 	ctx, end := context.WithCancelCause(asked)
 	defer end(nil)
-	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Log: log}))
+	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Media: b.manager, Log: log}))
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
 	var lock *store.ProcessLock // set when working has ended

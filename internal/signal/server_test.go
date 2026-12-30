@@ -34,7 +34,8 @@ func TestMain(m *testing.M) {
 		}
 		return new(net.Dialer).DialContext(ctx, "tcp", *address)
 	}
-	client := &http.Client{Transport: &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}}
+	transport := &http.Transport{DialContext: dial, DialTLSContext: dial, DisableKeepAlives: true}
+	client := &http.Client{Transport: mediaTransport{transport}}
 	web.SignalHTTPClient, web.SignalUploadHTTPClient = client, client
 	os.Exit(m.Run())
 }
@@ -60,6 +61,14 @@ type server struct {
 	mu     sync.Mutex
 	nextID uint64
 	file   []byte // the last one uploaded
+	cdn    http.HandlerFunc
+}
+
+// setCDN makes somebody else answer who asks for a file, instead of the last one uploaded.
+func (s *server) setCDN(answer http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cdn = answer
 }
 
 type deviceConn struct {
@@ -96,6 +105,13 @@ func newServer(t *testing.T) *server {
 
 func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/attachments/") {
+		s.mu.Lock()
+		cdn := s.cdn
+		s.mu.Unlock()
+		if cdn != nil {
+			cdn(w, r)
+			return
+		}
 		s.serveFile(w, r)
 		return
 	}

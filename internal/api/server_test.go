@@ -62,12 +62,16 @@ func (f *fakeSends) Typing(_ context.Context, id, chat string, started bool) (se
 type rig struct {
 	http.Handler
 	sends *fakeSends
+	media *fakeMedia
 	logs  *bytes.Buffer
 }
 
 func newRig() *rig {
-	r := &rig{sends: &fakeSends{result: session.SendResult{State: "sent", Timestamp: 1}}, logs: &bytes.Buffer{}}
-	r.Handler = New(Deps{Token: token, Sends: r.sends, Log: zerolog.New(r.logs)})
+	r := &rig{
+		sends: &fakeSends{result: session.SendResult{State: "sent", Timestamp: 1}},
+		media: &fakeMedia{closed: make(chan struct{}, 10)}, logs: &bytes.Buffer{},
+	}
+	r.Handler = New(Deps{Token: token, Sends: r.sends, Media: r.media, Log: zerolog.New(r.logs)})
 	return r
 }
 

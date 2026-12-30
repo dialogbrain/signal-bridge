@@ -16,6 +16,8 @@ import (
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
+	"github.com/dialogbrain/signal-bridge/internal/source"
+	"github.com/dialogbrain/signal-bridge/internal/spool"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -94,6 +96,11 @@ type Deps struct {
 	StopPairings func(ctx context.Context) error
 	// Unlink removes a device from its Signal account.
 	Unlink func(ctx context.Context, creds signal.Creds) error
+	// Media fetches the files accounts have received. Sources fetches those that are to
+	// be sent, into the Spool.
+	Media   *signal.Media
+	Sources *source.Sources
+	Spool   *spool.Dir
 	// Now and After are the clock; nil means the real one.
 	Now   func() time.Time
 	After func(time.Duration) <-chan time.Time
@@ -135,6 +142,11 @@ type Manager struct {
 	endOnce sync.Once
 
 	sends queue
+	// uploads has an element for each file that is being fetched and uploaded.
+	uploads chan struct{}
+	// working ends at the beginning of Shutdown, and with it the fetching of files.
+	working context.Context
+	endWork context.CancelFunc
 	// missing is guarded by mu.
 	missing map[chatOf]noSuchRevision
 
@@ -165,8 +177,12 @@ func New(deps Deps) *Manager {
 	if deps.After == nil {
 		deps.After = time.After
 	}
+	working, endWork := context.WithCancel(context.Background())
 	return &Manager{
 		Deps:         deps,
+		uploads:      make(chan struct{}, maxUploads),
+		working:      working,
+		endWork:      endWork,
 		accounts:     make(map[string]*account),
 		over:         make(chan struct{}),
 		missing:      make(map[chatOf]noSuchRevision),
@@ -519,6 +535,7 @@ func (m *Manager) confirm(accountID string) error {
 // stopping. When it returns nil, nothing uses any keys.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	defer m.endOnce.Do(func() { close(m.over) })
+	m.endWork()
 	m.mu.Lock()
 	m.closed = true
 	running := make(map[string]*run)

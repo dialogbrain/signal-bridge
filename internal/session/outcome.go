@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
+	"github.com/dialogbrain/signal-bridge/internal/source"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -27,12 +28,19 @@ const (
 	SendChallenge = "challenge_required"
 	// SendNetwork: the connection to Signal, or Signal itself, has failed.
 	SendNetwork = "network"
-	// SendStorage: the bridge's own database has failed.
+	// SendStorage: the bridge's own database, or its disk, has failed.
 	SendStorage = "storage"
 	SendTimeout = "timeout"
 	// SendInterrupted: the connection, or the process, was ended meanwhile.
 	SendInterrupted = "interrupted"
 	SendRefused     = "refused"
+
+	// SendSourceUnreachable: the server a file is on has not given it, or not all of it.
+	SendSourceUnreachable = "source_unreachable"
+	// SendSourceRefused: that server has answered with something else than the file.
+	SendSourceRefused = "source_refused"
+	SendTooLarge      = "too_large"
+	SendUploadFailed  = "upload_failed"
 )
 
 var (
@@ -89,6 +97,14 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 		r.Error = SendTimeout
 	case errors.Is(err, signal.ErrCutOff), errors.Is(err, context.Canceled):
 		r.Error = SendInterrupted
+	case errors.Is(err, source.ErrUnreachable):
+		r.Error = SendSourceUnreachable
+	case errors.Is(err, source.ErrRefused):
+		r.Error = SendSourceRefused
+	case errors.Is(err, source.ErrTooLarge):
+		r.Error = SendTooLarge
+	case errors.Is(err, errUpload):
+		r.Error = SendUploadFailed
 	}
 	return r
 }
@@ -97,7 +113,7 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 // right before it gives the message to the library, and stops there if that is false.
 // After the time is over nothing begins any more, and what had begun is unknown.
 //
-// Without late, that is cut then. Otherwise it may go on until attemptWithin, because
+// Without late, that is cut then. Otherwise it may go on for lateWithin more, because
 // cutting it is what would leave some of a group without the message, and late gets
 // what becomes of it, if that is certain.
 func (m *Manager) try(
@@ -130,7 +146,7 @@ func (m *Manager) try(
 			var r store.SendResult
 			select {
 			case r = <-result:
-			case <-m.After(attemptWithin - within):
+			case <-m.After(lateWithin):
 				cancel()
 				r = <-result // the library may have an answer all the same
 			}

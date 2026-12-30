@@ -17,12 +17,17 @@ var keptFields = []string{
 	"loop", "response_status", "retry_count", "status_code", "verb", "websocket_type",
 }
 
+// cdnAddress is where a file is, or may be put.
+var cdnAddress = regexp.MustCompile(`(//cdn\d*\.signal\.org/)[^\s"]+`)
+
 // hidden is what is taken out of the texts that are kept.
 var hidden = []struct {
 	pattern *regexp.Regexp
 	replace func(string) string
 }{
-	{regexp.MustCompile(`//[^/@\s]*@`), func(string) string { return "//" }},      // who signs in at an address
+	{regexp.MustCompile(`//[^/@\s]*@`), func(string) string { return "//" }}, // who signs in at an address
+	{cdnAddress, func(s string) string { return cdnAddress.FindStringSubmatch(s)[1] }},
+	{regexp.MustCompile(`\?[^\s"]+`), func(string) string { return "?" }},         // it can be signed
 	{regexp.MustCompile(`[A-Za-z0-9+/]{43}=`), logid.Short},                       // a group id, or a key
 	{regexp.MustCompile(`[0-9A-Fa-f]{32,}`), logid.Short},                         // a hash, or an id without dashes
 	{regexp.MustCompile(`\+\d{7,}`), func(string) string { return "(a number)" }}, // a phone number

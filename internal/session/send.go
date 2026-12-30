@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
@@ -19,22 +20,22 @@ import (
 
 const (
 	// sendWithin is how long a send may take, the wait for its turn included. Then it
-	// is unknown what became of it.
+	// is unknown what became of it. One with files has filesWithin.
 	sendWithin = time.Minute
 	// startWithin is how long it may wait for its turn. One that began later would
 	// likely be cut in the middle: not sent, for certain, is the better answer.
 	startWithin = 45 * time.Second
-	// attemptWithin is how long one that has begun may go on after its caller was told
-	// that it is unknown. Its answer, if there is one, still settles it.
-	attemptWithin = 3 * time.Minute
+	// lateWithin is how much longer one that has begun may go on after its caller was
+	// told that it is unknown. Its answer, if there is one, still settles it.
+	lateWithin = 2 * time.Minute
 	// askAgainAfter is how long a revision of a group that Signal's server did not have
 	// is not asked for again.
 	askAgainAfter = time.Minute
 )
 
 var (
-	// ErrStorage: the bridge's database has failed, and nothing was sent.
-	ErrStorage = errors.New("the bridge's database has failed")
+	// ErrStorage: the bridge's database, or its disk, has failed, and nothing was sent.
+	ErrStorage = errors.New("the bridge's storage has failed")
 	// ErrTimestampReused: something else was sent to the chat with this timestamp.
 	ErrTimestampReused = store.ErrTimestampReused
 	// ErrUnknownSend: nothing is known of such a send.
@@ -71,10 +72,13 @@ func resultOf(r store.SendResult, aci uuid.UUID, kind string, timestamp int64) S
 //
 // Once begun it goes on without ctx, whose end only ends the wait: see Sent.
 //
-// An error means that nothing was sent by this call: a BadRequest,
+// An error means that nothing was sent by this call: a BadRequest, ErrNoSources,
 // ErrTimestampReused, ErrUnknownAccount, ErrStarting, ErrShutdown or ErrStorage.
 func (m *Manager) SendContent(ctx context.Context, accountID string, req SendRequest) (SendResult, error) {
 	msg, err := req.check(m.Now())
+	if err == nil {
+		err = m.checkFiles(req.Files)
+	}
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -153,7 +157,11 @@ func (m *Manager) send(accountID string, msg *outgoing, place *place) (SendResul
 		logSend(log, r)
 		return r
 	}
-	r := m.try(sendWithin, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
+	within := sendWithin
+	if len(msg.Files) > 0 {
+		within = filesWithin
+	}
+	r := m.try(within, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
 		select {
 		case <-place.turn:
 		case <-m.After(startWithin):
@@ -251,7 +259,17 @@ func (m *Manager) sendNow(
 	if err != nil {
 		return signal.Outcome{}, err
 	}
-	content, err := msg.content(ctx, c, timer)
+	var files []*signalpb.AttachmentPointer
+	if len(msg.Files) > 0 {
+		if files, err = m.attach(ctx, c, msg.Files); err != nil {
+			return signal.Outcome{}, err
+		}
+		// That may have taken minutes.
+		if timer, err = m.prepareChat(ctx, c, accountID, self, msg.chat, writes); err != nil {
+			return signal.Outcome{}, err
+		}
+	}
+	content, err := msg.content(ctx, c, timer, files)
 	if err != nil {
 		return signal.Outcome{}, err
 	}

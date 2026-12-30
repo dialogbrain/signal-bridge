@@ -59,7 +59,7 @@ type Handler struct {
 	db     *store.DB
 	intake Intake
 	poster Poster
-	ref    func(*signalpb.AttachmentPointer) string
+	ref    func(aci uuid.UUID, p *signalpb.AttachmentPointer) string
 	log    zerolog.Logger
 	// Replaced by tests.
 	now          func() time.Time
@@ -69,9 +69,11 @@ type Handler struct {
 	unknown atomic.Int64
 }
 
-// NewHandler returns a Handler. ref is the one of Convert.
+// NewHandler returns a Handler. ref is the one of Convert, for the files of a Signal
+// account. MediaRefs has one.
 func NewHandler(
-	db *store.DB, intake Intake, poster Poster, ref func(*signalpb.AttachmentPointer) string, log zerolog.Logger,
+	db *store.DB, intake Intake, poster Poster, ref func(aci uuid.UUID, p *signalpb.AttachmentPointer) string,
+	log zerolog.Logger,
 ) *Handler {
 	return &Handler{db: db, intake: intake, poster: poster, ref: ref, log: log, now: time.Now, typingWithin: typingWithin}
 }
@@ -178,7 +180,7 @@ func (h *Handler) convert(
 		return nil, err
 	}
 	self := Identity{ACI: account.ACI, PNI: account.PNI}
-	list := Convert(self, evt, h.ref)
+	list := Convert(self, evt, func(p *signalpb.AttachmentPointer) string { return h.ref(self.ACI, p) })
 	if change, ok := evt.(*events.IdentityChange); ok && change != nil && !change.ServiceID.IsEmpty() {
 		id := change.ServiceID
 		if aci, pni := id.ToACIAndPNI(); aci == uuid.Nil {

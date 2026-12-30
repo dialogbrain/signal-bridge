@@ -38,6 +38,16 @@ func testRef(p *signalpb.AttachmentPointer) string {
 	return "ref-" + p.GetCdnKey()
 }
 
+// testRefOf is testRef for the files of one account only.
+func testRefOf(aci uuid.UUID) func(uuid.UUID, *signalpb.AttachmentPointer) string {
+	return func(of uuid.UUID, p *signalpb.AttachmentPointer) string {
+		if of != aci {
+			return "of another account"
+		}
+		return testRef(p)
+	}
+}
+
 type object = map[string]any
 
 // wantEvent is an event as it is stored. ms is noTime when the event has no time of

@@ -32,7 +32,7 @@ func TestEncryptedMessageReachesTheReceiver(t *testing.T) {
 	sender := deliver.New(r.db, r, receiver.URL, "secret", log)
 	sender.Start("a")
 	defer sender.Stop("a")
-	handler := NewHandler(r.db, deliver.NewIntake(r.db, sender.Wake, log), sender, testRef, log)
+	handler := NewHandler(r.db, deliver.NewIntake(r.db, sender.Wake, log), sender, testRefOf(r.device.ACI), log)
 	r.store = func(e events.SignalEvent) bool { return handler.Handle(context.Background(), "a", e) }
 	_, err := r.device.RecipientStore.UpdateRecipientE164(context.Background(), r.peer.ACI, r.peer.PNI, peerNumber)
 	must(t, err)

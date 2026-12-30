@@ -48,12 +48,11 @@ func TestBadRequests(t *testing.T) {
 		change func(req *SendRequest)
 		code   string // "" when it is fine
 	}{
-		"chat":               {func(req *SendRequest) { req.Chat = peerACI }, "bad_chat"},
-		"no text":            {func(req *SendRequest) { req.Text = "" }, "text_required"},
-		"blank text":         {func(req *SendRequest) { req.Text = " \n" }, "text_required"},
-		"only an attachment": {func(req *SendRequest) { req.Text, req.Attachments = "", []*signalpb.AttachmentPointer{{}} }, ""},
-		"longest text":       {func(req *SendRequest) { req.Text = strings.Repeat("a", 65536) }, ""},
-		"too long a text":    {func(req *SendRequest) { req.Text = strings.Repeat("a", 65537) }, "text_too_long"},
+		"chat":            {func(req *SendRequest) { req.Chat = peerACI }, "bad_chat"},
+		"no text":         {func(req *SendRequest) { req.Text = "" }, "text_required"},
+		"blank text":      {func(req *SendRequest) { req.Text = " \n" }, "text_required"},
+		"longest text":    {func(req *SendRequest) { req.Text = strings.Repeat("a", 65536) }, ""},
+		"too long a text": {func(req *SendRequest) { req.Text = strings.Repeat("a", 65537) }, "text_too_long"},
 
 		"quote without a time": {func(req *SendRequest) { req.Quote = &Quote{Target: Target{peerACI, 0}} }, "bad_quote"},
 		"quote without author": {func(req *SendRequest) { req.Quote = &Quote{Target: Target{"", 1}} }, "bad_quote"},
@@ -188,9 +187,6 @@ func TestContents(t *testing.T) {
 		m.Timestamp = proto.Uint64(uint64(sentAt))
 		return m
 	}
-	photo := func() []*signalpb.AttachmentPointer {
-		return []*signalpb.AttachmentPointer{{ContentType: proto.String("image/png")}}
-	}
 	for name, c := range map[string]struct {
 		req  SendRequest
 		want *signalpb.Content
@@ -211,10 +207,6 @@ func TestContents(t *testing.T) {
 					Type: signalpb.DataMessage_Quote_NORMAL.Enum(),
 				},
 			})}},
-		},
-		"file without a text": {
-			SendRequest{Kind: KindMessage, Attachments: photo()},
-			&signalpb.Content{Content: &signalpb.Content_DataMessage{DataMessage: common(&signalpb.DataMessage{Attachments: photo()})}},
 		},
 		"edit": {
 			SendRequest{Kind: KindEdit, Text: "better", Target: Target{r.aci.String(), 7}},
@@ -254,13 +246,10 @@ func TestContents(t *testing.T) {
 	}
 }
 
-// Every difference counts, but for what is new whenever a file is uploaded, and how
-// nothing is written.
+// Every difference counts, but for the address of a file and its size as a picture, and
+// how nothing is written.
 func TestHash(t *testing.T) {
-	file := func(key, name string) []*signalpb.AttachmentPointer {
-		return []*signalpb.AttachmentPointer{{Key: []byte(key), FileName: &name}}
-	}
-	base := SendRequest{Text: "a", Attachments: file("1", "a")}
+	base := SendRequest{Text: "a", Files: []File{{URL: "1", Filename: "a"}}}
 	hash := func(change func(*SendRequest)) string {
 		req := base
 		change(&req)
@@ -268,15 +257,19 @@ func TestHash(t *testing.T) {
 	}
 	seen := map[string]string{}
 	for name, change := range map[string]func(*SendRequest){
-		"base":          func(*SendRequest) {},
-		"text":          func(r *SendRequest) { r.Text = "b" },
-		"mention":       func(r *SendRequest) { r.Mentions = []Mention{{peerACI, 0, 1}} },
-		"quote":         func(r *SendRequest) { r.Quote = &Quote{Target: Target{peerACI, 1}} },
-		"text of quote": func(r *SendRequest) { r.Quote = &Quote{Target: Target{peerACI, 1}, Text: "a"} },
-		"file":          func(r *SendRequest) { r.Attachments = file("1", "b") },
-		"target":        func(r *SendRequest) { r.Target = Target{peerACI, 1} },
-		"emoji":         func(r *SendRequest) { r.Emoji = "a" },
-		"remove":        func(r *SendRequest) { r.Remove = true },
+		"base":           func(*SendRequest) {},
+		"text":           func(r *SendRequest) { r.Text = "b" },
+		"mention":        func(r *SendRequest) { r.Mentions = []Mention{{peerACI, 0, 1}} },
+		"quote":          func(r *SendRequest) { r.Quote = &Quote{Target: Target{peerACI, 1}} },
+		"text of quote":  func(r *SendRequest) { r.Quote = &Quote{Target: Target{peerACI, 1}, Text: "a"} },
+		"name of a file": func(r *SendRequest) { r.Files = []File{{URL: "1", Filename: "b"}} },
+		"type of a file": func(r *SendRequest) { r.Files = []File{{URL: "1", Filename: "a", Mime: "b"}} },
+		"voice":          func(r *SendRequest) { r.Files = []File{{URL: "1", Filename: "a", Voice: true}} },
+		"one more file":  func(r *SendRequest) { r.Files = []File{{URL: "1", Filename: "a"}, {URL: "1", Filename: "a"}} },
+		"no file":        func(r *SendRequest) { r.Files = nil },
+		"target":         func(r *SendRequest) { r.Target = Target{peerACI, 1} },
+		"emoji":          func(r *SendRequest) { r.Emoji = "a" },
+		"remove":         func(r *SendRequest) { r.Remove = true },
 	} {
 		h := hash(change)
 		if other, taken := seen[h]; taken {
@@ -285,7 +278,8 @@ func TestHash(t *testing.T) {
 		seen[h] = name
 	}
 	same := hash(func(r *SendRequest) {
-		r.Attachments, r.Mentions, r.ResendUnknown = file("2", "a"), []Mention{}, true
+		r.Files = []File{{URL: "2", Filename: "a", Width: 1, Height: 1}}
+		r.Mentions, r.ResendUnknown = []Mention{}, true
 	})
 	if seen[same] != "base" {
 		t.Error("the hash has something the caller has not chosen")

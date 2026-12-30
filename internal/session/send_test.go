@@ -304,10 +304,6 @@ func TestTimerGoesWithEveryKind(t *testing.T) {
 	r.groupIs(signal.Group{Members: []uuid.UUID{r.aci}, Timer: 90}) // changed since the last message
 	kinds := map[string]func(req SendRequest) SendRequest{
 		"text": func(req SendRequest) SendRequest { return req },
-		"media": func(req SendRequest) SendRequest {
-			req.Text, req.Attachments = "", []*signalpb.AttachmentPointer{{}}
-			return req
-		},
 		"edit": func(req SendRequest) SendRequest {
 			req.Kind, req.Target = KindEdit, Target{r.aci.String(), 1}
 			return req

@@ -7,7 +7,7 @@ This is an unofficial project. It is not affiliated with, endorsed by or
 supported by Signal Messenger or the Signal Technology Foundation.
 
 It is in early development: so far it creates its database, keeps linked accounts
-connected, posts what they receive and sends messages for them.
+connected, posts what they receive, and sends messages and files for them.
 
 ## Build
 
@@ -34,8 +34,12 @@ role needs rights on that schema only, provided the schema already exists.
 | `CONTROL_TOKEN` | the bearer token for `CONTROL_URL` |
 | `LISTEN` | the listen address, default `:8096` |
 | `DEVICE_NAME` | the name in the phone's list of linked devices, default `signal-bridge` |
+| `MEDIA_REF_KEY` | encrypts the references of received files: 32 bytes in base64 (`openssl rand -base64 32`). Keep it: with another key all earlier references are bad |
+| `MEDIA_SOURCE_HOSTS` | the servers files to be sent may be fetched from, `host` or `host:port`, separated by commas. They are asked over https, but for one written as `http://host`. Without any, no files are sent |
+| `MEDIA_SPOOL_DIR` | a directory for files on their way, default the system's one for temporary files |
+| `MAX_INBOUND_MEDIA_BYTES`, `MAX_OUTBOUND_MEDIA_BYTES` | the largest file that is received and sent, both 104857600 by default |
 
-All but the last two are required.
+Those without a default are required, but for `MEDIA_SOURCE_HOSTS`.
 
 Give the process 70 seconds to stop after `SIGTERM` (`--stop-timeout`,
 `stop_grace_period`, `terminationGracePeriodSeconds`): up to 65 to finish what it
@@ -57,6 +61,13 @@ the old process runs at all: one that is frozen for longer than that, with its
 machine, and then goes on, is not covered.
 
 The bridge opens up to 71 connections to Postgres.
+
+Files need room. At most two at a time are uploaded, and each is in memory up to three
+times meanwhile: allow 6 times `MAX_OUTBOUND_MEDIA_BYTES`, which is 600 MB by default,
+on top of what the bridge needs without files (two of 100 MB took 520 MB when measured).
+Received files are never in memory as a whole. The spool holds at most the two files that
+are uploaded and four received ones, one of them larger than 25 MB: 400 MB by default.
+Its files are freed by the system when the process ends, in whatever way.
 
 ## Events
 
@@ -80,6 +91,9 @@ posted once, has no `id` and may be missed. What to know about `data`:
 - `text` is left as Signal has it. Each of the `mentions` has the `aci` of a person
   and its place, `start` and `length`, in UTF-16 code units. The text has the
   character U+FFFC there, for the receiver to replace with a name.
+- An attachment can be fetched by its `ref`: see [Files](#files). `"available": false`
+  marks one that cannot, and has no `ref`. The same attachment has another `ref` each time
+  it is told of.
 - An attachment with `"long_text": true` is the whole of a long text, of which
   `text` is only the beginning.
 - `kind` of a `message` is `text`, `media`, `sticker`, `contact` (see `contacts`),
@@ -150,7 +164,9 @@ The answer, always with the status 200, says what became of it:
 
 `error` is why: `not_connected`, `unregistered`, `not_in_group`, `admins_only`,
 `rate_limited` and `challenge_required` (with `retry_after` in seconds, when Signal has
-told), `network`, `storage`, `timeout`, `interrupted` or `refused`.
+told), `network`, `storage`, `timeout`, `interrupted` or `refused`, and for
+[files](#files) also `source_unreachable`, `source_refused`, `too_large` or
+`upload_failed`.
 
 `GET /accounts/{id}/sends/{timestamp}?chat=...` answers the same for a message of the
 last 8 days; add `&kind=edit`, `delete` or `reaction` for one of these. That is longer
@@ -158,10 +174,48 @@ than a `timestamp` may be old (7 days), so no request can be repeated after it i
 forgotten. What became of `read` and `typing` is not kept.
 
 The messages of a chat are sent one after another, in the order of the requests, and a
-request takes at most a minute. One that is `unknown` because of a `timeout` may still
-turn out to be `sent` or `failed` in the next two minutes. The messages after it do
-not wait for that, so only then can one of them go out before it. Before a request is repeated
-with `resend_unknown`, ask `GET /accounts/{id}/sends/{timestamp}` first.
+request takes at most a minute, or 4 with [files](#files). One that is `unknown` because
+of a `timeout` may still turn out to be `sent` or `failed` in the next two minutes. The
+messages after it do not wait for that, so only then can one of them go out before it.
+Before a request is repeated with `resend_unknown`, ask
+`GET /accounts/{id}/sends/{timestamp}` first.
+
+## Files
+
+`GET /accounts/{id}/media/{ref}` answers with a received file, decrypted. The account need
+not be connected, only linked, and a `ref` stays good when the link moves to another
+account id. `Content-Type` is the type the sender has given if it is a common one for
+pictures, sound, video, PDF or plain text, and `application/octet-stream` otherwise. The
+name of the file is in the event. The answer begins when the whole file is there, so it can
+take a while; a caller who takes nothing for 60 seconds is cut off.
+
+| Status and `code` | |
+|---|---|
+| 400 `bad_ref` | not a `ref` of a file of this account |
+| 410 `expired` | Signal no longer has the file: it keeps them for some weeks only |
+| 413 `too_large` | larger than `MAX_INBOUND_MEDIA_BYTES`, or larger than 25 MB when its sender has said less |
+| 422 `damaged` | the file is not the one its sender has described |
+| 502 `cdn` | Signal's file server has failed |
+| 503 `busy` | four files, or one larger than 25 MB, were on their way for a minute: they count until the answer has ended |
+
+`POST /accounts/{id}/send-media` sends a message with 1 to 10 files. The body is that of
+`send`, where `text` may be empty, and
+
+    "files":[{"url":"https://...","filename":"a.jpg","mime":"image/jpeg","voice":false,"width":640,"height":480}]
+
+- The bridge fetches each `url` itself, from one of `MEDIA_SOURCE_HOSTS` only, within 60
+  seconds and without following redirects. Another server is refused with 400
+  `media_source_not_allowed`, and with 403 when there is none in the list.
+- Only `url` is required. An empty `mime` is found out from the content. `width` and
+  `height` are for pictures and videos.
+- `voice` makes a voice message of a file whose `mime` is exactly `audio/aac`. Any other
+  sound is sent as an ordinary file.
+- A repeated request may have other addresses for the same files, because they are not
+  compared; `text`, `filename`, `mime`, `voice` and the number of files are. Nothing is
+  fetched for a request that is answered with what is known.
+- The answer is that of `send`, but can take 4 minutes. The messages after it in the chat
+  wait, at most 45 seconds each, and are then `failed` because of a `timeout`: send them
+  again.
 
 ## Test
 

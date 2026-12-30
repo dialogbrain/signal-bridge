@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,7 +18,7 @@ var (
 	ErrNotOnSignal = errors.New("the number is not on Signal")
 	// ErrBadNumber: this is not a phone number in the international form, +1234567.
 	ErrBadNumber = errors.New("not an international phone number")
-	// ErrTooLarge: the file is larger than was said.
+	// ErrTooLarge: the file is larger than was said, or than files may be.
 	ErrTooLarge = errors.New("the file is too large")
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
@@ -106,8 +105,6 @@ type Client interface {
 	// Upload takes a file of at most size bytes, or fails with ErrTooLarge. The whole
 	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
-	// Download writes the decrypted file to f, which must be empty.
-	Download(ctx context.Context, p *signalpb.AttachmentPointer, f *os.File) error
 	// WaitHistory returns once the history the phone has offered is stored, or with
 	// ErrNoHistory. After any other error, a stop included, it can be called again,
 	// on another client too.

@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
+	"github.com/dialogbrain/signal-bridge/internal/source"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -45,6 +46,11 @@ func TestOutcomeOf(t *testing.T) {
 		"admins only":       {err: errAdminsOnly, state: "failed", code: "admins_only"},
 		"turn did not come": {err: errNoTurn, when: before, state: "failed", code: "timeout"},
 		"database":          {err: ErrStorage, when: before, state: "failed", code: "storage"},
+		"source is gone":    {err: source.ErrUnreachable, when: before, state: "failed", code: "source_unreachable"},
+		"source refuses":    {err: source.ErrRefused, when: before, state: "failed", code: "source_refused"},
+		"file too large":    {err: source.ErrTooLarge, when: before, state: "failed", code: "too_large"},
+		"upload":            {err: errUpload, when: before, state: "failed", code: "upload_failed"},
+		"no time to upload": {err: fmt.Errorf("%w: %w", errUpload, context.DeadlineExceeded), when: before, state: "failed", code: "timeout"},
 
 		"cut before":        {err: signal.ErrCutOff, when: before, state: "failed", code: "interrupted"},
 		"cut":               {err: signal.ErrCutOff, when: after, state: "unknown", code: "interrupted"},
