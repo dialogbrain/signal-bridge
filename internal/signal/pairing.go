@@ -41,6 +41,9 @@ const (
 	CodeRateLimited                 = "rate_limited"
 	CodeMissingCapability           = "missing_capability"
 	CodeLinkFailed                  = "link_failed"
+	// CodeCleaningUp: no pairing was started, because an earlier one of the
+	// account is still being undone. That takes about 3 minutes at most.
+	CodeCleaningUp = "cleaning_up"
 )
 
 const (
@@ -91,7 +94,8 @@ type Control interface {
 // next, and return nil when none is running. It is called with the lock of the
 // Signal account held, so it must not take that lock (store.DB.LockACI). It must
 // return within 30 seconds: after that the pairing fails without it, and a later
-// one may call Stop again while the first call still runs.
+// one may call Stop again while the first call still runs. A Stop that returns
+// late must not affect a client started after it was called.
 type Stopper interface {
 	Stop(accountID string) error
 }
@@ -120,12 +124,14 @@ type Pairer struct {
 	attempts map[string]*attempt // the last one of each account
 }
 
-// attempt is one pairing. state and ended are guarded by Pairer.mu.
+// attempt is one pairing. state, ended and undoing are guarded by Pairer.mu.
 type attempt struct {
 	accountID string
 	cancel    context.CancelFunc
 	state     PairState
 	ended     time.Time // zero while it runs
+	// undoing: it has failed, and its row, not ready, is still there.
+	undoing bool
 	// ready is closed, by answered, once there is a code to show or the end.
 	ready    chan struct{}
 	answered func()
@@ -136,7 +142,8 @@ type attempt struct {
 // ended, unless nil, is called once for every attempt, however it ended, in a
 // goroutine of its own: after the state is final and the lock of the Signal
 // account is free. When a failed pairing has to be undone that can be minutes
-// after the state was final.
+// after the state was final. One code can still change after the call, without
+// another call: already_connected_extra_device to already_connected.
 func NewPairer(
 	db *store.DB, control Control, stopper Stopper, deviceName string,
 	ended func(accountID string, state PairState), log zerolog.Logger,
@@ -155,13 +162,16 @@ func NewPairer(
 // Start begins a pairing and returns its state once there is a code to scan. If
 // one is running for the account already, its state is returned. When ctx ends
 // first, the state has no code yet and the pairing goes on. An error means that
-// none was started.
+// none was started, and so does the code cleaning_up, which State does not tell.
 func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error) {
 	suspended, err := p.db.Suspended(ctx, accountID)
 	if err != nil {
 		return PairState{}, err
 	}
 	a := p.begin(accountID, suspended)
+	if a == nil {
+		return PairState{State: StateFailed, Code: CodeCleaningUp}, nil
+	}
 	select {
 	case <-a.ready:
 	case <-ctx.Done():
@@ -171,7 +181,8 @@ func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error)
 	return a.state, nil
 }
 
-// begin returns the account's running attempt, or a new one.
+// begin returns the account's running attempt, or a new one, or nil while the last
+// one is being undone.
 func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -180,7 +191,9 @@ func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 			delete(p.attempts, id)
 		}
 	}
-	if a := p.attempts[accountID]; a != nil && a.ended.IsZero() {
+	if a := p.attempts[accountID]; a != nil && a.undoing {
+		return nil
+	} else if a != nil && a.ended.IsZero() {
 		return a
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -213,7 +226,7 @@ func (p *Pairer) State(accountID string) PairState {
 }
 
 func (p *Pairer) forgotten(a *attempt) bool {
-	return !a.ended.IsZero() && p.now().Sub(a.ended) >= stateKept
+	return !a.ended.IsZero() && !a.undoing && p.now().Sub(a.ended) >= stateKept
 }
 
 // Cancel ends the account's pairing if nobody has scanned a code yet. After the
@@ -386,19 +399,17 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 	// can unlink that device any more. Once the new keys are written those are the
 	// old device's. The new device's are in its row, which stays until the device
 	// is unlinked, for CleanIncomplete to find.
-	if g.written {
+	written, stored := g.written, g.written
+	if g.tried && !g.written {
+		// The write may have succeeded and only its answer been lost.
+		var err error
+		written, err = p.holds(created)
+		stored = written || err != nil
+	}
+	if written {
 		unlinkOld()
 	}
 	unlinkErr := unlinkCreated()
-	stored := g.written
-	if g.tried && !g.written {
-		// The write may have succeeded and only its answer been lost.
-		found, err := p.holds(created)
-		if found {
-			unlinkOld()
-		}
-		stored = found || err != nil
-	}
 	drop := func() error {
 		found, err := p.drop(created)
 		if found {
@@ -413,7 +424,8 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 	if unlinkErr != nil && ended.Code == CodeAlreadyConnected {
 		ended.Code = CodeAlreadyConnectedExtraDevice
 	}
-	p.end(a, ended)
+	p.endUndoing(a, ended, stored && (unlinkErr != nil || dropErr != nil))
+	defer p.undone(a)
 
 	// What failed is tried again. The new device's row, not ready, stays until its
 	// device is unlinked or that is given up, about 3 minutes at most; a process
@@ -435,6 +447,20 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 	if dropErr != nil {
 		p.again(dropErr, "remove what a failed pairing left", log, drop)
 	}
+}
+
+// endUndoing is end for an attempt that may still have to be undone.
+func (p *Pairer) endUndoing(a *attempt, s PairState, undoing bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a.undoing = undoing
+	p.endLocked(a, s)
+}
+
+func (p *Pairer) undone(a *attempt) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a.undoing = false
 }
 
 func (p *Pairer) extraDeviceGone(a *attempt) {

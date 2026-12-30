@@ -259,7 +259,7 @@ func TestWriteWhoseAnswerIsLost(t *testing.T) {
 	r.settle(t)
 	r.wantNoBinding(t, "a")
 	r.wantPassword(t, d.ACI, "")
-	r.wantUnlinked(t, d, old)
+	r.wantUnlinked(t, old, d) // the old one's credentials are only in memory
 }
 
 // As long as the new device may still be linked, its keys stay, for the clean-up
@@ -285,6 +285,41 @@ func TestKeysStayUntilTheUnlinkIsSettled(t *testing.T) {
 			r.wantUnlinked(t, d, d, d, d, d)
 		})
 	}
+}
+
+// Its row still names the Signal account of the failed pairing: a scan with
+// another one would be refused as if the account were connected.
+func TestNoPairingWhileOneIsUndone(t *testing.T) {
+	r := newRig(t)
+	repair := r.failOn(t, "INSERT", "signalmeow_pre_keys", "")
+	r.unlinkErrors = 1
+	ended := make(chan PairState, 10)
+	r.onEnded = func(_ string, state PairState) { ended <- state }
+	r.start(t, "a")
+	r.scan(t, scan{device: device(t, uuid.New(), 2, "new")})
+	r.waitState(t, "a", StateFailed, CodeLinkFailed)
+	codes := r.library.shown()
+	r.wantState(t, r.start(t, "a"), StateFailed, CodeCleaningUp)
+	r.wantState(t, r.State("a"), StateFailed, CodeLinkFailed)
+	if r.library.shown() != codes {
+		t.Error("a code was shown")
+	}
+	if s := r.start(t, "b"); s.State != StatePending {
+		t.Errorf("state of another account = %+v, want pending", s)
+	}
+	r.Cancel("b")
+	r.wantState(t, waitFor(t, ended, "the end of the other pairing"), StateFailed, CodeCancelled)
+
+	repair()
+	send(t, r.tryAgain, time.Time{}, "another try")
+	r.wantState(t, waitFor(t, ended, "the end of the pairing"), StateFailed, CodeLinkFailed)
+	r.settle(t)
+	if len(ended) != 0 {
+		t.Error("the refused Start counts as a pairing")
+	}
+	other := device(t, uuid.New(), 2, "other")
+	r.wantState(t, r.pair(t, "a", other), StatePaired, "")
+	r.wantReady(t, "a", other)
 }
 
 func TestUnlinkFailureIsRetriedAndTold(t *testing.T) {
