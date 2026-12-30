@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS chats (
     PRIMARY KEY (account_id, chat)
 );
 
--- How often in a row an envelope of Signal has made something break.
+-- How often in a row the handler of events has panicked on an envelope of Signal.
 CREATE TABLE IF NOT EXISTS envelope_failures (
     aci      UUID NOT NULL,
     envelope TEXT NOT NULL,

@@ -117,11 +117,11 @@ func (c *libClient) letGo(e LostEnvelope) bool {
 	defer cancel()
 	times, err := c.db.CountEnvelope(ctx, c.aci, e.ID)
 	if err != nil {
-		c.ownLog.Warn().Err(logid.Error(err)).Msg("An envelope that breaks something is not counted")
+		c.ownLog.Warn().Err(logid.Error(err)).Msg("An envelope the handler has panicked on is not counted")
 	}
 	if err != nil || times <= maxEnds || !c.recordLost(ctx, e) {
 		return false
 	}
-	c.ownLog.Error().Int("times", times).Msg("An envelope breaks something every time, going on without it")
+	c.ownLog.Error().Int("times", times).Msg("The handler panics on an envelope every time, going on without it")
 	return true
 }

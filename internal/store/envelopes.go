@@ -7,8 +7,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// CountEnvelope records that an envelope of Signal has made something break, and
-// returns how often that has happened in a row. Envelopes are forgotten 60 days
+// CountEnvelope records that the handler of events has panicked on an envelope of
+// Signal, and returns how often that has happened in a row. Envelopes are forgotten 60 days
 // after the last time: Signal does not keep one that long.
 func (d *DB) CountEnvelope(ctx context.Context, aci uuid.UUID, id string) (times int, err error) {
 	err = d.Txn(ctx, func(ctx context.Context) error {
