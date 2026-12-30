@@ -81,6 +81,9 @@ type PairState struct {
 	Number         string    `json:"number,omitempty"`
 	HistoryOffered bool      `json:"history_offered,omitempty"`
 	Code           string    `json:"code,omitempty"`
+	// Stopped is the account whose client a failed pairing has stopped. It is to be
+	// started again.
+	Stopped string `json:"-"`
 }
 
 // Control knows which accounts still exist. A *control.Client is one.
@@ -387,6 +390,7 @@ func (p *Pairer) fail(a *attempt, g *guard, cause error, log zerolog.Logger) {
 		return
 	}
 	log.Warn().Err(logid.Error(cause)).Msg("Not paired")
+	ended.Stopped = g.stopped
 	created := *g.linked
 	unlinkCreated := func() error { return p.tryUnlink(created) }
 	unlinkOld := sync.OnceFunc(func() {

@@ -404,8 +404,16 @@ func (m *Manager) Stop(accountID string) error {
 
 // PairingEnded is the hook of the signal.Pairer for the end of a pairing. A
 // paired account is connected; after a failure the client that ran before the
-// pairing is started again, if the pairing had stopped it.
+// pairing is started again, if the pairing had stopped it: the account's own, or
+// that of the account whose Signal account it was about to take over.
 func (m *Manager) PairingEnded(accountID string, state signal.PairState) {
+	m.pairingEnded(accountID, state)
+	if state.State != signal.StatePaired && state.Stopped != "" {
+		m.bringBack(state.Stopped)
+	}
+}
+
+func (m *Manager) pairingEnded(accountID string, state signal.PairState) {
 	end, err := m.begin(accountID)
 	if err != nil {
 		return

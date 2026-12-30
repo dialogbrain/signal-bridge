@@ -41,6 +41,8 @@ type guard struct {
 	linked *Creds
 	// old is the device the new one replaces and that is still to be unlinked.
 	old *Creds
+	// stopped is the account whose client was stopped, or was asked to stop.
+	stopped string
 	// tried: the write was begun. written: it is known to have succeeded.
 	tried, written bool
 	unlock         func()
@@ -103,6 +105,7 @@ func (g *guard) PutDevice(ctx context.Context, device *signalstore.DeviceData) (
 
 // stop stops the account's client, but does not wait for ever: the lock is held.
 func (g *guard) stop(ctx context.Context, accountID string) error {
+	g.stopped = accountID
 	stopped := make(chan error, 1)
 	go func() {
 		var err error

@@ -595,6 +595,23 @@ func TestEndedIsCalledOnce(t *testing.T) {
 	})
 }
 
+// Its client is to be started again.
+func TestFailedTakeOverNamesTheStoppedAccount(t *testing.T) {
+	r := newRig(t)
+	old := device(t, uuid.New(), 2, "old")
+	r.linked(t, "b", old)
+	r.control = func(string) (bool, bool) { return false, true }
+	r.failOn(t, "INSERT OR UPDATE", "signalmeow_device", "")
+	ended := make(chan PairState, 10)
+	r.onEnded = func(_ string, state PairState) { ended <- state }
+	r.pair(t, "a", device(t, old.ACI, 3, "new"))
+	s := waitFor(t, ended, "the end of the pairing")
+	r.wantState(t, s, StateFailed, CodeLinkFailed)
+	if s.Stopped != "b" {
+		t.Errorf("stopped = %q, want b", s.Stopped)
+	}
+}
+
 func TestPairStateJSON(t *testing.T) {
 	r := newRig(t)
 	pending, err := json.Marshal(r.start(t, "a"))

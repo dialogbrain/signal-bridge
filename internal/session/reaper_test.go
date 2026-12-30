@@ -172,19 +172,11 @@ func TestReaperBringsBackAnAccountThatExists(t *testing.T) {
 	}
 }
 
-// A pairing of another account has stopped the client, to take its Signal
-// account over, and has failed: its hook names only the other account.
-func TestReaperBringsBackAfterAFailedTakeOver(t *testing.T) {
+func TestReaperLeavesADisconnectedAccountAlone(t *testing.T) {
 	r := newRig(t)
-	r.linked(t, "a")
 	r.linked(t, "disconnected")
 	r.connect(t, "disconnected")
 	must(t, r.Disconnect("disconnected"))
-	r.connect(t, "a")
-	must(t, r.Stop("a"))
-	r.PairingEnded("other", signal.PairState{State: signal.StateFailed})
-	r.reapOnce(t)
-	r.next(t, "a")
 	r.takeCalls()
 	r.reapOnce(t)
 	r.idle(t, "disconnected")

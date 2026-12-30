@@ -304,14 +304,16 @@ func TestConnectionIsNotCutBeforeStop(t *testing.T) {
 	r := newRig(t)
 	r.linked(t, "a")
 	r.connect(t, "a")
+	var cut error
 	r.set(func(h *hooks) {
 		h.stop = func(c *fakeClient) error {
 			time.Sleep(20 * time.Millisecond)
-			return c.life.Err()
+			cut = c.life.Err()
+			return nil
 		}
 	})
 	must(t, r.Stop("a"))
-	if len(r.pauses) != 0 {
+	if cut != nil {
 		t.Error("the connection was cut before the client had stopped")
 	}
 }
@@ -379,6 +381,22 @@ func TestNoClientWhileAPairingReplacesTheKeys(t *testing.T) {
 	if c := r.next(t, "a"); c.password != "new" {
 		t.Errorf("connected with the keys %q, want the new ones", c.password)
 	}
+	r.noneConnected(t)
+}
+
+// A pairing of another account has stopped the client, to take its Signal
+// account over, and has failed.
+func TestFailedTakeOverBringsTheClientBack(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.connect(t, "a")
+	must(t, r.Stop("a"))
+	r.PairingEnded("other", signal.PairState{State: signal.StateFailed, Stopped: "a"})
+	r.next(t, "a")
+
+	must(t, r.Disconnect("a"))
+	r.PairingEnded("other", signal.PairState{State: signal.StateFailed, Stopped: "a"})
+	r.idle(t, "a")
 	r.noneConnected(t)
 }
 
