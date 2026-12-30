@@ -1,0 +1,85 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+)
+
+// TestDB gives a test a migrated database of its own, dropped when it ends.
+// TEST_DATABASE_URL (a postgres:// address whose role may create databases and
+// roles) names the server.
+func TestDB(t *testing.T) *DB {
+	t.Helper()
+	ctx := context.Background()
+	d, err := Open(ctx, testDatabase(t))
+	if err != nil {
+		t.Fatalf("open the test database: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatalf("migrate the test database: %v", err)
+	}
+	return d
+}
+
+// testDatabase creates an empty database and returns its address.
+func testDatabase(t *testing.T) string {
+	t.Helper()
+	base := os.Getenv("TEST_DATABASE_URL")
+	if base == "" {
+		t.Fatal("TEST_DATABASE_URL is not set: these tests need a Postgres server")
+	}
+	u, err := url.Parse(base)
+	if err != nil || !strings.HasPrefix(u.Scheme, "postgres") {
+		t.Fatal("TEST_DATABASE_URL must be a postgres:// address")
+	}
+	name := testName("bridge_test_")
+	testExec(t, base, `CREATE DATABASE `+name)
+	t.Cleanup(func() { testExec(t, base, `DROP DATABASE `+name+` WITH (FORCE)`) })
+	u.Path = "/" + name
+	return u.String()
+}
+
+// testRole creates a role that owns the bridge's schema in the database at dsn
+// and has no other right of creation there, and returns that role's address.
+func testRole(t *testing.T, dsn string) string {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, password := testName("bridge_role_"), testName("")
+	testExec(t, dsn, `CREATE ROLE `+name+` LOGIN PASSWORD '`+password+`'`)
+	t.Cleanup(func() {
+		testExec(t, dsn, `DROP OWNED BY `+name+` CASCADE`)
+		testExec(t, dsn, `DROP ROLE `+name)
+	})
+	testExec(t, dsn, `CREATE SCHEMA `+Schema+` AUTHORIZATION `+name)
+	u.User = url.UserPassword(name, password)
+	return u.String()
+}
+
+func testName(prefix string) string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
+
+// testExec runs one statement on a connection of its own.
+func testExec(t *testing.T, dsn, statement string) {
+	t.Helper()
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(context.Background(), statement); err != nil {
+		t.Errorf("%s: %v", strings.Fields(statement)[0], err)
+	}
+}

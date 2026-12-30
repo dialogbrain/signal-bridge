@@ -1,0 +1,89 @@
+-- The bridge's own tables. Run on every migration, so every statement is
+-- idempotent. The search_path is the bridge's schema.
+
+-- One Signal account (aci) belongs to one account of the control server.
+CREATE TABLE IF NOT EXISTS bindings (
+    account_id    TEXT PRIMARY KEY,
+    aci           UUID NOT NULL UNIQUE,
+    device_id     INT NOT NULL,
+    paired_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ready_at      TIMESTAMPTZ,
+    confirmed_at  TIMESTAMPTZ,
+    logged_out_at TIMESTAMPTZ
+);
+
+-- Events waiting to be delivered. A delivered row loses its payload and stays
+-- for its dedup key. A stored payload never contains an account id: rows move
+-- between accounts, and the id is added from the row when it is sent.
+CREATE TABLE IF NOT EXISTS outbox (
+    id         BIGSERIAL PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    dedup_key  TEXT NOT NULL,
+    payload    JSONB,
+    attempts   INT NOT NULL DEFAULT 0,
+    next_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_error TEXT,
+    parked_at  TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (account_id, dedup_key)
+);
+
+CREATE TABLE IF NOT EXISTS suspended (
+    account_id   TEXT PRIMARY KEY,
+    reason       TEXT NOT NULL DEFAULT '',
+    suspended_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- History received from the phone, pulled in pages. A batch is 'writing' until
+-- its last page is stored, then 'ready', 'importing' and 'done'.
+CREATE TABLE IF NOT EXISTS history_batches (
+    batch_id     BIGSERIAL PRIMARY KEY,
+    account_id   TEXT NOT NULL,
+    sync_type    TEXT NOT NULL,
+    total        INT NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'writing',
+    ack_through  BIGINT NOT NULL DEFAULT 0,
+    last_error   TEXT,
+    received_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    announced_at TIMESTAMPTZ,
+    done_at      TIMESTAMPTZ,
+    device_phone TEXT
+);
+CREATE INDEX IF NOT EXISTS history_batches_open_idx
+    ON history_batches (account_id) WHERE status IN ('ready', 'importing');
+
+-- A stored payload never contains an account id (see outbox).
+CREATE TABLE IF NOT EXISTS history_events (
+    id       BIGSERIAL PRIMARY KEY,
+    batch_id BIGINT NOT NULL REFERENCES history_batches (batch_id) ON DELETE CASCADE,
+    payload  JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_events_batch_idx ON history_events (batch_id, id);
+
+-- What became of each message we sent; ts is its time in Unix milliseconds.
+CREATE TABLE IF NOT EXISTS sends (
+    account_id TEXT NOT NULL,
+    chat       TEXT NOT NULL,
+    ts         BIGINT NOT NULL,
+    state      TEXT NOT NULL,
+    delivered  INT NOT NULL DEFAULT 0,
+    missed     INT NOT NULL DEFAULT 0,
+    error      TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, chat, ts)
+);
+
+-- What a message sent to a chat has to carry.
+CREATE TABLE IF NOT EXISTS chats (
+    account_id     TEXT NOT NULL,
+    chat           TEXT NOT NULL,
+    revision       INT NOT NULL DEFAULT 0,
+    expire_timer   INT NOT NULL DEFAULT 0,
+    expire_version INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, chat)
+);
+
+-- The library's version table. Created here because the library looks for it by
+-- name in every schema: beside another installation's table it would take ours
+-- for present and fail on it.
+CREATE TABLE IF NOT EXISTS signalmeow_version (version INTEGER, compat INTEGER);

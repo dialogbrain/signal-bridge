@@ -1,0 +1,87 @@
+// Package store keeps everything the bridge remembers, in one Postgres schema.
+package store
+
+import (
+	"context"
+	_ "embed"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/util/dbutil"
+)
+
+// Schema is the only Postgres schema the bridge reads or writes.
+const Schema = "signal_bridge"
+
+//go:embed schema.sql
+var schemaSQL string
+
+// DB is the bridge's tables and the Signal library's, on one connection pool.
+type DB struct {
+	db     *dbutil.Database
+	signal *signalstore.Container
+}
+
+// Open connects to Postgres. Every connection looks only into Schema, whatever
+// search_path the DSN or the role names. Open creates nothing: see Migrate.
+func Open(ctx context.Context, dsn string) (*DB, error) {
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parse database address: %w", err)
+	}
+	cfg.RuntimeParams["search_path"] = Schema
+	sqlDB := stdlib.OpenDB(*cfg)
+	if err := sqlDB.PingContext(ctx); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	db, err := dbutil.NewWithDB(sqlDB, "pgx")
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
+	return &DB{db: db, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
+}
+
+// Close closes the connection pool.
+func (d *DB) Close() error {
+	return d.db.Close()
+}
+
+// Signal is the library's store of device keys and sessions.
+func (d *DB) Signal() *signalstore.Container {
+	return d.signal
+}
+
+// Txn runs fn in one transaction. Everything called with the context fn gets,
+// on our tables or the library's, is part of it. A Txn inside a Txn joins it.
+func (d *DB) Txn(ctx context.Context, fn func(ctx context.Context) error) error {
+	return d.db.DoTxn(ctx, nil, fn)
+}
+
+// Migrate creates or updates the bridge's tables and the library's. It may be
+// run any number of times. A role without the right to create schemas can run
+// it when Schema already exists.
+func (d *DB) Migrate(ctx context.Context) error {
+	var exists bool
+	err := d.db.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)`, Schema).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("look for the schema: %w", err)
+	}
+	// Postgres asks for CREATE on the database even for IF NOT EXISTS.
+	if !exists {
+		if _, err := d.db.Exec(ctx, `CREATE SCHEMA IF NOT EXISTS `+Schema); err != nil {
+			return fmt.Errorf("create the schema: %w", err)
+		}
+	}
+	if _, err := d.db.Exec(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("create the tables: %w", err)
+	}
+	if err := d.signal.Upgrade(ctx); err != nil {
+		return fmt.Errorf("upgrade the Signal tables: %w", err)
+	}
+	return nil
+}
