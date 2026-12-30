@@ -38,13 +38,18 @@ role needs rights on that schema only, provided the schema already exists.
 All but the last two are required.
 
 Give the process 70 seconds to stop after `SIGTERM` (`--stop-timeout`,
-`stop_grace_period`, `terminationGracePeriodSeconds`). It needs them to end the
-connections to Signal in order.
+`stop_grace_period`, `terminationGracePeriodSeconds`): up to 65 to finish what it
+does for the accounts and end the connections to Signal in order, 1 for requests
+that still run, 1 to give the database's lock free and 2 to close the database.
+Usually it takes a few seconds.
 
-Never run two instances on one database: two connections with the same keys break
-the encryption of the account for good.
+Only one process at a time works on a database, because two connections with the
+same keys break the encryption of an account for good. Another one that is
+started answers `/live` and waits until the first has ended, so a deployment may
+start the new one before it stops the old. A process that loses its connection to
+that lock stops, and exits with a status that is not 0: let it be started again.
 
-The bridge opens up to 70 connections to Postgres.
+The bridge opens up to 71 connections to Postgres.
 
 ## Test
 

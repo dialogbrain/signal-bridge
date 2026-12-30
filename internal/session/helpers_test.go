@@ -207,6 +207,7 @@ func (r *rig) manager() *Manager {
 		},
 		Now: r.now, After: r.after, Log: zerolog.New(r.logs),
 	})
+	m.started = true // without a RestoreAll
 	r.t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), patience)
 		defer cancel()

@@ -27,13 +27,16 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
-// How long a stop takes at most. The README names the sum.
+// How long a stop takes at most, with store.CloseWithin and store.ReleaseWithin.
+// The README names the sum.
 const (
-	// requestsWithin: a request that takes longer goes on while the accounts stop.
-	requestsWithin = 4 * time.Second
 	// accountsWithin is enough for a logout that has begun, which takes a minute.
 	accountsWithin = 65 * time.Second
+	// requestsWithin is for the requests that are left when the accounts have stopped.
+	requestsWithin = time.Second
 )
+
+var errLockLost = errors.New("the process lock is lost, another process may be working on the database")
 
 type config struct {
 	DatabaseURL string
@@ -78,21 +81,6 @@ func routes() http.Handler {
 	return mux
 }
 
-// serve answers on ln until ctx ends, then lets the running requests finish.
-func serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	failed := make(chan error, 1)
-	go func() { failed <- server.Serve(ln) }()
-	select {
-	case err := <-failed:
-		return err
-	case <-ctx.Done():
-	}
-	stopping, cancel := context.WithTimeout(context.Background(), requestsWithin)
-	defer cancel()
-	return server.Shutdown(stopping)
-}
-
 // bridge is everything that works in the background.
 type bridge struct {
 	pairer  *signal.Pairer
@@ -103,7 +91,7 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 	b := &bridge{}
 	server := control.New(cfg.ControlURL, cfg.ControlToken)
 	sender := deliver.New(db, server, cfg.EventsURL, cfg.EventsSecret, log)
-	intake := deliver.NewIntake(db, sender.Wake, func(accountID string) { b.manager.Reconnect(accountID) }, log)
+	intake := deliver.NewIntake(db, sender.Wake, log)
 	b.manager = session.New(session.Deps{
 		DB:              db,
 		Sender:          sender,
@@ -121,7 +109,8 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 }
 
 // refuseData stands in until events are converted and stored: it confirms none
-// that carries data, so Signal keeps them all.
+// that carries data, so Signal keeps them all. Each of them ends its client, which
+// is connected again after ever longer pauses.
 func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 	switch e.(type) {
 	case *events.QueueEmpty, *events.PrimaryDeviceSeen:
@@ -130,9 +119,10 @@ func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 	return false
 }
 
-// run works until ctx ends, and then stops everything in order.
-func run(ctx context.Context, cfg config, log zerolog.Logger) error {
-	db, err := store.Open(ctx, cfg.DatabaseURL)
+// run works until asked ends, and then stops everything in order. It also ends, with
+// an error, when it can no longer be sure to be the only process on the database.
+func run(asked context.Context, cfg config, log zerolog.Logger) error {
+	db, err := store.Open(asked, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
@@ -143,27 +133,73 @@ func run(ctx context.Context, cfg config, log zerolog.Logger) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
+	ctx, end := context.WithCancelCause(asked)
+	defer end(nil)
+	server := &http.Server{Handler: routes(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
-	background, stop := context.WithCancel(ctx)
-	defer stop()
+	var lock *store.ProcessLock // set when working has ended
 	var working sync.WaitGroup
-	working.Go(func() {
-		if err := b.manager.RestoreAll(background); err != nil && background.Err() == nil {
-			log.Error().Err(logid.Error(err)).Msg("Not all accounts are restored")
-		}
-	})
-	working.Go(func() { b.manager.RunReaper(background) })
+	working.Go(func() { lock = b.work(ctx, end, db, log) })
 
-	served := serve(ctx, ln, routes())
-	stop()
+	<-ctx.Done()
+	failed := context.Cause(ctx)
+	if failed == context.Cause(asked) {
+		failed = nil
+	}
 	log.Info().Msg("Stopping")
+	_ = ln.Close()
 	stopping, cancel := context.WithTimeout(context.Background(), accountsWithin)
 	defer cancel()
 	if err := b.manager.Shutdown(stopping); err != nil {
-		return errors.Join(served, err) // what still runs ends with the process
+		// What still runs ends with the process, and the lock only then.
+		return errors.Join(failed, err)
 	}
 	working.Wait()
-	return served
+	endRequests(server, requestsWithin)
+	if lock != nil {
+		lock.Release()
+	}
+	return failed
+}
+
+// work waits until this is the only process on the database, and then takes care
+// of the accounts until ctx ends. It returns the lock, nil if it never had it.
+func (b *bridge) work(ctx context.Context, end context.CancelCauseFunc, db *store.DB, log zerolog.Logger) *store.ProcessLock {
+	lock, err := db.LockProcess(ctx, func(err error) {
+		if err != nil {
+			log.Warn().Err(logid.Error(err)).Msg("The process lock cannot be asked for, trying on")
+			return
+		}
+		log.Info().Msg("Another process works on the database, waiting until it has ended")
+	})
+	if err != nil {
+		return nil // ctx has ended
+	}
+	log.Info().Msg("Started")
+	var working sync.WaitGroup
+	defer working.Wait()
+	working.Go(func() {
+		if err := b.manager.RestoreAll(ctx); err != nil && ctx.Err() == nil {
+			log.Error().Err(logid.Error(err)).Msg("Not all accounts are restored")
+		}
+	})
+	working.Go(func() { b.manager.RunReaper(ctx) })
+	select {
+	case <-lock.Lost():
+		end(errLockLost)
+	case <-ctx.Done():
+	}
+	return lock
+}
+
+// endRequests lets the running requests finish, and then cuts them.
+func endRequests(server *http.Server, within time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	if server.Shutdown(ctx) != nil {
+		_ = server.Close()
+	}
 }
 
 func main() {

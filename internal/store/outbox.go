@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,8 +104,7 @@ func (d *DB) Append(ctx context.Context, e Event) (int64, error) {
 // appendLockKey is the key of the account's advisory lock in Append. The prefix
 // keeps it apart from the keys of LockACI, which hashes 16 bare bytes.
 func appendLockKey(accountID string) int64 {
-	sum := sha256.Sum256([]byte("outbox append:" + accountID))
-	return int64(binary.BigEndian.Uint64(sum[:8]))
+	return lockKey("outbox append:" + accountID)
 }
 
 // refusesTheRow says whether Postgres failed because of the values it was given:

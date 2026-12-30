@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,5 +150,95 @@ func TestCloseWaitsForAStatementThatWasCut(t *testing.T) {
 	<-ended
 	if n := groups(t, d); n != 1 {
 		t.Errorf("%d rows, want 1: the statement had been sent", n)
+	}
+}
+
+// reported makes k count its failures, and returns how many there were.
+func reported(k *DeviceKeys) func() int {
+	var n atomic.Int32
+	k.OnFailure = func(error) { n.Add(1) }
+	return func() int { return int(n.Load()) }
+}
+
+func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
+	const fail = `CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'made to fail'; END $$`
+	storeKey := func(ctx context.Context, k *DeviceKeys) error {
+		return k.Device.GroupStore.StoreMasterKey(ctx, testGroup, "key")
+	}
+	for name, c := range map[string]struct {
+		breaks func(t *testing.T, d *DB)
+		use    func(ctx context.Context, k *DeviceKeys) error
+	}{
+		"statement": {func(t *testing.T, d *DB) {
+			TestExec(t, d, fail)
+			TestExec(t, d, `CREATE TRIGGER fail BEFORE INSERT ON signalmeow_groups FOR EACH ROW EXECUTE FUNCTION fail()`)
+		}, storeKey},
+		"commit": {func(t *testing.T, d *DB) {
+			TestExec(t, d, fail)
+			TestExec(t, d, `CREATE CONSTRAINT TRIGGER fail AFTER INSERT ON signalmeow_groups
+				DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail()`)
+		}, func(ctx context.Context, k *DeviceKeys) error {
+			return k.Device.DoDecryptionTxn(ctx, func(ctx context.Context) error {
+				if err := storeKey(ctx, k); err != nil {
+					panic(err) // too early
+				}
+				return nil
+			})
+		}},
+		"query": {func(t *testing.T, d *DB) {
+			TestExec(t, d, `ALTER TABLE signalmeow_event_buffer RENAME TO gone`)
+		}, func(ctx context.Context, k *DeviceKeys) error {
+			_, err := k.Device.EventBuffer.GetBufferedEvent(ctx, [32]byte{})
+			return err
+		}},
+		"connection": {func(_ *testing.T, d *DB) { d.clients.Close() }, storeKey},
+		"begin": {func(_ *testing.T, d *DB) { d.clients.Close() }, func(ctx context.Context, k *DeviceKeys) error {
+			return k.Device.DoDecryptionTxn(ctx, func(context.Context) error { return nil })
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := TestDB(t)
+			k := openTestDevice(t, d)
+			defer k.Close()
+			failures := reported(k)
+			c.breaks(t, d)
+			if err := c.use(context.Background(), k); err == nil {
+				t.Fatal("no error")
+			}
+			if failures() == 0 {
+				t.Error("not reported by the time the error was returned")
+			}
+		})
+	}
+}
+
+// What is about the values, or about the caller, is not the database's failure:
+// it would be the same on every other try.
+func TestWhatIsNoFailure(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	k := openTestDevice(t, d)
+	defer k.Close()
+	failures := reported(k)
+
+	stranger, err := libsignalgo.NewACIServiceID(uuid.New()).Address(1)
+	must(t, err)
+	if session, err := k.Device.ACISessionStore.LoadSession(ctx, stranger); err != nil || session != nil {
+		t.Errorf("no rows: %v, %v", session, err)
+	}
+	pni := uuid.New()
+	must(t, k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), PNI: pni}))
+	if k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), PNI: pni}) == nil {
+		t.Error("no unique conflict")
+	}
+	if k.Device.RecipientStore.StoreRecipient(ctx, &types.Recipient{ACI: uuid.New(), ContactName: "a\x00"}) == nil {
+		t.Error("a text Postgres cannot store was stored")
+	}
+	ended, end := context.WithCancel(ctx)
+	end()
+	if k.Device.DoDecryptionTxn(ended, func(context.Context) error { return nil }) == nil {
+		t.Error("a transaction of an ended context")
+	}
+	if n := failures(); n != 0 {
+		t.Errorf("%d failures reported, want none", n)
 	}
 }

@@ -599,7 +599,7 @@ func TestEndedIsCalledOnce(t *testing.T) {
 func TestNoPairingBeforeTheCleaning(t *testing.T) {
 	r := newRig(t)
 	r.Pairer.cleaned = false
-	r.wantState(t, r.start(t, "a"), StateFailed, CodeCleaningUp)
+	r.wantState(t, r.start(t, "a"), StateFailed, CodeStarting)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if r.CleanIncomplete(ctx) == nil {

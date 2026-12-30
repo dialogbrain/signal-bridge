@@ -161,8 +161,7 @@ func (d *DB) LockACI(ctx context.Context, aci uuid.UUID) (unlock func(), err err
 	if err != nil {
 		return nil, fmt.Errorf("connect for a lock: %w", err)
 	}
-	sum := sha256.Sum256(aci[:])
-	key := int64(binary.BigEndian.Uint64(sum[:8]))
+	key := lockKey(string(aci[:]))
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
 		// The lock may have been taken just as the call failed.
 		discard(conn)
@@ -177,6 +176,12 @@ func (d *DB) LockACI(ctx context.Context, aci uuid.UUID) (unlock func(), err err
 		}
 		_ = conn.Close()
 	}), nil
+}
+
+// lockKey is the key of the advisory lock of this name.
+func lockKey(name string) int64 {
+	sum := sha256.Sum256([]byte(name))
+	return int64(binary.BigEndian.Uint64(sum[:8]))
 }
 
 // discard closes the connection instead of returning it to its pool, so that

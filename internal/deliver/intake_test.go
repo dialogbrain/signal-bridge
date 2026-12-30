@@ -16,14 +16,14 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
-// intakeRig is an Intake over a real database. woken and stuck get the account
-// of each call.
+// intakeRig is an Intake over a real database. woken gets the account of each
+// call.
 type intakeRig struct {
 	*Intake
-	db           *testOutbox
-	clock        *fakeClock
-	logs         *logBuffer
-	woken, stuck chan string
+	db    *testOutbox
+	clock *fakeClock
+	logs  *logBuffer
+	woken chan string
 }
 
 func newIntakeRig(t *testing.T) *intakeRig {
@@ -33,11 +33,9 @@ func newIntakeRig(t *testing.T) *intakeRig {
 		clock: newFakeClock(),
 		logs:  &logBuffer{},
 		woken: make(chan string, 10),
-		stuck: make(chan string, 10),
 	}
 	r.Intake = NewIntake(r.db,
 		func(accountID string) { r.woken <- accountID },
-		func(accountID string) { r.stuck <- accountID },
 		zerolog.New(r.logs))
 	r.Intake.clock = r.clock.clock()
 	return r
@@ -49,15 +47,6 @@ func (r *intakeRig) wantPending(t *testing.T, want int64) {
 	must(t, err)
 	if pending != want {
 		t.Errorf("%d rows, want %d", pending, want)
-	}
-}
-
-func (r *intakeRig) wantNotStuck(t *testing.T) {
-	t.Helper()
-	select {
-	case <-r.stuck:
-		t.Error("onStuck was called")
-	case <-time.After(20 * time.Millisecond):
 	}
 }
 
@@ -79,34 +68,17 @@ func TestAcceptBlocksUntilWritten(t *testing.T) {
 	if got := r.clock.recorded(); !slices.Equal(got, want) {
 		t.Errorf("pauses = %v, want %v", got, want)
 	}
-	r.wantNotStuck(t)
 }
 
-func TestAcceptGivesUpAndAsksToReconnect(t *testing.T) {
+func TestAcceptGivesUp(t *testing.T) {
 	r := newIntakeRig(t)
 	r.db.failures["Append"] = 1000
 	start := r.clock.now()
-	accepted := make(chan struct{})
-	calls := make(chan string, 10)
-	// Reconnecting waits for the handler that calls Accept to return.
-	r.onStuck = func(accountID string) {
-		<-accepted
-		calls <- accountID
-	}
 	waitFor(t, inBackground(func() {
 		if r.Accept(context.Background(), incoming) {
 			t.Error("Accept = true")
 		}
 	}), "Accept to give up")
-	close(accepted)
-	if got := waitFor(t, calls, "onStuck"); got != "a" {
-		t.Errorf("onStuck(%q)", got)
-	}
-	select {
-	case <-calls:
-		t.Error("onStuck was called twice")
-	case <-time.After(20 * time.Millisecond):
-	}
 	if waited := r.clock.now().Sub(start); waited != time.Minute {
 		t.Errorf("gave up after %v, want 1m", waited)
 	}
@@ -179,7 +151,7 @@ func TestAcceptStoresWhatCannotBeStored(t *testing.T) {
 			r := newRig(t)
 			r.confirmed(t, "a")
 			clock := newFakeClock()
-			in := NewIntake(r.db, r.Wake, func(string) { t.Error("onStuck was called") }, zerolog.New(r.logs))
+			in := NewIntake(r.db, r.Wake, zerolog.New(r.logs))
 			in.clock = clock.clock()
 			bad := store.Event{AccountID: "a", Kind: "message", DedupKey: c.key, Data: c.data}
 			next := incoming
@@ -282,7 +254,6 @@ func TestAcceptEndsWithItsContext(t *testing.T) {
 			t.Error("Accept = true")
 		}
 	}), "Accept to return")
-	r.wantNotStuck(t)
 }
 
 // An event without a dedup key is a mistake in our code. It is not lost for it.
@@ -311,11 +282,10 @@ func TestAcceptWithoutADedupKey(t *testing.T) {
 func TestRepeatAfterKill(t *testing.T) {
 	r := newRig(t)
 	r.confirmed(t, "a")
-	unused := func(string) { t.Error("onStuck was called") }
-	if !NewIntake(r.db, r.Wake, unused, zerolog.Nop()).Accept(context.Background(), incoming) {
+	if !NewIntake(r.db, r.Wake, zerolog.Nop()).Accept(context.Background(), incoming) {
 		t.Fatal("Accept = false")
 	}
-	in := NewIntake(r.db, r.Wake, unused, zerolog.Nop())
+	in := NewIntake(r.db, r.Wake, zerolog.Nop())
 	r.Start("a")
 	for range 2 { // before or after the delivery, and certainly after it
 		if !in.Accept(context.Background(), incoming) {

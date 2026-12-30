@@ -36,6 +36,12 @@ func TestLibraryLog(t *testing.T) {
 			},
 			`{"level":"info","error":"(a number) and +100000","message":"Called (a number) at 1735689600000"}`,
 		},
+		"hex": {
+			func(log zerolog.Logger) {
+				log.Error().Err(errors.New("hash 0123456789abcdef0123456789ABCDEF, code 0123456789abcdef0123456789abcde")).Msg("Failed")
+			},
+			`{"level":"error","error":"hash ABCDEF, code 0123456789abcdef0123456789abcde","message":"Failed"}`,
+		},
 		"address": {
 			func(log zerolog.Logger) {
 				log.Error().Err(errors.New(`Get "https://` + testUUID + `.2:***@example.org/v1/": refused`)).Msg("Failed")

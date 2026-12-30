@@ -652,6 +652,10 @@ func TestClientThatFailedIsReplaced(t *testing.T) {
 		"failed":         {func(c *fakeClient) { c.statuses <- signal.Status{Event: signal.Failed, Err: errNoAnswer} }, CodeNetwork},
 		"fatally failed": {func(c *fakeClient) { c.statuses <- signal.Status{Event: signal.FatallyFailed, Err: errNoAnswer} }, CodeProtocol},
 		"ended":          {func(c *fakeClient) { close(c.statuses) }, CodeNetwork},
+		"not stored": {func(c *fakeClient) {
+			c.statuses <- signal.Status{Event: signal.NotStored, Err: errNoAnswer}
+			close(c.statuses)
+		}, CodeStorage},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
@@ -660,8 +664,33 @@ func TestClientThatFailedIsReplaced(t *testing.T) {
 			c.fail(old)
 			r.next(t, "a")
 			r.wantCode(t, "a", true, c.code)
+			time.Sleep(20 * time.Millisecond)
+			r.noneConnected(t) // one new client, not two
+			if len(r.pauses) != 1 {
+				t.Errorf("pauses = %v, want one", r.pauses)
+			}
 		})
 	}
+}
+
+// Another process may still use the keys, and unfinished pairings are not removed.
+func TestNothingBeforeRestoreAll(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.Manager.started = false
+	wantErr(t, r.Connect("a"), ErrStarting)
+	wantErr(t, r.Logout("a"), ErrStarting)
+	r.PairingEnded("a", signal.PairState{State: signal.StatePaired})
+	r.set(func(h *hooks) {
+		h.clean = func() error {
+			wantErr(t, r.Connect("a"), ErrStarting)
+			return errNoAnswer
+		}
+	})
+	r.noneConnected(t)
+	must(t, r.RestoreAll(context.Background()))
+	r.next(t, "a")
+	must(t, r.Connect("a"))
 }
 
 func TestReconnect(t *testing.T) {

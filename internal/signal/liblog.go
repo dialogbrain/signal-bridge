@@ -24,6 +24,7 @@ var hidden = []struct {
 }{
 	{regexp.MustCompile(`//[^/@\s]*@`), func(string) string { return "//" }},      // who signs in at an address
 	{regexp.MustCompile(`[A-Za-z0-9+/]{43}=`), logid.Short},                       // a group id, or a key
+	{regexp.MustCompile(`[0-9A-Fa-f]{32,}`), logid.Short},                         // a hash, or an id without dashes
 	{regexp.MustCompile(`\+\d{7,}`), func(string) string { return "(a number)" }}, // a phone number
 }
 

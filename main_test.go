@@ -3,14 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
@@ -75,72 +78,187 @@ func TestRefuseData(t *testing.T) {
 	}
 }
 
-// Everything is wired: it starts on an empty database, answers, and
-// stops.
-func TestRun(t *testing.T) {
-	_, address := store.TestDBAddress(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	logs, lines := io.Pipe()
-	done := make(chan error, 1)
+// instance is one process of the bridge, on a database that may be shared.
+type instance struct {
+	stop    context.CancelFunc
+	done    chan error
+	address string
+	mu      sync.Mutex
+	log     strings.Builder
+}
+
+func (i *instance) Write(p []byte) (int, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.log.Write(p)
+}
+
+func start(t *testing.T, database string) *instance {
+	t.Helper()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	stop := func() { cancel(errors.New("terminated")) } // as signal.NotifyContext does
+	i := &instance{stop: stop, done: make(chan error, 1)}
 	go func() {
-		done <- run(ctx, config{
-			DatabaseURL: address, Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
-		}, zerolog.New(lines))
-		lines.Close()
+		i.done <- run(ctx, config{
+			DatabaseURL: database, Listen: "127.0.0.1:0", EventsURL: "http://127.0.0.1:1", ControlURL: "http://127.0.0.1:1",
+		}, zerolog.New(i))
 	}()
-	var line struct{ Address string }
-	decoder := json.NewDecoder(logs)
-	if err := decoder.Decode(&line); err != nil || line.Address == "" {
-		t.Fatalf("first line of the log: %+v, %v, want the address", line, err)
-	}
-	go func() { _, _ = io.Copy(io.Discard, logs) }()
-	resp, err := http.Get("http://" + line.Address + "/live")
-	if err != nil {
+	t.Cleanup(stop)
+	line := i.waitLog(t, "Listening")
+	var fields struct{ Address string }
+	if err := json.Unmarshal([]byte(line), &fields); err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("GET /live = %d", resp.StatusCode)
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("run = %v, want nil", err)
+	i.address = fields.Address
+	return i
+}
+
+func waitUntil(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !is(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited in vain until %s", what)
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("run did not stop")
 	}
 }
 
-func TestServeAnswersLiveAndStops(t *testing.T) {
+// waitLog waits for a line of the log and returns it.
+func (i *instance) waitLog(t *testing.T, message string) (line string) {
+	t.Helper()
+	waitUntil(t, "the log says "+message, func() bool {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		for l := range strings.Lines(i.log.String()) {
+			if strings.Contains(l, message) {
+				line = l
+				return true
+			}
+		}
+		return false
+	})
+	return line
+}
+
+func (i *instance) wantLive(t *testing.T) {
+	t.Helper()
+	resp, err := http.Get("http://" + i.address + "/live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Errorf("GET /live = %d %q", resp.StatusCode, body)
+	}
+}
+
+func (i *instance) wait(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-i.done:
+		return err
+	case <-time.After(20 * time.Second):
+		t.Fatal("the process did not end")
+		return nil
+	}
+}
+
+func TestRunStopsWhenAsked(t *testing.T) {
+	_, database := store.TestDBAddress(t)
+	i := start(t, database)
+	i.waitLog(t, "Started")
+	i.wantLive(t)
+	i.stop()
+	if err := i.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+}
+
+// The account has no keys: an instance that takes care of it finds it logged
+// out, without asking Signal.
+func TestSecondInstanceWaitsForTheFirst(t *testing.T) {
+	db, database := store.TestDBAddress(t)
+	first := start(t, database)
+	first.waitLog(t, "Started")
+	ctx := context.Background()
+	if err := errors.Join(
+		db.Bind(ctx, store.Binding{AccountID: "a", ACI: uuid.New(), DeviceID: 2}), db.MarkReady(ctx, "a"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	touched := func() bool {
+		b, err := db.ByAccount(ctx, "a")
+		return err == nil && b.LoggedOutAt != nil
+	}
+	second := start(t, database)
+	second.waitLog(t, "Another process")
+	second.wantLive(t)
+	time.Sleep(50 * time.Millisecond)
+	if touched() {
+		t.Fatal("the second has not waited")
+	}
+	first.stop()
+	if err := first.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+	waitUntil(t, "the second takes care of the account", touched)
+	second.stop()
+	if err := second.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+}
+
+func TestWaitingInstanceStopsWhenAsked(t *testing.T) {
+	_, database := store.TestDBAddress(t)
+	start(t, database).waitLog(t, "Started")
+	second := start(t, database)
+	second.waitLog(t, "Another process")
+	second.stop()
+	if err := second.wait(t); err != nil {
+		t.Errorf("run = %v, want nil", err)
+	}
+}
+
+func TestInstanceEndsWithItsLock(t *testing.T) {
+	db, database := store.TestDBAddress(t)
+	i := start(t, database)
+	i.waitLog(t, "Started")
+	store.TestExec(t, db, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
+	if err := i.wait(t); !errors.Is(err, errLockLost) {
+		t.Errorf("run = %v, want errLockLost", err)
+	}
+}
+
+// A request that never ends is cut, and is no reason to call the stop a failure.
+func TestSlowRequestDoesNotHoldUpTheEnd(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ln, routes()) }()
-
-	resp, err := http.Get("http://" + ln.Addr().String() + "/live")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != `{"ok":true}` {
-		t.Errorf("GET /live = %d %q", resp.StatusCode, body)
-	}
-
-	cancel()
+	asked := make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(asked)
+		<-r.Context().Done()
+	})}
+	go func() { _ = server.Serve(ln) }()
+	answered := make(chan struct{})
+	go func() {
+		_, _ = http.Get("http://" + ln.Addr().String())
+		close(answered)
+	}()
+	<-asked
+	endRequests(server, 10*time.Millisecond)
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Errorf("serve after cancel = %v, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not stop")
+	case <-answered:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the request goes on")
+	}
+}
+
+// The README names 70 seconds.
+func TestTimeToStop(t *testing.T) {
+	if sum := accountsWithin + requestsWithin + store.CloseWithin + store.ReleaseWithin; sum > 70*time.Second {
+		t.Errorf("a stop may take %v", sum)
 	}
 }
 

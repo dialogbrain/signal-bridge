@@ -56,6 +56,7 @@ var (
 	errNobodyReached   = errors.New("Signal has taken the message for nobody")
 	errSignInRefused   = errors.New("Signal refuses connections without a sign-in")
 	errOldGroup        = errors.New("Signal's server has an older revision of the group")
+	errEventRefused    = errors.New("an event was not stored")
 	errTransferRefused = errors.New("the phone has not sent the history")
 )
 
@@ -82,18 +83,29 @@ var (
 // library stores the session in one statement before it gives out the
 // ciphertext: cut before it nothing was sent, cut after it a message number is
 // left out, which the protocol allows.
+//
+// # How nothing Signal has sent gets lost
+//
+// The library confirms an event when its handler returns, and in some cases also
+// if that has refused it, or if the library itself could not store something and
+// has only logged it. So the first refused event, and every failure of the
+// database, ends the client's life in the same moment, before the library knows
+// of it: then it can confirm nothing any more, and gets no further event either.
+// The status is NotStored, and Signal sends everything that was not confirmed
+// again to the next client, in order.
 type libClient struct {
 	lib     *signalmeow.Client
 	keys    *store.DeviceKeys
+	aci     uuid.UUID // the library changes its Device when it likes
 	handler func(events.SignalEvent) bool
 	log     zerolog.Logger                       // for the library
 	after   func(time.Duration) <-chan time.Time // replaced by tests
 
-	// life is the context of everything the library does. Once cut is closed it has
-	// ended, and so have all that were made from it.
+	// life is the context of everything the library does. When end has returned, all
+	// contexts made from it have ended too, whoever was the first to call it.
 	life context.Context
 	end  context.CancelFunc
-	cut  chan struct{}
+	lost chan error // why life was ended by giveUp
 
 	handling  sync.Mutex // one event at a time
 	loggedOut chan error // the library has found out that the link is gone
@@ -108,7 +120,7 @@ type libClient struct {
 	calls    sync.WaitGroup // all running calls of the methods
 	sends    sync.WaitGroup // those of them that send a message
 
-	stopped chan struct{}
+	stopAsked, stopped chan struct{}
 }
 
 // NewFactory returns the Factory of the clients that talk to Signal.
@@ -127,10 +139,12 @@ func NewFactory(db *store.DB, log zerolog.Logger) Factory {
 
 func newLibClient(keys *store.DeviceKeys, handler func(events.SignalEvent) bool, log zerolog.Logger) *libClient {
 	c := &libClient{
-		keys: keys, handler: handler, log: libraryLog(log), after: time.After,
-		cut: make(chan struct{}), stopped: make(chan struct{}), loggedOut: make(chan error, 1),
+		keys: keys, aci: keys.Device.ACI, handler: handler, log: libraryLog(log), after: time.After,
+		lost: make(chan error, 1), loggedOut: make(chan error, 1),
+		stopAsked: make(chan struct{}), stopped: make(chan struct{}),
 	}
 	c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
+	keys.OnFailure = c.giveUp
 	c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
 	c.lib.SyncContactsOnConnect = true
 	return c
@@ -144,7 +158,9 @@ func (c *libClient) Connect(ctx context.Context) (<-chan Status, error) {
 	raw, err := c.lib.StartReceiveLoops(c.life)
 	c.authed, c.unauthed, c.grpc = c.lib.AuthedWS, c.lib.UnauthedWS, c.lib.GRPC
 	if err != nil {
-		return nil, errors.Join(err, c.Stop())
+		for c.Stop() != nil { // nothing may run after an error
+		}
+		return nil, err
 	}
 	statuses := make(chan Status)
 	go c.follow(raw, statuses, syncStorage)
@@ -165,6 +181,7 @@ func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuse
 		refused *Status
 		settled <-chan time.Time
 	)
+	life := c.life.Done()
 	last := func(s Status) {
 		waiting, ended, refused, settled = append(waiting, s), true, nil, nil
 	}
@@ -175,12 +192,23 @@ func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuse
 			next, first = statuses, waiting[0]
 		}
 		select {
-		case <-c.life.Done():
+		case <-c.stopAsked:
 			return
+		case <-life:
+			life, raw = nil, nil
+			select {
+			case err := <-c.lost:
+				if !ended {
+					last(Status{Event: NotStored, Err: err})
+				}
+			default:
+				return
+			}
 		case next <- first:
 			waiting = waiting[1:]
 		case s, open := <-raw:
 			switch {
+			case c.life.Err() != nil: // it only tells of the end
 			case !open:
 				raw = nil
 				if refused != nil {
@@ -234,6 +262,16 @@ func statusOf(s signalmeow.SignalConnectionStatus) Status {
 	return Status{Event: event, Err: s.Err}
 }
 
+// giveUp ends the client's life because something could not be stored. When it has
+// returned, the library can confirm nothing any more.
+func (c *libClient) giveUp(err error) {
+	select {
+	case c.lost <- err:
+	default:
+	}
+	c.end()
+}
+
 // handle takes the library's events, which come from several goroutines.
 func (c *libClient) handle(e events.SignalEvent) bool {
 	if e, ok := e.(*events.LoggedOut); ok {
@@ -243,26 +281,20 @@ func (c *libClient) handle(e events.SignalEvent) bool {
 		}
 		return true
 	}
-	stored := c.handleOne(e)
-	if !stored && c.ownMessage(e) {
-		// The library confirms a message the user has sent from another device whatever
-		// the handler says. It cannot once its context has ended, so it does not get the
-		// answer before. Whoever refuses an event has the client replaced, and Signal
-		// sends the message again to the next one.
-		<-c.cut
-	}
-	return stored
-}
-
-func (c *libClient) handleOne(e events.SignalEvent) bool {
 	c.handling.Lock()
 	defer c.handling.Unlock()
-	return c.life.Err() == nil && c.handler(e)
-}
-
-func (c *libClient) ownMessage(e events.SignalEvent) bool {
-	chat, ok := e.(*events.ChatEvent)
-	return ok && chat.Info.Sender == c.keys.Device.ACI
+	if c.life.Err() == nil && c.handler(e) {
+		return true
+	}
+	select {
+	case <-c.stopAsked:
+		// Events are refused from here on. That does not cut the sends a stop still
+		// lets finish: it ends the client's life right after them.
+		<-c.life.Done()
+	default:
+	}
+	c.giveUp(errEventRefused)
+	return false
 }
 
 func (c *libClient) Stop() error {
@@ -271,6 +303,7 @@ func (c *libClient) Stop() error {
 	c.stopping = true
 	c.mu.Unlock()
 	if first {
+		close(c.stopAsked)
 		go c.shutDown()
 	}
 	select {
@@ -285,7 +318,6 @@ func (c *libClient) Stop() error {
 func (c *libClient) shutDown() {
 	c.wait(&c.sends, sendGrace)
 	c.end()
-	close(c.cut)
 	var closing sync.WaitGroup
 	closing.Go(func() { _ = c.authed.Close() })
 	closing.Go(func() { _ = c.unauthed.Close() })
@@ -311,11 +343,11 @@ func (c *libClient) wait(running *sync.WaitGroup, atMost time.Duration) {
 	}
 }
 
-// begin counts a call, unless the client is stopping.
+// begin counts a call, unless the client is stopping or has ended by itself.
 func (c *libClient) begin(groups ...*sync.WaitGroup) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stopping {
+	if c.stopping || c.life.Err() != nil {
 		return false
 	}
 	for _, g := range groups {
@@ -375,7 +407,7 @@ func (c *libClient) Send(ctx context.Context, chat string, content *signalpb.Con
 		if to.Group != "" {
 			return groupOutcome(c.lib.SendGroupMessage(ctx, to.Group, content))
 		}
-		return privateOutcome(c.lib.SendMessage(ctx, to.User, content), to.User.UUID == c.keys.Device.ACI)
+		return privateOutcome(c.lib.SendMessage(ctx, to.User, content), to.User.UUID == c.aci)
 	}, &c.sends)
 }
 
@@ -520,7 +552,11 @@ func (c *libClient) WaitHistory(ctx context.Context) error {
 			err = transferError(archive.Error)
 		}
 		if err == nil {
-			err = c.lib.FetchAndProcessTransfer(ctx, archive)
+			// The library forgets the key before the import is committed.
+			key := c.keys.Device.EphemeralBackupKey
+			if err = c.lib.FetchAndProcessTransfer(ctx, archive); err != nil {
+				c.keys.Device.EphemeralBackupKey = key
+			}
 		}
 		if errors.Is(err, signalmeow.ErrNoEphemeralBackupKey) {
 			err = ErrNoHistory

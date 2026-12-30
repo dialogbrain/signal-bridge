@@ -313,6 +313,8 @@ func (m *Manager) watch(r *run, c *openClient) (steady bool, err error) {
 			return steady, errLoggedOut
 		case s.Event == signal.Failed:
 			return steady, failure{CodeNetwork, statusError(s)}
+		case s.Event == signal.NotStored:
+			return steady, failure{CodeStorage, statusError(s)}
 		default:
 			return steady, failure{CodeProtocol, statusError(s)}
 		}

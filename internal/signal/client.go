@@ -23,7 +23,7 @@ var (
 	ErrTooLarge = errors.New("the file is too large")
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
-	// ErrStopped: the client is stopping or has stopped. A send that was running may
+	// ErrStopped: the client is stopping, or has stopped or ended. A send that was running may
 	// have reached somebody.
 	ErrStopped = errors.New("the Signal client has stopped")
 	// ErrRateLimited is what every RateLimited is.
@@ -90,8 +90,9 @@ type Client interface {
 }
 
 // Factory makes the client of a device, not connected yet. handler gets every
-// event, one at a time; Signal may be told that an event arrived only when it
-// answers true.
+// event, one at a time, in Signal's order. Signal is told that an event arrived
+// only when it answers true. When it answers false the client ends, with the
+// status NotStored: so it answers true to what is not worth storing.
 type Factory func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error)
 
 // Status is a change of a client's connection.
@@ -115,6 +116,10 @@ const (
 	Failed
 	// FatallyFailed: the client has given up.
 	FatallyFailed
+	// NotStored: an event, or keys, could not be stored, and the client has ended
+	// before Signal was told of anything that came after. Another client gets it all
+	// again.
+	NotStored
 )
 
 // Outcome says how many recipients of a message Signal has taken it for, and

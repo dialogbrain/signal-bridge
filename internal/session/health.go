@@ -18,6 +18,8 @@ const (
 	// CodeStuck: the bridge's own database could not be read or written.
 	CodeStuck    = "stuck"
 	CodeProtocol = "protocol"
+	// CodeStorage: something Signal has sent could not be stored. It comes again.
+	CodeStorage = "storage"
 )
 
 // messages are all there is to say to a person: the text of an error goes to the
@@ -27,6 +29,7 @@ var messages = map[string]string{
 	CodeLoggedOut: "The device is no longer linked to the Signal account",
 	CodeStuck:     "The bridge could not read or store its data",
 	CodeProtocol:  "The connection to Signal ended with an unexpected error",
+	CodeStorage:   "Something Signal has sent could not be stored yet",
 }
 
 // LastError is the last thing that went wrong. It may be over.

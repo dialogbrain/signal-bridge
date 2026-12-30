@@ -42,9 +42,10 @@ const (
 	CodeMissingCapability           = "missing_capability"
 	CodeLinkFailed                  = "link_failed"
 	// CodeCleaningUp: no pairing was started, because an earlier one of the
-	// account is still being undone, which takes about 3 minutes at most, or
-	// because the process has just started and CleanIncomplete is not over yet.
+	// account is still being undone. That takes about 3 minutes at most.
 	CodeCleaningUp = "cleaning_up"
+	// CodeStarting: no pairing was started, because CleanIncomplete is not over yet.
+	CodeStarting = "starting"
 )
 
 const (
@@ -167,15 +168,16 @@ func NewPairer(
 // Start begins a pairing and returns its state once there is a code to scan. If
 // one is running for the account already, its state is returned. When ctx ends
 // first, the state has no code yet and the pairing goes on. An error means that
-// none was started, and so does the code cleaning_up, which State does not tell.
+// none was started, and so do the codes cleaning_up and starting, which State does
+// not tell.
 func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error) {
 	suspended, err := p.db.Suspended(ctx, accountID)
 	if err != nil {
 		return PairState{}, err
 	}
-	a := p.begin(accountID, suspended)
+	a, refused := p.begin(accountID, suspended)
 	if a == nil {
-		return PairState{State: StateFailed, Code: CodeCleaningUp}, nil
+		return PairState{State: StateFailed, Code: refused}, nil
 	}
 	select {
 	case <-a.ready:
@@ -186,13 +188,13 @@ func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error)
 	return a.state, nil
 }
 
-// begin returns the account's running attempt, or a new one, or nil while an
-// earlier one is being undone.
-func (p *Pairer) begin(accountID string, suspended bool) *attempt {
+// begin returns the account's running attempt, or a new one, or the code that says
+// why there can be none now.
+func (p *Pairer) begin(accountID string, suspended bool) (a *attempt, refused string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.cleaned {
-		return nil
+		return nil, CodeStarting
 	}
 	for id, a := range p.attempts {
 		if p.forgotten(a) {
@@ -200,13 +202,13 @@ func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 		}
 	}
 	if a := p.attempts[accountID]; a != nil && a.undoing {
-		return nil
+		return nil, CodeCleaningUp
 	} else if a != nil && a.ended.IsZero() {
-		return a
+		return a, ""
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan struct{})
-	a := &attempt{
+	a = &attempt{
 		accountID: accountID, cancel: cancel, state: PairState{State: StatePending},
 		ready: ready, answered: sync.OnceFunc(func() { close(ready) }),
 	}
@@ -215,10 +217,10 @@ func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 		p.endLocked(a, PairState{State: StateFailed, Code: CodeSuspended})
 		p.work.Go(func() { p.tell(a) })
 		cancel()
-		return a
+		return a, ""
 	}
 	p.work.Go(func() { p.run(ctx, a) })
-	return a
+	return a, ""
 }
 
 // State returns where the account's pairing stands. The outcome is kept for 10

@@ -33,6 +33,8 @@ var (
 	// ErrNotStopped: the client still runs. No other one is started for the account
 	// until it has ended, which it does by itself as soon as it can.
 	ErrNotStopped = errors.New("the Signal client does not stop")
+	// ErrStarting: RestoreAll has not begun to connect accounts yet.
+	ErrStarting = errors.New("the bridge is starting")
 	// ErrShutdown: the process is ending.
 	ErrShutdown = errors.New("the bridge is shutting down")
 
@@ -120,6 +122,7 @@ type Manager struct {
 
 	mu       sync.Mutex
 	accounts map[string]*account
+	started  bool // operations are accepted
 	closed   bool
 	// operations counts those that have begun and not ended. idle, unless nil, is
 	// closed when there are none.
@@ -162,7 +165,8 @@ func New(deps Deps) *Manager {
 }
 
 // begin starts an operation on the accounts: it takes the operation lock of each.
-// It fails only at shutdown, which waits for the operations that have begun.
+// It fails before RestoreAll, and at shutdown, which waits for the operations that
+// have begun.
 func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 	slices.Sort(accountIDs)
 	accountIDs = slices.Compact(accountIDs)
@@ -196,13 +200,18 @@ func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 		}
 	}
 	m.mu.Lock()
-	closed := m.closed
+	started, closed := m.started, m.closed
 	m.mu.Unlock()
-	if closed {
-		end()
-		return nil, ErrShutdown
+	switch {
+	case closed:
+		err = ErrShutdown
+	case !started:
+		err = ErrStarting
+	default:
+		return end, nil
 	}
-	return end, nil
+	end()
+	return nil, err
 }
 
 // tidy drops the account's record when there is nothing in it. It needs
@@ -279,12 +288,16 @@ func refused(err error) bool {
 // RestoreAll makes the state of the database true again when the process starts:
 // it removes what unfinished pairings left, starts delivering what waits, and
 // connects every account that was linked, a few at a time. It returns when each
-// has been tried once; those that failed are tried again in the background. An
+// has been tried once; those that failed are tried again in the background. No
+// operation on an account is accepted before it has begun to connect them. An
 // error means that not all accounts could be found or tried.
 func (m *Manager) RestoreAll(ctx context.Context) error {
 	if err := m.CleanIncomplete(ctx); err != nil {
 		m.Log.Error().Err(logid.Error(err)).Msg("Unfinished pairings are not all removed")
 	}
+	m.mu.Lock()
+	m.started = true
+	m.mu.Unlock()
 	bindings, waiting, err := m.listAll(ctx)
 	if err != nil {
 		return err
@@ -436,8 +449,7 @@ func (m *Manager) pairingEnded(accountID string, state signal.PairState) {
 }
 
 // Reconnect stops the account's client and connects it anew, in the background.
-// It is for an Intake that has given an event up: Signal sends unconfirmed events
-// again on a new connection only. Calls that come before the new connection is
+// Calls that come before the new connection is
 // begun count as one, and an account that is not connected stays so.
 func (m *Manager) Reconnect(accountID string) {
 	m.mu.Lock()

@@ -4,24 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math"
+	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
-	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dialogbrain/signal-bridge/internal/store"
@@ -32,7 +28,8 @@ type clientRig struct {
 	*rig
 	server       *server
 	device, peer *signalstore.Device
-	// events gets the text of every message handled; store says what is answered.
+	// events gets the text of every message handled, and the type of every other
+	// event but QueueEmpty and what is about contacts; store says what is answered.
 	events chan string
 	store  func(e events.SignalEvent) bool
 	// Sending on these ends a wait of a client.
@@ -70,8 +67,12 @@ func (r *clientRig) read(t *testing.T, aci uuid.UUID) *signalstore.Device {
 func (r *clientRig) client(t *testing.T) *libClient {
 	t.Helper()
 	made, err := NewFactory(r.db, zerolog.New(r.logs))("a", r.device, func(e events.SignalEvent) bool {
-		if chat, ok := e.(*events.ChatEvent); ok {
-			r.events <- chat.Event.(*signalpb.DataMessage).GetBody()
+		switch e := e.(type) {
+		case *events.ChatEvent:
+			r.events <- e.Event.(*signalpb.DataMessage).GetBody()
+		case *events.QueueEmpty, *events.PrimaryDeviceSeen, *events.ContactList, *events.ProfileKeyChanged:
+		default:
+			r.events <- fmt.Sprintf("%T", e)
 		}
 		return r.store(e)
 	})
@@ -291,9 +292,14 @@ func TestStopLetsASendFinish(t *testing.T) {
 	waitFor(t, asked, "the send")
 	stopped := stopping(c)
 	wantRunning(t, stopped)
+	// The manager refuses events from the moment it stops the client.
+	r.store = func(events.SignalEvent) bool { return false }
+	conn.deliver(encrypt(t, r.peer, r.device, text("refused")))
+	waitFor(t, r.events, "the event")
 	close(release)
 	must(t, waitFor(t, sent, "the send to finish"))
 	must(t, waitFor(t, stopped, "Stop"))
+	r.server.wantUnconfirmed(t)
 }
 
 // A call the library never comes back from does not keep the account down.
@@ -325,48 +331,6 @@ func TestPanicInACallIsAnError(t *testing.T) {
 	c, _, _ := r.connect(t)
 	if _, err := c.Send(context.Background(), r.toPeer(), &signalpb.Content{}); err == nil {
 		t.Error("no error")
-	}
-}
-
-func TestRefusedEventIsNotConfirmed(t *testing.T) {
-	for name, content := range map[string]func(r *clientRig) (from *signalstore.Device, content *signalpb.Content){
-		"somebody's": func(r *clientRig) (*signalstore.Device, *signalpb.Content) { return r.peer, text("hello") },
-		// Sent from the user's phone. The library confirms these whatever is answered.
-		"the user's own": func(r *clientRig) (*signalstore.Device, *signalpb.Content) {
-			phone := *r.peer
-			phone.DeviceData = r.device.DeviceData
-			phone.DeviceID = 1
-			phone.ACIIdentityStore = r.device.ACIIdentityStore
-			introduce(t, &phone, r.device)
-			return &phone, signalmeow.WrapSyncMessage(&signalpb.SyncMessage{Content: &signalpb.SyncMessage_Sent_{
-				Sent: &signalpb.SyncMessage_Sent{
-					DestinationServiceId: proto.String(r.peer.ACI.String()),
-					Message:              text("hello").GetDataMessage(),
-				},
-			}})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newClientRig(t)
-			from, message := content(r)
-			envelope := encrypt(t, from, r.device, message)
-			refused := true
-			r.store = func(events.SignalEvent) bool { return !refused }
-			c, conn, _ := r.connect(t)
-			conn.deliver(envelope)
-			waitFor(t, r.events, "the message")
-			r.server.wantUnconfirmed(t)
-			stop(t, c)
-			r.server.wantUnconfirmed(t)
-
-			refused = false
-			_, conn, _ = r.connect(t)
-			conn.deliver(envelope)
-			if got := waitFor(t, r.events, "the message again"); got != "hello" {
-				t.Errorf("message = %q, want hello", got)
-			}
-			waitFor(t, r.server.confirmed, "the confirmation")
-		})
 	}
 }
 
@@ -463,122 +427,9 @@ func TestLinkFoundLostByTheLibrary(t *testing.T) {
 	wantClosed(t, statuses)
 }
 
-func TestOutcomes(t *testing.T) {
-	limited := signalmeow.ErrRateLimited
-	group := func(delivered, missed int) *signalmeow.GroupMessageSendResult {
-		return &signalmeow.GroupMessageSendResult{
-			SuccessfullySentTo: make([]signalmeow.SuccessfulSendResult, delivered),
-			FailedToSendTo:     slices.Repeat([]signalmeow.FailedSendResult{{Error: errNoAnswer}}, missed),
-		}
-	}
-	private := func(ok bool, err error) signalmeow.SendMessageResult {
-		return signalmeow.SendMessageResult{WasSuccessful: ok, FailedSendResult: signalmeow.FailedSendResult{Error: err}}
-	}
-	for name, c := range map[string]struct {
-		outcome func() (Outcome, error)
-		want    Outcome
-		err     error
-	}{
-		"private":            {func() (Outcome, error) { return privateOutcome(private(true, nil), false) }, Outcome{1, 0}, nil},
-		"to myself":          {func() (Outcome, error) { return privateOutcome(private(true, nil), true) }, Outcome{}, nil},
-		"private failed":     {func() (Outcome, error) { return privateOutcome(private(false, errNoAnswer), false) }, Outcome{}, errNoAnswer},
-		"to myself, failed":  {func() (Outcome, error) { return privateOutcome(private(false, nil), true) }, Outcome{}, errNobodyReached},
-		"private limited":    {func() (Outcome, error) { return privateOutcome(private(false, limited), false) }, Outcome{}, ErrRateLimited},
-		"group":              {func() (Outcome, error) { return groupOutcome(group(3, 2), nil) }, Outcome{3, 2}, nil},
-		"group of me alone":  {func() (Outcome, error) { return groupOutcome(group(0, 0), nil) }, Outcome{}, nil},
-		"nobody in a group":  {func() (Outcome, error) { return groupOutcome(group(0, 2), nil) }, Outcome{}, errNoAnswer},
-		"group send failed":  {func() (Outcome, error) { return groupOutcome(nil, errNoAnswer) }, Outcome{}, errNoAnswer},
-		"group send limited": {func() (Outcome, error) { return groupOutcome(nil, limited) }, Outcome{}, ErrRateLimited},
-	} {
-		if got, err := c.outcome(); got != c.want || !errors.Is(err, c.err) || (err == nil) != (c.err == nil) {
-			t.Errorf("%s: %+v, %v, want %+v, %v", name, got, err, c.want, c.err)
-		}
-	}
-}
-
-func TestContactName(t *testing.T) {
-	r := newClientRig(t)
-	c := r.client(t)
-	defer stop(t, c)
-	for _, p := range []struct {
-		types.Recipient
-		want string
-	}{
-		{types.Recipient{ContactName: "contact", Nickname: "nick", Profile: types.Profile{Name: "profile"}, E164: "+10000000001"}, "contact"},
-		{types.Recipient{Nickname: "nick", Profile: types.Profile{Name: "profile"}, E164: "+10000000002"}, "nick"},
-		{types.Recipient{Profile: types.Profile{Name: "profile"}, E164: "+10000000003"}, "profile"},
-		{types.Recipient{E164: "+10000000004"}, "+10000000004"},
-		{types.Recipient{}, ""},
-	} {
-		p.ACI = uuid.New()
-		must(t, r.device.RecipientStore.StoreRecipient(context.Background(), &p.Recipient))
-		got, err := c.Contact(context.Background(), p.ACI)
-		if err != nil || *got != (Contact{ACI: p.ACI, Name: p.want, Number: p.E164}) {
-			t.Errorf("Contact = %+v, %v, want the name %q", got, err, p.want)
-		}
-	}
-}
-
-func TestResolveRefusesWhatIsNoNumber(t *testing.T) {
-	r := newClientRig(t)
-	c := r.client(t)
-	stop(t, c) // so that nothing could be asked
-	for _, number := range []string{"", "+", "10000000000", "+0000000000", "+123456", "+1234567890123456", "+1 000 000 00 00", "+1000000000a"} {
-		if _, err := c.Resolve(context.Background(), number); !errors.Is(err, ErrBadNumber) {
-			t.Errorf("Resolve(%q): %v, want ErrBadNumber", number, err)
-		}
-	}
-	if _, err := c.Resolve(context.Background(), "+10000000000"); !errors.Is(err, ErrStopped) {
-		t.Errorf("error = %v, want that a number is asked about", err)
-	}
-}
-
-func TestLookupRateLimit(t *testing.T) {
-	for name, c := range map[string]struct {
-		err  error
-		want time.Duration
-	}{
-		"while connecting": {signalmeow.ContactDiscoveryRateLimitError{RetryAfter: time.Minute}, time.Minute},
-		"later":            {websocket.CloseError{Code: closedForRate, Reason: `{"retry_after":90}`}, 90 * time.Second},
-		"without a time":   {websocket.CloseError{Code: closedForRate}, 0},
-	} {
-		var limited *RateLimited
-		if err := lookupError(c.err); !errors.As(err, &limited) || limited.RetryAfter != c.want || !errors.Is(err, ErrRateLimited) {
-			t.Errorf("%s: %v, want to retry after %v", name, err, c.want)
-		}
-	}
-	if err := lookupError(websocket.CloseError{Code: 1011}); errors.Is(err, ErrRateLimited) {
-		t.Errorf("error = %v, want no rate limit", err)
-	}
-}
-
-func TestUploadLimit(t *testing.T) {
-	r := newClientRig(t)
-	c := r.client(t)
-	stop(t, c)
-	file := strings.NewReader("0123456789")
-	if _, err := c.Upload(context.Background(), file, 4); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("error = %v, want ErrTooLarge", err)
-	}
-	if file.Len() != 5 {
-		t.Errorf("%d bytes left, want 5: no more than one over the size is read", file.Len())
-	}
-	if _, err := c.Upload(context.Background(), strings.NewReader(""), math.MaxUint32+1); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("error = %v, want ErrTooLarge", err)
-	}
-	if _, err := c.Upload(context.Background(), strings.NewReader("0123"), 4); !errors.Is(err, ErrStopped) {
-		t.Errorf("error = %v, want that the file is accepted", err)
-	}
-}
-
 func TestUploadAndDownload(t *testing.T) {
 	r := newClientRig(t)
-	r.server.answer = func(q request) (uint32, string) {
-		if strings.HasPrefix(q.path, "/v4/attachments/form/upload") {
-			return 200, `{"cdn":3,"key":"key","headers":{},"signedUploadLocation":"https://cdn/attachments/new"}`
-		}
-		return answer(q)
-	}
+	r.server.answer = answerUploads
 	c, _, _ := r.connect(t)
 	want := bytes.Repeat([]byte("0123456789"), 10000)
 	p, err := c.Upload(context.Background(), bytes.NewReader(want), int64(len(want)))
@@ -605,66 +456,5 @@ func TestUploadAndDownload(t *testing.T) {
 	p.Digest = nil
 	if _, err := download(); err == nil {
 		t.Error("no error for a pointer without a digest")
-	}
-}
-
-func TestGroupOf(t *testing.T) {
-	member := uuid.New()
-	g := &signalmeow.Group{
-		GroupIdentifier: testGroupID, Revision: 5, Title: "title", Members: []*signalmeow.GroupMember{{ACI: member}},
-	}
-	for _, revision := range []uint32{0, 5} {
-		got, err := groupOf(g, revision)
-		if err != nil || got.ID != testGroupID || got.Revision != 5 || got.Title != "title" || !slices.Equal(got.Members, []uuid.UUID{member}) {
-			t.Errorf("at %d: %+v, %v", revision, got, err)
-		}
-	}
-	if _, err := groupOf(g, 6); !errors.Is(err, errOldGroup) {
-		t.Errorf("error = %v, want errOldGroup", err)
-	}
-}
-
-func TestWaitHistory(t *testing.T) {
-	r := newClientRig(t)
-	c := r.client(t)
-	if err := c.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
-		t.Errorf("without a key: %v, want ErrNoHistory", err)
-	}
-	stop(t, c)
-
-	key := [32]byte{1}
-	r.device.EphemeralBackupKey = libsignalgo.BytesToBackupKey(key[:])
-	must(t, r.db.Signal().PutDevice(t.Context(), &r.device.DeviceData))
-	answers := make(chan string)
-	r.server.answer = func(q request) (uint32, string) {
-		if strings.HasPrefix(q.path, "/v1/devices/transfer_archive") {
-			return 200, <-answers
-		}
-		return answer(q)
-	}
-	wait := func(c *libClient) <-chan error {
-		result := make(chan error, 1)
-		go func() { result <- c.WaitHistory(context.Background()) }()
-		r.server.waitRequest(t, "GET", "/v1/devices/transfer_archive")
-		return result
-	}
-	c, _, _ = r.connect(t)
-	result := wait(c)
-	stop(t, c)
-	if err := waitFor(t, result, "the wait to end"); err == nil || errors.Is(err, ErrNoHistory) {
-		t.Errorf("stopped: %v, want an error that says nothing of the history", err)
-	}
-	send(t, answers, "", "the end of the request nobody waits for")
-
-	c, _, _ = r.connect(t) // the key is still there
-	result = wait(c)
-	send(t, answers, `{"error":"CONTINUE_WITHOUT_UPLOAD"}`, "the phone's answer")
-	if err := waitFor(t, result, "the answer"); !errors.Is(err, ErrNoHistory) {
-		t.Errorf("no upload: %v, want ErrNoHistory", err)
-	}
-	result = wait(c)
-	send(t, answers, `{"error":"RELINK_REQUESTED"}`, "the phone's answer")
-	if err := waitFor(t, result, "the answer"); err == nil || errors.Is(err, ErrNoHistory) {
-		t.Errorf("relink: %v, want another error", err)
 	}
 }

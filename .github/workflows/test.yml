@@ -49,6 +49,11 @@ jobs:
       - name: Point the linker at libsignal_ffi
         run: echo "LIBRARY_PATH=$HOME/libsignal-ffi" >> "$GITHUB_ENV"
       - run: go vet ./...
+      # Both: with the race detector the tests that connect the Signal library are
+      # skipped, because it has races of its own.
       - run: go test ./...
+        env:
+          TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
+      - run: go test -race ./...
         env:
           TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable

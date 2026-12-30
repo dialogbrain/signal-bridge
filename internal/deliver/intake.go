@@ -30,17 +30,15 @@ type Appender interface {
 // Intake writes incoming events to the outbox, before Signal is told that they
 // arrived.
 type Intake struct {
-	out     Appender
-	wake    func(accountID string)
-	onStuck func(accountID string)
-	log     zerolog.Logger
-	clock   clock
+	out   Appender
+	wake  func(accountID string)
+	log   zerolog.Logger
+	clock clock
 }
 
-// NewIntake returns an Intake that calls wake after every stored event, and
-// onStuck when it gives an event up: the account must then be reconnected.
-func NewIntake(out Appender, wake, onStuck func(accountID string), log zerolog.Logger) *Intake {
-	return &Intake{out: out, wake: wake, onStuck: onStuck, log: log, clock: realClock}
+// NewIntake returns an Intake that calls wake after every stored event.
+func NewIntake(out Appender, wake func(accountID string), log zerolog.Logger) *Intake {
+	return &Intake{out: out, wake: wake, log: log, clock: realClock}
 }
 
 // Accept stores the event and says whether it is in the outbox. Only then may
@@ -48,8 +46,8 @@ func NewIntake(out Appender, wake, onStuck func(accountID string), log zerolog.L
 //
 // Accept blocks, trying a failed write again for up to a minute, because the
 // next event must not be taken before this one is stored. After that it answers
-// false and calls onStuck: Signal sends unconfirmed events again on a new
-// connection, not on this one. When ctx ends it answers false without onStuck.
+// false, and so when ctx ends. A Signal client whose event is refused ends:
+// Signal sends unconfirmed events again on a new connection, not on this one.
 //
 // An event that can never be stored as it is does not count as a failed write:
 // it would come again after every reconnect and stop its account for good. It is
@@ -100,9 +98,6 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 		}
 		if !in.clock.now().Before(deadline) {
 			log.Error().Msg("Event given up, the account has to reconnect")
-			// Reconnecting stops the handler that is calling Accept and waits for
-			// it, so it cannot happen in this goroutine.
-			go in.onStuck(e.AccountID)
 			return false
 		}
 		pause = min(2*pause, maxWritePause)

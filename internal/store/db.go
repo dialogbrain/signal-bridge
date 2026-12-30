@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,7 +30,9 @@ const (
 	maxLocks     = 20
 	// maxClientConns is for all Signal clients together.
 	maxClientConns = 20
-	closeWithin    = 5 * time.Second
+	// CloseWithin is how long DB.Close waits for a Signal client that still uses its
+	// keys.
+	CloseWithin = 2 * time.Second
 )
 
 // DB is the bridge's tables and the Signal library's, on one connection pool,
@@ -41,6 +44,8 @@ type DB struct {
 	locks   *sql.DB
 	clients *pgxpool.Pool
 	signal  *signalstore.Container
+	// process is how the connection of the process lock is made.
+	process *pgx.ConnConfig
 }
 
 // Open connects to Postgres. Every connection looks only into Schema, whatever
@@ -70,7 +75,11 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 	}
 	locks := stdlib.OpenDB(*cfg)
 	locks.SetMaxOpenConns(maxLocks)
-	return &DB{db: db, locks: locks, clients: clients, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
+	process := cfg.Copy()
+	maps.Copy(process.RuntimeParams, lockKeepAlive)
+	return &DB{
+		db: db, locks: locks, clients: clients, signal: signalstore.NewStore(db, dbutil.NoopLogger), process: process,
+	}, nil
 }
 
 // Close closes the connection pools. A lock still held stays until it is
