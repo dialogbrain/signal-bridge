@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 )
@@ -48,6 +49,22 @@ func TestNoteRevision(t *testing.T) {
 	for chat, want := range map[string]Chat{"new": {Revision: 5}, "timer": {Revision: 2, Timer: 60}} {
 		if got, err := d.Chat(ctx, "a", chat); err != nil || got != want {
 			t.Errorf("Chat(%s) = %+v, %v, want %+v", chat, got, err, want)
+		}
+	}
+}
+
+func TestLowerRevision(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	for _, step := range []struct{ noted, lowered, want uint32 }{
+		{100, 100, 3},
+		{200, 100, 200}, // noted meanwhile
+	} {
+		if err := errors.Join(d.Note(ctx, "a", "c", step.noted, 60, 2), d.LowerRevision(ctx, "a", "c", step.lowered, 3)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := d.Chat(ctx, "a", "c"); err != nil || got != (Chat{step.want, 60, 2}) {
+			t.Errorf("Chat = %+v, %v, want revision %d", got, err, step.want)
 		}
 	}
 }

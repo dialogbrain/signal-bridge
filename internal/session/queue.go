@@ -5,7 +5,8 @@ import (
 	"sync"
 )
 
-// maxSends is how many sends of one account run at once.
+// maxSends is how many sends of one account run at once. Read and Typing are not
+// counted: they are small, are worth nothing later, and must not keep messages waiting.
 const maxSends = 8
 
 // queue lets the sends of a chat go one after another, in the order in which they

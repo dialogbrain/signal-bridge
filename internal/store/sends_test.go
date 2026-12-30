@@ -131,8 +131,8 @@ func TestInterruptedAndOldSends(t *testing.T) {
 	wantSend(t, d, sendKey, sent)
 	wantSend(t, d, running, SendResult{State: SendUnknown, Error: "interrupted"})
 
-	mustExec(t, ctx, d, `UPDATE sends SET created_at = now() - interval '23 hours 59 minutes' WHERE ts = 1`)
-	mustExec(t, ctx, d, `UPDATE sends SET created_at = now() - interval '24 hours 1 minute' WHERE ts = 2`)
+	mustExec(t, ctx, d, `UPDATE sends SET created_at = now() - interval '7 days 23 hours' WHERE ts = 1`)
+	mustExec(t, ctx, d, `UPDATE sends SET created_at = now() - interval '8 days 1 minute' WHERE ts = 2`)
 	if n, err := d.PruneSends(ctx); n != 1 || err != nil {
 		t.Errorf("PruneSends = %d, %v, want 1", n, err)
 	}

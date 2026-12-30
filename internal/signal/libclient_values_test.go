@@ -60,7 +60,7 @@ func TestSendErrors(t *testing.T) {
 		want    RateLimited
 	}{
 		"rate limit":            {fmt.Errorf("%w (send returned 429)", limited), ErrRateLimited, RateLimited{}},
-		"too large":             {fmt.Errorf("%w (send returned 413)", limited), ErrRateLimited, RateLimited{}},
+		"too large":             {fmt.Errorf("%w (send returned 413)", limited), ErrRefused, RateLimited{}},
 		"rate limit of a group": {fmt.Errorf("%w (multi-recipient send returned 429)", limited), ErrRateLimited, RateLimited{}},
 		"challenge": {
 			fmt.Errorf("%w (send returned 428, retry after 86400s)", limited), ErrRateLimited,
@@ -69,12 +69,20 @@ func TestSendErrors(t *testing.T) {
 		"challenge of a group": {
 			fmt.Errorf("%w (multi-recipient send returned 428)", limited), ErrRateLimited, RateLimited{Challenge: true},
 		},
-		"refused":            {errors.New("unexpected status code while sending: 403"), ErrRefused, RateLimited{}},
-		"refused of a group": {errors.New("unexpected status code 422 in multi-recipient send"), ErrRefused, RateLimited{}},
-		"server error":       {errors.New("unexpected status code while sending: 508"), nil, RateLimited{}},
-		"no answer":          {errors.New("retried 3 times, giving up"), nil, RateLimited{}},
-		"unregistered":       {fmt.Errorf("%w (send returned 404)", gone), gone, RateLimited{}},
-		"all unregistered":   {fmt.Errorf("failed to send to any group members: %w", fmt.Errorf("%w (cached)", gone)), gone, RateLimited{}},
+		"refused":                     {errors.New("unexpected status code while sending: 403"), ErrRefused, RateLimited{}},
+		"refused of a group":          {errors.New("unexpected status code 422 in multi-recipient send"), ErrRefused, RateLimited{}},
+		"server error":                {errors.New("unexpected status code while sending: 508"), nil, RateLimited{}},
+		"no answer":                   {errors.New("retried 3 times, giving up"), nil, RateLimited{}},
+		"unregistered":                {fmt.Errorf("%w (send returned 404)", gone), gone, RateLimited{}},
+		"a member of a group is gone": {fmt.Errorf("%w (404 while querying keys)", gone), ErrNotSent, RateLimited{}},
+		"all unregistered":            {fmt.Errorf("failed to send to any group members: %w", fmt.Errorf("%w (cached)", gone)), gone, RateLimited{}},
+		"keys refused":                {errors.New("error decoding response body: unexpected response status 500"), ErrNotSent, RateLimited{}},
+		"keys limited":                {errors.New("error decoding response body: unexpected response status 429"), ErrRateLimited, RateLimited{}},
+		"keys not asked for":          {errors.New("error sending request: connection is not open"), ErrNotSent, RateLimited{}},
+		"keys after an answer": {
+			errors.New("failed to fetch and process prekey for missing device: error decoding response body: unexpected response status 429"),
+			nil, RateLimited{},
+		},
 		"one of a group is limited": {
 			fmt.Errorf("failed to send to any group members: %w", fmt.Errorf("%w (send returned 429)", limited)), nil, RateLimited{},
 		},
@@ -82,8 +90,8 @@ func TestSendErrors(t *testing.T) {
 			fmt.Errorf("failed to send to any group members: %w", errors.New("unexpected status code while sending: 403")), nil, RateLimited{},
 		},
 	} {
-		err := sendError(c.err)
-		for _, is := range []error{ErrRateLimited, limited, ErrRefused, gone, ErrStopped} {
+		err := sendError(c.err, strings.Contains(name, "group") || strings.Contains(name, "all "))
+		for _, is := range []error{ErrRateLimited, limited, ErrRefused, ErrNotSent, gone, ErrStopped} {
 			if want := is == c.certain; errors.Is(err, is) != want {
 				t.Errorf("%s: %v is %v: %v, want %v", name, err, is, !want, want)
 			}

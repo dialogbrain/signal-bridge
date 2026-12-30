@@ -35,6 +35,8 @@ func TestOutcomeOf(t *testing.T) {
 		"rate limited":      {err: &signal.RateLimited{}, state: "failed", code: "rate_limited"},
 		"challenge":         {err: &signal.RateLimited{Challenge: true}, state: "failed", code: "challenge_required"},
 		"refused":           {err: signal.ErrRefused, state: "failed", code: "refused"},
+		"not given":         {err: signal.ErrNotSent, state: "failed", code: "network"},
+		"not given in time": {err: fmt.Errorf("%w: %w", signal.ErrNotSent, context.DeadlineExceeded), state: "failed", code: "timeout"},
 		"group ended":       {err: errGroupEnded, state: "failed", code: "refused"},
 		"not in the group":  {err: errNotInGroup, state: "failed", code: "not_in_group"},
 		"unknown group":     {err: signalmeow.ErrGroupMasterKeyNotFound, state: "failed", code: "not_in_group"},

@@ -121,7 +121,7 @@ request. A field a route does not have is refused.
   edited, deleted, reacted to or read. Only messages of the account itself can be
   edited or deleted.
 - An edit replaces the whole text: send its `mentions` and `quote` again too.
-- A text can have 65536 bytes.
+- A text can have 65536 bytes, that of a quote too, and an emoji 64.
 
 The answer, always with the status 200, says what became of it:
 
@@ -140,9 +140,12 @@ The answer, always with the status 200, says what became of it:
 told), `network`, `storage`, `timeout`, `interrupted` or `refused`.
 
 `GET /accounts/{id}/sends/{timestamp}?chat=...` answers the same for a message of the
-last 24 hours; add `&kind=edit`, `delete` or `reaction` for one of these. After 24
-hours a repeated request is a new one. The messages of a chat are sent one after
-another, in the order of the requests, and a request takes at most a minute. What
+last 8 days; add `&kind=edit`, `delete` or `reaction` for one of these. That is longer
+than a `timestamp` may be old (7 days), so no request can be repeated after it is
+forgotten. The messages of a chat are sent one after
+another, in the order of the requests, and a request takes at most a minute. One that
+is `unknown` because of a `timeout` may still turn out to be `sent` or `failed` in the
+next two minutes: ask again. What
 became of `read` and `typing` is not kept.
 
 ## Test

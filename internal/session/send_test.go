@@ -220,6 +220,54 @@ func TestRevisionNobodyHas(t *testing.T) {
 	r.wantCalls(t, "group 4294967295", "group 0", "send")
 }
 
+// Whoever tells of such a revision again and again must not make every send ask
+// Signal's server.
+func TestRevisionNobodyHasIsAskedForOnceAMinute(t *testing.T) {
+	r := newSendRig(t)
+	ctx := context.Background()
+	server := uint32(3)
+	r.set(func(h *hooks) {
+		h.group = func(_ context.Context, _ string, minRevision uint32) (*signal.Group, error) {
+			if minRevision > server {
+				return nil, signal.ErrOldGroup
+			}
+			return &signal.Group{Revision: server, Members: []uuid.UUID{r.aci}}, nil
+		}
+	})
+	ts := sentAt
+	step := func(noted uint32, calls ...string) {
+		t.Helper()
+		if noted > 0 {
+			must(t, r.db.NoteRevision(ctx, "a", groupChat, noted))
+		}
+		r.takeCalls()
+		ts++
+		r.want(t, helloTo(groupChat, ts), "sent", "")
+		r.wantCalls(t, append(calls, "send")...)
+	}
+	step(100, "group 100", "group 0")
+	if noted, err := r.db.Chat(ctx, "a", groupChat); err != nil || noted.Revision != 3 {
+		t.Errorf("noted %+v, %v, want the server's revision 3", noted, err)
+	}
+	step(0, "group 3")
+	step(100, "group 0")
+	step(200, "group 0") // no more likely than 100
+	r.pass(59 * time.Second)
+	step(100, "group 0")
+	store.TestExec(t, r.db, `UPDATE chats SET revision = 3`)
+	server = 4 // a real change in the meantime
+	step(4, "group 4")
+	r.pass(2 * time.Second)
+	step(100, "group 100", "group 0")
+
+	// Of another group nothing is known.
+	other := "signal:g:AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	must(t, r.db.NoteRevision(ctx, "a", other, 100))
+	r.takeCalls()
+	r.want(t, helloTo(other, sentAt), "sent", "")
+	r.wantCalls(t, "group 100", "group 0", "send")
+}
+
 func TestTimerGoesWithEveryKind(t *testing.T) {
 	r := newSendRig(t)
 	must(t, r.db.Note(context.Background(), "a", peerChat, 0, 60, 7))
@@ -485,6 +533,32 @@ func TestNoAnswerInTime(t *testing.T) {
 	}
 }
 
+// The caller is answered after a minute, but the send is not cut in the middle.
+func TestBegunSendIsNotCutAtOnce(t *testing.T) {
+	r := newSendRig(t)
+	started, cut := make(chan struct{}), make(chan struct{})
+	r.set(func(h *hooks) {
+		h.send = func(ctx context.Context, _ string, _ *signalpb.Content) (signal.Outcome, error) {
+			close(started)
+			<-ctx.Done()
+			close(cut)
+			return signal.Outcome{}, ctx.Err()
+		}
+	})
+	answer := r.sending(hello())
+	waitFor(t, started, "the send")
+	send(t, r.sendOver, time.Time{}, "the limit of the send")
+	r.wantResult(t, waitFor(t, answer, "the answer").SendResult, "unknown", "timeout")
+	select {
+	case <-cut:
+		t.Fatal("the send was cut")
+	case <-time.After(20 * time.Millisecond):
+	}
+	send(t, r.attemptOver, time.Time{}, "the limit of the attempt")
+	waitFor(t, cut, "the end of the send")
+	r.wantStored(t, hello(), "unknown", "timeout")
+}
+
 // Nothing has left yet: that is certain, and nothing leaves later.
 func TestTimeIsOverBeforeItBegan(t *testing.T) {
 	r := newSendRig(t)
@@ -713,7 +787,10 @@ func TestChatThatCannotBeRead(t *testing.T) {
 func TestReaperPrunesSends(t *testing.T) {
 	r := newSendRig(t)
 	r.want(t, hello(), "sent", "")
-	store.TestExec(t, r.db, `UPDATE sends SET created_at = now() - interval '25 hours'`)
+	store.TestExec(t, r.db, `UPDATE sends SET created_at = now() - interval '7 days 23 hours'`)
+	r.reap(context.Background())
+	r.wantStored(t, hello(), "sent", "")
+	store.TestExec(t, r.db, `UPDATE sends SET created_at = now() - interval '8 days 1 hour'`)
 	r.reap(context.Background())
 	_, err := r.Sent(context.Background(), "a", peerChat, KindMessage, sentAt)
 	wantErr(t, err, ErrUnknownSend)

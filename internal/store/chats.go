@@ -18,7 +18,7 @@ type Chat struct {
 }
 
 // Note records what a message has told of its chat. Messages come in any order,
-// so the revision and the version of the timer never go down, and a timer of a
+// so the revision and the version of the timer never go down here, and a timer of a
 // lower version is ignored. One without a version (0: a group, or an old client)
 // therefore replaces only a timer that has none either.
 //
@@ -40,6 +40,13 @@ func (d *DB) NoteRevision(ctx context.Context, accountID, chat string, revision 
 		INSERT INTO chats AS c (account_id, chat, revision) VALUES ($1, $2, $3)
 		ON CONFLICT (account_id, chat) DO UPDATE SET revision = greatest(c.revision, excluded.revision)`,
 		accountID, chat, revision)
+}
+
+// LowerRevision is for a noted revision that the group turned out not to have. One that
+// was noted meanwhile stays.
+func (d *DB) LowerRevision(ctx context.Context, accountID, chat string, noted, actual uint32) error {
+	return d.note(ctx, `UPDATE chats SET revision = $4 WHERE account_id = $1 AND chat = $2 AND revision = $3`,
+		accountID, chat, noted, actual)
 }
 
 func (d *DB) note(ctx context.Context, statement string, args ...any) error {

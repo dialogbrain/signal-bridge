@@ -664,6 +664,36 @@ func TestPostNowGivesUp(t *testing.T) {
 	}), "PostNow to give up")
 }
 
+// An event that breaks something every time must not stop those after it.
+func TestEventThatPanicsEveryTimeIsParked(t *testing.T) {
+	r := newRig(t)
+	r.confirmed(t, "account-a")
+	ids := r.add(t, "account-a", "1", "2", "3")
+	var tries atomic.Int32
+	r.db.next = func(e *store.Event) {
+		// The first is answered with an error in between: that is another reason.
+		if e.ID == ids[0] && tries.Add(1) != 5 || e.ID == ids[1] {
+			e.Data = map[string]any{"text": panicsAsJSON{}}
+		}
+	}
+	r.receiver.respond(func(req request) (int, string) {
+		if req.ID == ids[0] {
+			return 500, ""
+		}
+		return 200, ""
+	})
+	r.Start("account-a")
+	wantIDs(t, r.receiver.ids(t, 2), []int64{ids[0], ids[2]})
+	r.clock.look(t)
+	r.wantCounts(t, "account-a", 0, 2)
+	if n := tries.Load(); n != 10 {
+		t.Errorf("the first was tried %d times, want 4, an answer, and 5 in a row", n)
+	}
+	if n := store.TestCount(t, r.db.DB, `SELECT count(*) FROM outbox WHERE last_error = 'panic' AND parked_at IS NOT NULL`); n != 2 {
+		t.Errorf("%d are parked because of a panic, want 2", n)
+	}
+}
+
 type panicsAsJSON struct{}
 
 func (panicsAsJSON) MarshalJSON() ([]byte, error) { panic("on the text of a stranger") }

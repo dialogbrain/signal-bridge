@@ -109,6 +109,8 @@ type testOutbox struct {
 	failures map[string]int
 	dueIn    []time.Duration
 	pruned   []string
+	// next, if set, may change what Next returns.
+	next func(e *store.Event)
 	// parkAll, if set, replaces ParkAll.
 	parkAll func(ctx context.Context) error
 }
@@ -149,6 +151,9 @@ func (o *testOutbox) Next(ctx context.Context, accountID string) (*store.Event, 
 	var dueIn time.Duration
 	if e != nil && len(o.dueIn) > 0 {
 		dueIn, o.dueIn = o.dueIn[0], o.dueIn[1:]
+	}
+	if e != nil && o.next != nil {
+		o.next(e)
 	}
 	return e, dueIn, err
 }

@@ -34,6 +34,7 @@ const (
 	// itself. The library's own bridge has the same limit.
 	inlineText = 2 << 10
 	maxText    = 64 << 10
+	maxEmoji   = 64 // bytes: the longest there are have about 40
 
 	maxAhead = time.Hour
 	maxAge   = 7 * 24 * time.Hour
@@ -121,6 +122,8 @@ func (r SendRequest) check(now time.Time) (*outgoing, error) {
 	case KindReaction:
 		if r.Emoji == "" {
 			return nil, &BadRequest{"emoji_required", "emoji is missing, also to remove a reaction"}
+		} else if len(r.Emoji) > maxEmoji {
+			return nil, &BadRequest{"bad_emoji", "emoji is longer than 64 bytes"}
 		}
 	}
 	return o, nil
@@ -153,6 +156,8 @@ func (o *outgoing) checkText() error {
 		author, ok := parseACI(o.Quote.Author)
 		if !ok || o.Quote.Timestamp == 0 {
 			return &BadRequest{"bad_quote", "quote needs the author's ACI and the timestamp of a message"}
+		} else if len(o.Quote.Text) > maxText {
+			return &BadRequest{"bad_quote", "the text of the quote is longer than 65536 bytes"}
 		}
 		o.quoteAuthor = author
 	}

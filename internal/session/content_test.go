@@ -57,6 +57,8 @@ func TestBadRequests(t *testing.T) {
 
 		"quote without a time": {func(req *SendRequest) { req.Quote = &Quote{Target: Target{peerACI, 0}} }, "bad_quote"},
 		"quote without author": {func(req *SendRequest) { req.Quote = &Quote{Target: Target{"", 1}} }, "bad_quote"},
+		"longest quote":        {func(req *SendRequest) { req.Quote = &Quote{Target{peerACI, 1}, strings.Repeat("a", 65536)} }, ""},
+		"too long quote":       {func(req *SendRequest) { req.Quote = &Quote{Target{peerACI, 1}, strings.Repeat("a", 65537)} }, "bad_quote"},
 		"quote without text":   {func(req *SendRequest) { req.Quote = &Quote{Target: Target{peerACI, 1}} }, ""},
 
 		"mentions":              {mention("👍￼￼", Mention{peerACI, 3, 1}, Mention{peerACI, 2, 1}), ""},
@@ -87,6 +89,16 @@ func TestBadRequests(t *testing.T) {
 		},
 		"react to another's": {
 			func(req *SendRequest) { req.Kind, req.Target, req.Emoji = KindReaction, Target{peerACI, 1}, "👍" }, "",
+		},
+		"longest emoji": {
+			func(req *SendRequest) {
+				req.Kind, req.Target, req.Emoji = KindReaction, target, strings.Repeat("a", 64)
+			}, "",
+		},
+		"too long an emoji": {
+			func(req *SendRequest) {
+				req.Kind, req.Target, req.Emoji = KindReaction, target, strings.Repeat("a", 65)
+			}, "bad_emoji",
 		},
 		"react with nothing": {
 			func(req *SendRequest) { req.Kind, req.Target, req.Remove = KindReaction, target, true }, "emoji_required",

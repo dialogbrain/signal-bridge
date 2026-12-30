@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -25,6 +26,8 @@ type fakeSends struct {
 	result session.SendResult
 	err    error
 	panics bool
+	// wait, if set, is how long a call takes, unless its context ends first.
+	wait time.Duration
 }
 
 func (f *fakeSends) call(args ...any) (session.SendResult, error) {
@@ -35,7 +38,12 @@ func (f *fakeSends) call(args ...any) (session.SendResult, error) {
 	return f.result, f.err
 }
 
-func (f *fakeSends) SendContent(_ context.Context, id string, req session.SendRequest) (session.SendResult, error) {
+func (f *fakeSends) SendContent(ctx context.Context, id string, req session.SendRequest) (session.SendResult, error) {
+	select {
+	case <-time.After(f.wait):
+	case <-ctx.Done():
+		return session.SendResult{}, ctx.Err()
+	}
 	return f.call(id, req)
 }
 
@@ -241,5 +249,30 @@ func TestLogOfARequest(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(r.logs.String()), "some-") {
 		t.Errorf("the log tells too much: %s", r.logs)
+	}
+}
+
+// The limit for reading a request must not end one that was read and is being worked
+// on: net/http takes it for a caller who has gone.
+func TestSlowSendOutlivesTheReadTimeout(t *testing.T) {
+	r := newRig()
+	r.sends.wait = 300 * time.Millisecond
+	s := httptest.NewUnstartedServer(r)
+	s.Config.ReadTimeout = 50 * time.Millisecond
+	s.Start()
+	defer s.Close()
+	for range 2 { // on one connection
+		req, err := http.NewRequest("POST", s.URL+"/accounts/a/send", strings.NewReader(`{"text":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := s.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _ = resp.Body.Close(); resp.StatusCode != 200 {
+			t.Errorf("status = %d, want 200", resp.StatusCode)
+		}
 	}
 }

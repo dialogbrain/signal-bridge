@@ -34,6 +34,9 @@ var (
 	ErrCutOff = fmt.Errorf("%w while the call was running", ErrStopped)
 	// ErrRefused: Signal does not take the message, and has taken it for nobody.
 	ErrRefused = errors.New("Signal has refused the message")
+	// ErrNotSent: something that has to come before the message has failed, and nobody
+	// has got it.
+	ErrNotSent = errors.New("the message was not given to Signal")
 	// ErrOldGroup: Signal's server has no revision of the group that is as new as the
 	// one asked for. Whoever told of that revision was wrong.
 	ErrOldGroup = errors.New("Signal's server has an older revision of the group")
@@ -89,9 +92,9 @@ type Client interface {
 	// the message for nobody. A message to the account itself, or to a group without
 	// other members, has nobody to reach: its Outcome is zero.
 	//
-	// ErrStopped (but not ErrCutOff), ErrRefused, a RateLimited and
-	// signalmeow.ErrUnregisteredUser say that nobody has got the message. After any
-	// other error somebody may have.
+	// ErrStopped (but not ErrCutOff), ErrRefused, ErrNotSent, a RateLimited and
+	// signalmeow.ErrUnregisteredUser, which for a group means everybody in it, say that
+	// nobody has got the message. After any other error somebody may have.
 	Send(ctx context.Context, chat string, c *signalpb.Content) (Outcome, error)
 	// Group returns a group, by its bare id, at minRevision or later, or fails with
 	// ErrOldGroup. A Send that follows goes to the members returned here.

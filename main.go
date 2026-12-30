@@ -132,6 +132,12 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 // noAttachments names no attachment: none can be fetched yet.
 func noAttachments(*signalpb.AttachmentPointer) string { return "" }
 
+// newServer limits how long a request may take to arrive. A route that takes in more
+// than a small body can lift that with http.ResponseController.SetReadDeadline.
+func newServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second}
+}
+
 // run works until asked ends, and then stops everything in order. It also ends, with
 // an error, when it can no longer be sure to be the only process on the database.
 // takeOver is how long it waits when the one before it has not ended in order.
@@ -149,7 +155,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
 	ctx, end := context.WithCancelCause(asked)
 	defer end(nil)
-	server := &http.Server{Handler: api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Log: log}), ReadHeaderTimeout: 10 * time.Second}
+	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Log: log}))
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
 	var lock *store.ProcessLock // set when working has ended

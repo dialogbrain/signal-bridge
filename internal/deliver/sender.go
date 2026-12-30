@@ -36,6 +36,9 @@ const (
 
 	codeUnprocessable = "unprocessable_event"
 	codeAccountGone   = "account_gone"
+	// codePanic parks an event whose posting has panicked maxPanics times in a row.
+	codePanic = "panic"
+	maxPanics = 5
 
 	// ReasonGone is the park reason of the events of an account that is gone.
 	ReasonGone = "account_gone"
@@ -98,6 +101,8 @@ type worker struct {
 	// needs a new worker.
 	ending bool
 	done   chan struct{}
+	// panics counts those in a row on the first event that waits. Only run uses it.
+	panics int
 	// released, guarded by Sender.mu: post although there is no binding.
 	released bool
 	// previous, guarded by Sender.mu, is the ending worker this one replaces and
@@ -380,7 +385,17 @@ func (s *Sender) record(w *worker, r *result) bool {
 	// stopped.
 	kept := context.WithoutCancel(w.ctx)
 	log := s.log.With().Int64("event_id", e.ID).Str("event", e.Kind).Logger()
+	if a.err == errPanicked {
+		w.panics++
+	} else {
+		w.panics = 0
+	}
 	switch {
+	case w.panics >= maxPanics:
+		w.panics = 0
+		log.Error().Msg("Event parked: posting it panics every time")
+		return s.write(kept, w, func(ctx context.Context) error { return s.out.Park(ctx, e.ID, codePanic) })
+
 	case a.delivered():
 		return s.write(kept, w, func(ctx context.Context) error { return s.out.Done(ctx, e.ID) })
 

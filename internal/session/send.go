@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -23,6 +24,12 @@ const (
 	// startWithin is how long it may wait for its turn. One that began later would
 	// likely be cut in the middle: not sent, for certain, is the better answer.
 	startWithin = 45 * time.Second
+	// attemptWithin is how long one that has begun may go on after its caller was told
+	// that it is unknown. Its answer, if there is one, still settles it.
+	attemptWithin = 3 * time.Minute
+	// askAgainAfter is how long a revision of a group that Signal's server did not have
+	// is not asked for again.
+	askAgainAfter = time.Minute
 )
 
 var (
@@ -281,12 +288,7 @@ func (m *Manager) prepareChat(
 	if chat.Group == "" {
 		return timer{noted.Timer, noted.TimerVersion}, nil
 	}
-	group, err := c.Group(ctx, string(chat.Group), noted.Revision)
-	if errors.Is(err, signal.ErrOldGroup) {
-		// Members can tell of any revision they like. Signal's server was asked just
-		// now, and what it has is the newest there is.
-		group, err = c.Group(ctx, string(chat.Group), 0)
-	}
+	group, err := m.readGroup(ctx, c, chatOf{accountID, chat.String()}, string(chat.Group), noted.Revision)
 	switch {
 	case err != nil:
 		return timer{}, fmt.Errorf("read the group: %w", err)
@@ -300,13 +302,56 @@ func (m *Manager) prepareChat(
 	return timer{seconds: group.Timer}, nil
 }
 
+// noSuchRevision is the lowest revision Signal's server did not have when it was asked.
+type noSuchRevision struct {
+	revision uint32
+	asked    time.Time
+}
+
+// readGroup reads a group at the noted revision, or at the server's if that is older.
+// Members can tell of any revision they like: one the server does not have must neither
+// close the group to the account nor make each of its sends ask the server.
+func (m *Manager) readGroup(ctx context.Context, c signal.Client, key chatOf, id string, noted uint32) (*signal.Group, error) {
+	if m.isMissing(key, noted) {
+		return c.Group(ctx, id, 0)
+	}
+	group, err := c.Group(ctx, id, noted)
+	if !errors.Is(err, signal.ErrOldGroup) {
+		return group, err
+	}
+	// The server was asked just now, and what the client has is the newest there is.
+	if group, err = c.Group(ctx, id, 0); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.missing[key] = noSuchRevision{noted, m.Now()}
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
+	defer cancel()
+	if err := m.DB.LowerRevision(ctx, key.accountID, key.chat, noted, group.Revision); err != nil {
+		m.Log.Warn().Err(logid.Error(err)).Str("account", logid.Short(key.accountID)).
+			Msg("A revision the group does not have stays noted")
+	}
+	return group, nil
+}
+
+// isMissing says whether the server did not have such a revision within the last
+// minute. It forgets what is older.
+func (m *Manager) isMissing(key chatOf, revision uint32) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	maps.DeleteFunc(m.missing, func(_ chatOf, r noSuchRevision) bool { return m.Now().Sub(r.asked) >= askAgainAfter })
+	r, known := m.missing[key]
+	return known && revision >= r.revision
+}
+
 func (m *Manager) notedChat(ctx context.Context, accountID, chat string) (store.Chat, error) {
 	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
 	defer cancel()
 	return m.DB.Chat(ctx, accountID, chat)
 }
 
-// Sent returns what is known of a send of the last 24 hours, or ErrUnknownSend. The
+// Sent returns what is known of a send of the last 8 days, or ErrUnknownSend. The
 // other errors are those of SendContent.
 func (m *Manager) Sent(ctx context.Context, accountID, chat, kind string, timestamp int64) (SendResult, error) {
 	if _, err := checkChat(chat); err != nil {

@@ -79,7 +79,7 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 	}
 
 	r := store.SendResult{State: store.SendUnknown, Error: SendNetwork}
-	if !begun {
+	if !begun || errors.Is(err, signal.ErrNotSent) {
 		r.State = store.SendFailed
 	}
 	switch {
@@ -93,19 +93,22 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 	return r
 }
 
-// try runs one attempt to send, for at most the given time. do calls begin right
-// before it gives the message to the library, and stops there if that is false. After
-// the time is over nothing begins any more, and what had begun is unknown; if the
-// library then answers something certain all the same, late gets it, unless it is nil.
+// try runs one attempt to send, and waits for it for the given time. do calls begin
+// right before it gives the message to the library, and stops there if that is false.
+// After the time is over nothing begins any more, and what had begun is unknown.
+//
+// Without late, that is cut then. Otherwise it may go on until attemptWithin, because
+// cutting it is what would leave some of a group without the message, and late gets
+// what becomes of it, if that is certain.
 func (m *Manager) try(
 	within time.Duration, do func(ctx context.Context, begin func() bool) (signal.Outcome, error), late func(store.SendResult),
 ) store.SendResult {
 	const begun, over = 1, 2
 	var stage atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	result := make(chan store.SendResult, 1)
 	go func() {
+		defer cancel()
 		o, err := m.guarded(func() (signal.Outcome, error) {
 			return do(ctx, func() bool { return stage.CompareAndSwap(0, begun) })
 		})
@@ -117,11 +120,21 @@ func (m *Manager) try(
 	case <-m.After(within):
 	}
 	if stage.CompareAndSwap(0, over) {
+		cancel()
 		return store.SendResult{State: store.SendFailed, Error: SendTimeout}
 	}
-	if late != nil {
+	if late == nil {
+		cancel()
+	} else {
 		go func() {
-			if r := <-result; r.State != store.SendUnknown {
+			var r store.SendResult
+			select {
+			case r = <-result:
+			case <-m.After(attemptWithin - within):
+				cancel()
+				r = <-result // the library may have an answer all the same
+			}
+			if r.State != store.SendUnknown {
 				late(r)
 			}
 		}()

@@ -135,6 +135,8 @@ type Manager struct {
 	endOnce sync.Once
 
 	sends queue
+	// missing is guarded by mu.
+	missing map[chatOf]noSuchRevision
 
 	// unlinkFailed is used by the reaper's goroutine only.
 	unlinkFailed map[string]unlinkFailure
@@ -167,6 +169,7 @@ func New(deps Deps) *Manager {
 		Deps:         deps,
 		accounts:     make(map[string]*account),
 		over:         make(chan struct{}),
+		missing:      make(map[chatOf]noSuchRevision),
 		unlinkFailed: make(map[string]unlinkFailure),
 		rebind:       deps.DB.Rebind,
 	}

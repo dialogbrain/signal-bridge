@@ -340,6 +340,13 @@ func TestLossOfTheLockShortensAStop(t *testing.T) {
 	<-told
 }
 
+// Somebody who sends a body byte by byte does not keep a connection for ever.
+func TestReadingARequestHasALimit(t *testing.T) {
+	if s := newServer(http.NotFoundHandler()); s.ReadTimeout != 30*time.Second || s.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("limits = %v and %v for the header, want 30 s and 10 s", s.ReadTimeout, s.ReadHeaderTimeout)
+	}
+}
+
 // Whoever changes one of these has to look at the others, and at the README.
 func TestTimes(t *testing.T) {
 	stop := accountsWithin + requestsWithin + store.ReleaseWithin + store.CloseWithin

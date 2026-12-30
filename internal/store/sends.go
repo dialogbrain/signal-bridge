@@ -22,8 +22,9 @@ const (
 	SendUnknown = "unknown"
 )
 
-// sendsKept is how long it is known what became of a send.
-const sendsKept = 24 * time.Hour
+// sendsKept is how long it is known what became of a send: longer than the 7 days for
+// which the same request can be repeated.
+const sendsKept = 8 * 24 * time.Hour
 
 var (
 	// ErrTimestampReused: something else was sent to the chat with this time.
@@ -155,7 +156,7 @@ func (d *DB) InterruptSends(ctx context.Context, code string) (int64, error) {
 		`UPDATE sends SET state = $1, error = $2 WHERE state = $3`, SendUnknown, code, SendRunning)
 }
 
-// PruneSends removes the sends begun more than 24 hours ago.
+// PruneSends removes the sends begun more than 8 days ago.
 func (d *DB) PruneSends(ctx context.Context) (int64, error) {
 	return d.affected(ctx, "prune sends",
 		`DELETE FROM sends WHERE created_at < now() - make_interval(secs => $1)`, sendsKept.Seconds())

@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/http"
 	"os"
 	"regexp"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +53,10 @@ const (
 // connection of somebody who has asked too often.
 const closedForRate = websocket.StatusCode(4008)
 
+// toNobodyInGroup begins the library's error when each member was tried alone. It has
+// the error of one of them, and an "unregistered" only if that is so for all.
+const toNobodyInGroup = "failed to send to any group members:"
+
 var (
 	e164 = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 	// sendAnswer finds the status of Signal's answer to a send, which the library tells
@@ -61,6 +65,10 @@ var (
 	// others.
 	sendAnswer = regexp.MustCompile(`^(?:rate limited by server \((?:multi-recipient )?send returned|` +
 		`unexpected status code(?: while sending:)?) (\d{3})(?:, retry after (\d+)s)?`)
+	// keysAnswer finds Signal's answer to the request for somebody's keys, which comes
+	// before the first message to them. After an answer to a message the library wraps
+	// this error, so that it does not match.
+	keysAnswer = regexp.MustCompile(`^error decoding response body: unexpected response status (\d{3})`)
 
 	errStillStopping   = errors.New("the Signal library still uses the keys")
 	errNobodyReached   = errors.New("Signal has taken the message for nobody")
@@ -456,17 +464,37 @@ func (c *libClient) Send(ctx context.Context, chat string, content *signalpb.Con
 		return Outcome{}, err
 	}
 	return call(ctx, c, func(ctx context.Context) (Outcome, error) {
+		var watch retryWatch
+		ctx = watch.logger(c.ownLog).WithContext(ctx)
+		var o Outcome
+		var err error
 		if to.Group != "" {
-			return groupOutcome(c.lib.SendGroupMessage(ctx, to.Group, content))
+			o, err = groupOutcome(c.lib.SendGroupMessage(ctx, to.Group, content))
+		} else {
+			o, err = privateOutcome(c.lib.SendMessage(ctx, to.User, content), to.User.UUID == c.aci)
 		}
-		return privateOutcome(c.lib.SendMessage(ctx, to.User, content), to.User.UUID == c.aci)
+		if err != nil && watch.unclear() {
+			err = afterRetry(err)
+		}
+		return o, err
 	}, &c.sends)
+}
+
+// afterRetry makes an error one after which somebody may have the message, whatever
+// the last try has ended with.
+func afterRetry(err error) error {
+	for _, ended := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, ended) {
+			return fmt.Errorf("%w after another try: %v", ended, err)
+		}
+	}
+	return fmt.Errorf("after another try: %v", err)
 }
 
 func privateOutcome(result signalmeow.SendMessageResult, toSelf bool) (Outcome, error) {
 	switch {
 	case !result.WasSuccessful:
-		return Outcome{}, sendError(cmp.Or(result.Error, errNobodyReached))
+		return Outcome{}, sendError(cmp.Or(result.Error, errNobodyReached), false)
 	case toSelf:
 		return Outcome{}, nil
 	}
@@ -475,33 +503,49 @@ func privateOutcome(result signalmeow.SendMessageResult, toSelf bool) (Outcome, 
 
 func groupOutcome(result *signalmeow.GroupMessageSendResult, err error) (Outcome, error) {
 	if err != nil {
-		return Outcome{}, sendError(err)
+		return Outcome{}, sendError(err, true)
 	}
 	o := Outcome{Delivered: len(result.SuccessfullySentTo), Missed: len(result.FailedToSendTo)}
 	if o.Delivered == 0 && o.Missed > 0 {
-		return Outcome{}, sendError(cmp.Or(result.FailureError(), errNobodyReached))
+		return Outcome{}, sendError(cmp.Or(result.FailureError(), errNobodyReached), true)
 	}
 	return o, nil // nobody at all: the group has no other member
 }
 
-// sendError tells a refusal, after which nobody has got the message, from what leaves
-// that open.
-func sendError(err error) error {
-	answer := sendAnswer.FindStringSubmatch(err.Error())
-	if answer == nil {
-		if errors.Is(err, signalmeow.ErrRateLimited) {
-			return errors.New(err.Error()) // no longer one that says it was refused
-		}
-		return err
+// sendError tells what says that nobody has got the message from what leaves that
+// open.
+func sendError(err error, group bool) error {
+	text := err.Error()
+	switch {
+	case group && errors.Is(err, signalmeow.ErrUnregisteredUser) && !strings.HasPrefix(text, toNobodyInGroup):
+		// Signal has refused the message because somebody has other devices now, and that
+		// one is gone. The library knows it now, and leaves them out the next time.
+		return fmt.Errorf("%w: %v", ErrNotSent, err)
+	case !group && strings.HasPrefix(text, "error sending request:"): // the one for the keys
+		return fmt.Errorf("%w: %w", ErrNotSent, err)
 	}
-	seconds, _ := strconv.ParseInt(answer[2], 10, 32)
-	switch status, _ := strconv.Atoi(answer[1]); {
-	case status == http.StatusPreconditionRequired:
+	if answer := keysAnswer.FindStringSubmatch(text); answer != nil && !group {
+		switch answer[1] {
+		case "413", "429":
+			return &RateLimited{}
+		case "428":
+			return &RateLimited{Challenge: true}
+		}
+		return fmt.Errorf("%w: %v", ErrNotSent, err)
+	}
+	answer := sendAnswer.FindStringSubmatch(text)
+	switch {
+	case answer != nil && answer[1] == "428":
+		seconds, _ := strconv.ParseInt(answer[2], 10, 32)
 		return &RateLimited{RetryAfter: time.Duration(seconds) * time.Second, Challenge: true}
-	case errors.Is(err, signalmeow.ErrRateLimited):
+	case answer != nil && answer[1] == "429":
 		return &RateLimited{}
-	case status/100 == 4:
-		return fmt.Errorf("%w: %w", ErrRefused, err)
+	case answer != nil && answer[1][0] == '4':
+		// Also 413, which the library takes for a rate limit: Signal's server answers so
+		// when the message is too large.
+		return fmt.Errorf("%w: %v", ErrRefused, err)
+	case errors.Is(err, signalmeow.ErrRateLimited):
+		return errors.New(text) // no longer one that says it was refused
 	}
 	return err
 }

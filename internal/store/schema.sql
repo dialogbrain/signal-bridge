@@ -70,8 +70,8 @@ CREATE TABLE IF NOT EXISTS history_events (
 );
 CREATE INDEX IF NOT EXISTS history_events_batch_idx ON history_events (batch_id, id);
 
--- What became of each message, edit, deletion and reaction we sent (kind), for 24
--- hours. ts is its time in Unix milliseconds, content a hash of what was asked for
+-- What became of each message, edit, deletion and reaction we sent (kind), for 8
+-- days. ts is its time in Unix milliseconds, content a hash of what was asked for
 -- and attempt the last try to send it. state is in_progress, sent, failed (nobody
 -- has got it, for certain) or unknown.
 CREATE TABLE IF NOT EXISTS sends (
