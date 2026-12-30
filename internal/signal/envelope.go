@@ -3,6 +3,7 @@ package signal
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -16,14 +17,14 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 )
 
-// maxEnds is how many clients in a row one envelope may end by breaking something.
+// maxEnds is how many clients in a row one envelope may end by a panic.
 const maxEnds = 5
 
 // envelopeOf returns the envelope of Signal that the library works on with ctx,
 // or the zero value if it is none.
 //
 // The library passes no envelope on, but gives the logger in the context both of
-// its times, before it does anything else with it. TestEnvelopeThatBreaksSomething
+// its times, before it does anything else with it. TestEnvelopeTheHandlerPanicsOn
 // fails when a new version no longer does.
 func envelopeOf(ctx context.Context) LostEnvelope {
 	var line bytes.Buffer
@@ -75,8 +76,16 @@ func (b eventBuffer) ClearBufferedEventPlaintext(ctx context.Context, hash [32]b
 func (c *libClient) envelopeOfEvent(e events.SignalEvent) LostEnvelope {
 	switch e := e.(type) {
 	case *events.Receipt:
-		if e.Content.GetType() == signalpb.ReceiptMessage_DELIVERY { // may be Signal's own
-			return LostEnvelope{}
+		if e.Content.GetType() == signalpb.ReceiptMessage_DELIVERY {
+			// Signal's own come before the library says which envelope it is at. So they
+			// are all told apart by what is in them.
+			var sent time.Time
+			times := e.Content.GetTimestamp()
+			if len(times) > 0 {
+				sent = time.UnixMilli(int64(times[0]))
+			}
+			sum := sha256.Sum256(fmt.Append(nil, e.Sender, e.Content.GetType(), times))
+			return LostEnvelope{ID: fmt.Sprintf("receipt:%x", sum[:16]), SentAt: sent}
 		}
 	case *events.ContactList:
 		if e.IsFromDB {
@@ -91,13 +100,14 @@ func (c *libClient) envelopeOfEvent(e events.SignalEvent) LostEnvelope {
 	return LostEnvelope{}
 }
 
-// letGo decides about an envelope that has made something break: the handler has
-// panicked, or a statement has failed in a way no outage explains. Usually it
-// returns false, and the client ends, for Signal to send the envelope again. One
-// that has ended 5 clients in a row is let go, once its loss is recorded.
+// letGo decides about an envelope the handler has panicked on. Usually it returns
+// false, and the client ends, for Signal to send the envelope again. One that has
+// ended 5 clients in a row is let go, once its loss is recorded.
 //
-// Nothing else is ever let go. What may be an outage is tried again for as long as
-// it lasts, and a refusal of the handler means one.
+// Nothing else is ever let go. What could not be stored is tried again for as long
+// as that lasts, whatever the database's error: none tells for certain that it is
+// about the envelope and not about the server. A refusal of the handler means the
+// same.
 func (c *libClient) letGo(e LostEnvelope) bool {
 	if e.ID == "" {
 		return false

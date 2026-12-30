@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,10 +38,8 @@ var ErrNoDevice = errors.New("no device is stored for the Signal account")
 type DeviceKeys struct {
 	Device *signalstore.Device
 	// OnFailure, unless nil, is told of every connection, statement or commit that
-	// has failed, before the one who asked for it is. ctx is that of the one who
-	// asked. aboutTheEvent: the error can only come from what was asked, not from an
-	// outage. Set it before Device is used.
-	OnFailure func(ctx context.Context, err error, aboutTheEvent bool)
+	// has failed, before the one who asked for it is. Set it before Device is used.
+	OnFailure func(err error)
 
 	db *sql.DB
 }
@@ -78,24 +75,10 @@ func (k *DeviceKeys) Close() {
 	}
 }
 
-func (k *DeviceKeys) failed(ctx context.Context, err error, aboutTheEvent bool) {
+func (k *DeviceKeys) failed(ctx context.Context, err error) {
 	if k.OnFailure != nil && ctx.Err() == nil {
-		k.OnFailure(ctx, err, aboutTheEvent)
+		k.OnFailure(err)
 	}
-}
-
-// outages are the classes of Postgres's errors that can come from the state of the
-// server or from our own deployment, whatever was asked: connection, transaction
-// state (a server that only reads), authorization, catalog and schema names,
-// serialization, missing tables and columns, resources, limits (the server's
-// transaction ids among them), locks, an operator, the system.
-var outages = []string{"08", "25", "28", "3D", "3F", "40", "42", "53", "54", "55", "57", "58"}
-
-// aboutTheEvent says whether the failure of a statement can only come from what was
-// asked.
-func aboutTheEvent(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && len(pgErr.Code) == 5 && !slices.Contains(outages, pgErr.Code[:2])
 }
 
 // aboutTheValues says whether a statement has failed because of the values it was
@@ -132,7 +115,7 @@ type keysConnector struct {
 func (c keysConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
-		c.keys.failed(ctx, err, false)
+		c.keys.failed(ctx, err)
 		return nil, err
 	}
 	return &keysConn{Conn: conn.(*stdlib.Conn), keys: c.keys}, nil
@@ -160,7 +143,7 @@ func (c *keysConn) statement(ctx context.Context, err error) error {
 	if c.spoilt && errors.As(err, &pgErr) && pgErr.Code == "25P02" { // in a failed transaction
 		return err
 	}
-	c.keys.failed(ctx, err, aboutTheEvent(err))
+	c.keys.failed(ctx, err)
 	return err
 }
 
@@ -169,7 +152,7 @@ func (c *keysConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 	// The context given here is also the one of the COMMIT or ROLLBACK.
 	tx, err := c.Conn.BeginTx(context.WithoutCancel(ctx), opts)
 	if err != nil {
-		c.keys.failed(ctx, err, false)
+		c.keys.failed(ctx, err)
 		return nil, err
 	}
 	return keysTx{tx, ctx, c}, nil
@@ -208,7 +191,7 @@ func (t keysTx) Commit() error {
 	case aboutTheValues(err, true): // a constraint that is checked only now
 		return fmt.Errorf("%w: %w", ErrBadValue, err)
 	}
-	t.conn.keys.failed(t.ctx, err, aboutTheEvent(err))
+	t.conn.keys.failed(t.ctx, err)
 	return err
 }
 

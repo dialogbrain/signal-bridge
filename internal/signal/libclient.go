@@ -97,7 +97,7 @@ var (
 // The status is NotStored, and Signal sends everything that was not confirmed
 // again to the next client, in order.
 //
-// An envelope that breaks something every time would keep that going for ever: see
+// An envelope the handler panics on every time would keep that going for ever: see
 // letGo.
 type libClient struct {
 	lib     *signalmeow.Client
@@ -159,7 +159,7 @@ func NewFactory(
 		}
 		c.log = libraryLog(c.ownLog)
 		c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
-		keys.OnFailure = c.storageFailed
+		keys.OnFailure = c.giveUp
 		keys.Device.RecipientStore = recipientStore{keys.Device.RecipientStore, c}
 		keys.Device.EventBuffer = eventBuffer{keys.Device.EventBuffer, c}
 		c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
@@ -288,13 +288,6 @@ func (c *libClient) giveUp(err error) {
 	default:
 	}
 	c.end()
-}
-
-// storageFailed is told of a failure of the database, before the library is.
-func (c *libClient) storageFailed(ctx context.Context, err error, aboutTheEvent bool) {
-	if !aboutTheEvent || c.isStopping() || !c.letGo(envelopeOf(ctx)) {
-		c.giveUp(err)
-	}
 }
 
 func (c *libClient) isStopping() bool {

@@ -159,7 +159,7 @@ func TestCloseWaitsForAStatementThatWasCut(t *testing.T) {
 // reported makes k count its failures, and returns how many there were.
 func reported(k *DeviceKeys) func() int {
 	var n atomic.Int32
-	k.OnFailure = func(context.Context, error, bool) { n.Add(1) }
+	k.OnFailure = func(error) { n.Add(1) }
 	return func() int { return int(n.Load()) }
 }
 
@@ -231,21 +231,18 @@ func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
 	}
 }
 
-func TestWhatPointsAtTheEvent(t *testing.T) {
+func TestErrorsThatAreFailures(t *testing.T) {
 	d, ctx := TestDB(t), context.Background()
 	k := openTestDevice(t, d)
 	defer k.Close()
-	for code, want := range map[string]bool{
-		"XX000": true, "0A000": true, "P0001": true, // an error in what was asked
-		"08006": false, "25006": false, "28000": false, "40001": false, "40P01": false, "53100": false,
-		"53200": false, "54000": false, "55P03": false, "57014": false, "57P03": false, "58030": false,
-		"3D000": false, "3F000": false, "42P01": false, "42703": false, // our own deployment
+	for _, code := range []string{
+		"XX000", "XX001", "XX002", "0A000", "P0001", "08006", "25006", "28000", "40001", "40P01", "53100",
+		"53200", "54000", "55P03", "57014", "57P03", "58030", "3D000", "3F000", "42P01", "42703",
 	} {
-		var reported, about bool
-		k.OnFailure = func(_ context.Context, _ error, aboutTheEvent bool) { reported, about = true, aboutTheEvent }
+		failures := reported(k)
 		_, err := k.db.ExecContext(ctx, `DO $$ BEGIN RAISE EXCEPTION 'made to fail' USING ERRCODE = '`+code+`'; END $$`)
-		if err == nil || !reported || about != want || errors.Is(err, ErrBadValue) {
-			t.Errorf("%s: %v, reported %v, about the event %v, want %v", code, err, reported, about, want)
+		if n := failures(); err == nil || n != 1 || errors.Is(err, ErrBadValue) {
+			t.Errorf("%s: %v, reported %d times, want once", code, err, n)
 		}
 	}
 }

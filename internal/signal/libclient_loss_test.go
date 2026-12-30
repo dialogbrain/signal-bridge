@@ -428,27 +428,46 @@ func panics(on string) func(events.SignalEvent) bool {
 	}
 }
 
-// An envelope that makes something break every time does not stop its account for
-// good. Its loss is recorded.
-func TestEnvelopeThatBreaksSomething(t *testing.T) {
+// panicsOnReceipts is a handler that panics on every receipt.
+func panicsOnReceipts(e events.SignalEvent) bool {
+	if _, ok := e.(*events.Receipt); ok {
+		panic("on a receipt")
+	}
+	return true
+}
+
+// delivered is a delivery receipt for the messages of these times.
+func (r *clientRig) delivered(t *testing.T, from *signalstore.Device, times ...uint64) *signalpb.Envelope {
+	t.Helper()
+	return encrypt(t, from, r.device, &signalpb.Content{Content: &signalpb.Content_ReceiptMessage{
+		ReceiptMessage: &signalpb.ReceiptMessage{Type: signalpb.ReceiptMessage_DELIVERY.Enum(), Timestamp: times},
+	}})
+}
+
+// An envelope the handler panics on every time does not stop its account for good.
+// Its loss is recorded.
+func TestEnvelopeTheHandlerPanicsOn(t *testing.T) {
 	for name, c := range map[string]struct {
 		envelope func(t *testing.T, r *clientRig) *signalpb.Envelope
-		breaks   func(t *testing.T, r *clientRig)
+		handler  func(events.SignalEvent) bool
 	}{
-		"the handler": {
-			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") },
-			func(_ *testing.T, r *clientRig) { r.store = panics("hello") },
+		"a message": {
+			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") }, panics("hello"),
 		},
-		"a statement": {(func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.withKey(t) }),
-			func(t *testing.T, r *clientRig) {
-				r.failWith(t, "XX000", "signalmeow_recipients", keySevens)
-			},
-		},
+		"somebody's delivery receipt": {func(t *testing.T, r *clientRig) *signalpb.Envelope {
+			return r.delivered(t, r.peer, 1735689600000, math.MaxUint64)
+		}, panicsOnReceipts},
+		"Signal's own delivery receipt": {func(_ *testing.T, r *clientRig) *signalpb.Envelope {
+			return &signalpb.Envelope{
+				Type:            signalpb.Envelope_SERVER_DELIVERY_RECEIPT.Enum(),
+				SourceServiceId: proto.String(r.peer.ACI.String()), ClientTimestamp: proto.Uint64(1735689600000),
+			}
+		}, panicsOnReceipts},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newClientRig(t)
 			e := c.envelope(t, r)
-			c.breaks(t, r)
+			r.store = c.handler
 			r.ends(t, e, 5)
 			r.noneLost(t)
 
@@ -476,6 +495,17 @@ func TestEnvelopeThatBreaksSomething(t *testing.T) {
 			r.noneLost(t)
 		})
 	}
+}
+
+func TestDeliveryReceiptsAreCountedApart(t *testing.T) {
+	r := newClientRig(t)
+	r.store = panicsOnReceipts
+	other := r.stored(t, "c")
+	introduce(t, other, r.device)
+	r.ends(t, r.delivered(t, r.peer, 1000, 2000), 5)
+	r.ends(t, r.delivered(t, r.peer, 1000, 3000), 1)
+	r.ends(t, r.delivered(t, other, 1000, 2000), 1)
+	r.noneLost(t)
 }
 
 // failWith is failOn with an error of this SQLSTATE.
@@ -519,30 +549,38 @@ func (r *clientRig) wantOutbox(t *testing.T, messages, losses int) {
 	}
 }
 
-// However long the database is away: what comes meanwhile is only late.
+// Whatever the database fails with, and for however long: what comes meanwhile is
+// only late.
 func TestOutageLosesNothing(t *testing.T) {
-	message := func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") }
-	for name, c := range map[string]struct {
+	type outage struct {
 		envelope func(t *testing.T, r *clientRig) *signalpb.Envelope
 		breaks   func(t *testing.T, r *clientRig) (repair func())
-	}{
+	}
+	message := func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") }
+	outages := map[string]outage{
 		"the outbox is locked": {message, func(t *testing.T, r *clientRig) func() { return store.TestLockTable(t, r.db, "outbox") }},
 		"the disk is full, for the outbox": {message, func(t *testing.T, r *clientRig) func() {
 			return r.failWith(t, "53100", "outbox", "")
 		}},
-		"the disk is full, for the library": {
+	}
+	for name, code := range map[string]string{
+		"disk full": "53100", "quota or internal error": "XX000", "damaged data": "XX001",
+		"not supported": "0A000", "no such table": "42P01",
+	} {
+		outages[name+", for the library"] = outage{
 			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.withKey(t) },
 			func(t *testing.T, r *clientRig) func() {
-				return r.failWith(t, "53100", "signalmeow_recipients", keySevens)
+				return r.failWith(t, code, "signalmeow_recipients", keySevens)
 			},
-		},
-	} {
+		}
+	}
+	for name, c := range outages {
 		t.Run(name, func(t *testing.T) {
 			r := newClientRig(t)
 			r.intake(t)
 			e := c.envelope(t, r)
 			repair := c.breaks(t, r)
-			r.ends(t, e, 7)
+			r.ends(t, e, 11)
 
 			// It is over just after the message was refused once more.
 			client, conn, statuses := r.connect(t)
