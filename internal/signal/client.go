@@ -102,7 +102,7 @@ type Client interface {
 // status NotStored: so it answers true to what is not worth storing.
 type Factory func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error)
 
-// LostEnvelope is something Signal has sent that could not be stored in any of
+// LostEnvelope is something Signal has sent that has made something break in each of
 // several tries. The client goes on without it, so that it does not stop its
 // account for good.
 type LostEnvelope struct {

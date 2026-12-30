@@ -35,6 +35,8 @@ type clientRig struct {
 	// lost gets every LostEnvelope; storeLost says what is answered.
 	lost      chan LostEnvelope
 	storeLost bool
+	// recordLost, if set, is asked instead.
+	recordLost func(e LostEnvelope) bool
 	// Sending on these ends a wait of a client.
 	stopOver, sendsOver, answersOver, refusalOver, endOver chan time.Time
 }
@@ -73,6 +75,9 @@ func (r *clientRig) client(t *testing.T) *libClient {
 	lost := func(_ context.Context, account string, e LostEnvelope) bool {
 		if account != "a" {
 			t.Errorf("an envelope of %q is lost, want a", account)
+		}
+		if r.recordLost != nil {
+			return r.recordLost(e)
 		}
 		r.lost <- e
 		return r.storeLost

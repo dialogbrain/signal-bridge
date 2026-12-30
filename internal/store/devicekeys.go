@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,10 @@ import (
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/util/dbutil"
 )
+
+// ErrBadValue: a statement has failed because of the values it was given, and would
+// on every other try.
+var ErrBadValue = errors.New("the database cannot take the value")
 
 // ErrNoDevice: no keys are stored for the Signal account.
 var ErrNoDevice = errors.New("no device is stored for the Signal account")
@@ -35,9 +40,9 @@ type DeviceKeys struct {
 	Device *signalstore.Device
 	// OnFailure, unless nil, is told of every connection, statement or commit that
 	// has failed, before the one who asked for it is. ctx is that of the one who
-	// asked; byStatement: it was not for want of a connection. Set it before Device
-	// is used.
-	OnFailure func(ctx context.Context, err error, byStatement bool)
+	// asked. aboutTheEvent: the error can only come from what was asked, not from an
+	// outage. Set it before Device is used.
+	OnFailure func(ctx context.Context, err error, aboutTheEvent bool)
 
 	db *sql.DB
 }
@@ -73,11 +78,24 @@ func (k *DeviceKeys) Close() {
 	}
 }
 
-// failed reports that a connection, BEGIN or COMMIT has failed.
-func (k *DeviceKeys) failed(ctx context.Context, err error, byStatement bool) {
-	if err != nil && k.OnFailure != nil && ctx.Err() == nil {
-		k.OnFailure(ctx, err, byStatement)
+func (k *DeviceKeys) failed(ctx context.Context, err error, aboutTheEvent bool) {
+	if k.OnFailure != nil && ctx.Err() == nil {
+		k.OnFailure(ctx, err, aboutTheEvent)
 	}
+}
+
+// outages are the classes of Postgres's errors that can come from the state of the
+// server or from our own deployment, whatever was asked: connection, transaction
+// state (a server that only reads), authorization, catalog and schema names,
+// serialization, missing tables and columns, resources, limits (the server's
+// transaction ids among them), locks, an operator, the system.
+var outages = []string{"08", "25", "28", "3D", "3F", "40", "42", "53", "54", "55", "57", "58"}
+
+// aboutTheEvent says whether the failure of a statement can only come from what was
+// asked.
+func aboutTheEvent(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && len(pgErr.Code) == 5 && !slices.Contains(outages, pgErr.Code[:2])
 }
 
 // aboutTheValues says whether a statement has failed because of the values it was
@@ -128,20 +146,22 @@ type keysConn struct {
 	spoilt bool
 }
 
-// statement reports the error of a statement, if it is a failure.
-func (c *keysConn) statement(ctx context.Context, err error) {
+// statement returns the error of a statement as the caller gets it, after it has
+// reported it if it is a failure.
+func (c *keysConn) statement(ctx context.Context, err error) error {
 	if err == nil {
-		return
+		return nil
 	}
 	if aboutTheValues(err, c.Conn.Conn().IsClosed()) {
 		c.spoilt = true
-		return
+		return fmt.Errorf("%w: %w", ErrBadValue, err)
 	}
 	var pgErr *pgconn.PgError
 	if c.spoilt && errors.As(err, &pgErr) && pgErr.Code == "25P02" { // in a failed transaction
-		return
+		return err
 	}
-	c.keys.failed(ctx, err, true)
+	c.keys.failed(ctx, err, aboutTheEvent(err))
+	return err
 }
 
 func (c *keysConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -157,15 +177,13 @@ func (c *keysConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 
 func (c *keysConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	result, err := c.Conn.ExecContext(context.WithoutCancel(ctx), query, args)
-	c.statement(ctx, err)
-	return result, err
+	return result, c.statement(ctx, err)
 }
 
 func (c *keysConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	rows, err := c.Conn.QueryContext(context.WithoutCancel(ctx), query, args)
 	if err != nil {
-		c.statement(ctx, err)
-		return nil, err
+		return nil, c.statement(ctx, err)
 	}
 	return keysRows{rows.(*stdlib.Rows), ctx, c}, nil
 }
@@ -184,10 +202,13 @@ type keysTx struct {
 
 func (t keysTx) Commit() error {
 	err := t.Tx.Commit()
-	if t.conn.spoilt && errors.Is(err, pgx.ErrTxCommitRollback) || aboutTheValues(err, true) {
-		return err // the second is a constraint that is checked only now
+	switch {
+	case err == nil, t.conn.spoilt && errors.Is(err, pgx.ErrTxCommitRollback):
+		return err
+	case aboutTheValues(err, true): // a constraint that is checked only now
+		return fmt.Errorf("%w: %w", ErrBadValue, err)
 	}
-	t.conn.keys.failed(t.ctx, err, true)
+	t.conn.keys.failed(t.ctx, err, aboutTheEvent(err))
 	return err
 }
 
@@ -199,18 +220,16 @@ type keysRows struct {
 
 func (r keysRows) Next(dest []driver.Value) error {
 	err := r.Rows.Next(dest)
-	if err != io.EOF {
-		r.conn.statement(r.ctx, err)
+	if err == io.EOF {
+		return err // database/sql compares it
 	}
-	return err
+	return r.conn.statement(r.ctx, err)
 }
 
 // Close reads what is left, for a caller that wanted one row only, and so can
 // meet the statement's error.
 func (r keysRows) Close() error {
-	err := r.Rows.Close()
-	r.conn.statement(r.ctx, err)
-	return err
+	return r.conn.statement(r.ctx, r.Rows.Close())
 }
 
 // openClientPool makes the pool the DeviceKeys borrow from. It connects when a

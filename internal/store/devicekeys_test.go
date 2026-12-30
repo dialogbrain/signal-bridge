@@ -231,6 +231,25 @@ func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
 	}
 }
 
+func TestWhatPointsAtTheEvent(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	k := openTestDevice(t, d)
+	defer k.Close()
+	for code, want := range map[string]bool{
+		"XX000": true, "0A000": true, "P0001": true, // an error in what was asked
+		"08006": false, "25006": false, "28000": false, "40001": false, "40P01": false, "53100": false,
+		"53200": false, "54000": false, "55P03": false, "57014": false, "57P03": false, "58030": false,
+		"3D000": false, "3F000": false, "42P01": false, "42703": false, // our own deployment
+	} {
+		var reported, about bool
+		k.OnFailure = func(_ context.Context, _ error, aboutTheEvent bool) { reported, about = true, aboutTheEvent }
+		_, err := k.db.ExecContext(ctx, `DO $$ BEGIN RAISE EXCEPTION 'made to fail' USING ERRCODE = '`+code+`'; END $$`)
+		if err == nil || !reported || about != want || errors.Is(err, ErrBadValue) {
+			t.Errorf("%s: %v, reported %v, about the event %v, want %v", code, err, reported, about, want)
+		}
+	}
+}
+
 // There is no answer of Postgres then, as for a value pgx cannot send.
 func TestCutConnectionIsReported(t *testing.T) {
 	d, ctx := TestDB(t), context.Background()
@@ -314,8 +333,10 @@ func TestWhatIsNoFailure(t *testing.T) {
 			k := openTestDevice(t, d)
 			defer k.Close()
 			failures := reported(k)
-			if use(k) == nil {
+			if err := use(k); err == nil {
 				t.Error("no error")
+			} else if bad := name != "caller that has given up" && name != "in a transaction that goes on"; errors.Is(err, ErrBadValue) != bad {
+				t.Errorf("error = %v, want it to be ErrBadValue: %v", err, bad)
 			}
 			if n := failures(); n != 0 {
 				t.Errorf("%d failures reported, want none", n)

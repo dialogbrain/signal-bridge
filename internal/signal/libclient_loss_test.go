@@ -382,130 +382,270 @@ func TestHistoryThatCannotBeRead(t *testing.T) {
 	}
 }
 
-// Whatever is wrong with an envelope, it does not stop its account for good.
-func TestEnvelopeThatCanNeverBeStored(t *testing.T) {
-	profileKey := bytes.Repeat([]byte{7}, libsignalgo.ProfileKeyLength)
-	message := func(r *clientRig, t *testing.T) *signalpb.Envelope {
-		m := text("hello").GetDataMessage()
-		m.ProfileKey = profileKey
-		return r.fromPhone(t, r.sentTo(m))
+const keySevens = `WHEN (NEW.profile_key = decode(repeat('07', 32), 'hex'))`
+
+// withKey is a message of the user's own that makes the library store a profile
+// key, before it hands the message on. It confirms the message even if it cannot.
+func (r *clientRig) withKey(t *testing.T) *signalpb.Envelope {
+	t.Helper()
+	m := text("hello").GetDataMessage()
+	m.ProfileKey = bytes.Repeat([]byte{7}, libsignalgo.ProfileKeyLength)
+	return r.fromPhone(t, r.sentTo(m))
+}
+
+// ends has the envelope end one client after another.
+func (r *clientRig) ends(t *testing.T, e *signalpb.Envelope, times int) {
+	t.Helper()
+	for range times {
+		client, conn, statuses := r.connect(t)
+		conn.deliver(e)
+		wantStatus(t, statuses, NotStored)
+		stop(t, client)
+		r.server.wantUnconfirmed(t)
 	}
-	failing := func(t *testing.T, r *clientRig) {
-		r.failOn(t, "INSERT OR UPDATE", "signalmeow_recipients", `WHEN (NEW.profile_key = decode(repeat('07', 32), 'hex'))`)
+}
+
+func (r *clientRig) noneLost(t *testing.T) {
+	t.Helper()
+	if len(r.lost) != 0 {
+		t.Errorf("lost: %+v", <-r.lost)
 	}
-	// ends has the envelope end one client after another.
-	ends := func(t *testing.T, r *clientRig, e *signalpb.Envelope, times int) {
-		t.Helper()
-		for range times {
+}
+
+func (r *clientRig) forgetEvents() {
+	for len(r.events) > 0 {
+		<-r.events
+	}
+}
+
+// panics is a handler that panics on this message.
+func panics(on string) func(events.SignalEvent) bool {
+	return func(e events.SignalEvent) bool {
+		if chat, ok := e.(*events.ChatEvent); ok && chat.Event.(*signalpb.DataMessage).GetBody() == on {
+			panic(on)
+		}
+		return true
+	}
+}
+
+// An envelope that makes something break every time does not stop its account for
+// good. Its loss is recorded.
+func TestEnvelopeThatBreaksSomething(t *testing.T) {
+	for name, c := range map[string]struct {
+		envelope func(t *testing.T, r *clientRig) *signalpb.Envelope
+		breaks   func(t *testing.T, r *clientRig)
+	}{
+		"the handler": {
+			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") },
+			func(_ *testing.T, r *clientRig) { r.store = panics("hello") },
+		},
+		"a statement": {(func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.withKey(t) }),
+			func(t *testing.T, r *clientRig) {
+				r.failWith(t, "XX000", "signalmeow_recipients", keySevens)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newClientRig(t)
+			e := c.envelope(t, r)
+			c.breaks(t, r)
+			r.ends(t, e, 5)
+			r.noneLost(t)
+
+			r.storeLost = false // the loss cannot be recorded: nothing is given up
+			r.ends(t, e, 2)
+			for range 2 {
+				waitFor(t, r.lost, "the only try to record it")
+			}
+			r.noneLost(t)
+			r.storeLost = true
+
+			r.forgetEvents()
 			client, conn, statuses := r.connect(t)
+			id := conn.deliver(e)
+			if got := waitFor(t, r.server.confirmed, "the confirmation"); got != id {
+				t.Errorf("event %d was confirmed, want %d", got, id)
+			}
+			if got := waitFor(t, r.lost, "what is lost"); got.ID == "" || !got.SentAt.Equal(time.UnixMilli(1735689600000)) {
+				t.Errorf("lost = %+v, want an id and the time", got)
+			}
+			r.forgetEvents()
+			r.receive(t, conn, "next")
+			stop(t, client)
+			wantClosed(t, statuses)
+			r.noneLost(t)
+		})
+	}
+}
+
+// failWith is failOn with an error of this SQLSTATE.
+func (r *clientRig) failWith(t *testing.T, code, table, condition string) (repair func()) {
+	t.Helper()
+	r.exec(t, `CREATE OR REPLACE FUNCTION fail_with() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'made to fail' USING ERRCODE = '`+code+`'; END $$`)
+	r.exec(t, `CREATE TRIGGER fail_with BEFORE INSERT OR UPDATE ON `+table+` FOR EACH ROW `+condition+` EXECUTE FUNCTION fail_with()`)
+	return func() {
+		t.Helper()
+		r.exec(t, `DROP TRIGGER fail_with ON `+table)
+	}
+}
+
+// intake makes the handler store the messages in the outbox, and the losses too.
+// It tries for a moment only.
+func (r *clientRig) intake(t *testing.T) {
+	t.Helper()
+	add := func(limit time.Duration, key string, data map[string]any) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
+		defer cancel()
+		_, err := r.db.Append(ctx, store.Event{AccountID: "a", Kind: "message", DedupKey: key, Data: data})
+		return err == nil
+	}
+	r.store = func(e events.SignalEvent) bool {
+		chat, ok := e.(*events.ChatEvent)
+		if !ok {
+			return true
+		}
+		return add(30*time.Millisecond, "message", map[string]any{"text": chat.Event.(*signalpb.DataMessage).GetBody()})
+	}
+	r.recordLost = func(e LostEnvelope) bool { return add(patience, "lost:"+e.ID, map[string]any{"lost": true}) }
+}
+
+func (r *clientRig) wantOutbox(t *testing.T, messages, losses int) {
+	t.Helper()
+	m := store.TestCount(t, r.db, `SELECT count(*) FROM outbox WHERE dedup_key = 'message'`)
+	l := store.TestCount(t, r.db, `SELECT count(*) FROM outbox WHERE dedup_key LIKE 'lost:%'`)
+	if m != messages || l != losses {
+		t.Errorf("%d messages and %d losses stored, want %d and %d", m, l, messages, losses)
+	}
+}
+
+// However long the database is away: what comes meanwhile is only late.
+func TestOutageLosesNothing(t *testing.T) {
+	message := func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") }
+	for name, c := range map[string]struct {
+		envelope func(t *testing.T, r *clientRig) *signalpb.Envelope
+		breaks   func(t *testing.T, r *clientRig) (repair func())
+	}{
+		"the outbox is locked": {message, func(t *testing.T, r *clientRig) func() { return store.TestLockTable(t, r.db, "outbox") }},
+		"the disk is full, for the outbox": {message, func(t *testing.T, r *clientRig) func() {
+			return r.failWith(t, "53100", "outbox", "")
+		}},
+		"the disk is full, for the library": {
+			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.withKey(t) },
+			func(t *testing.T, r *clientRig) func() {
+				return r.failWith(t, "53100", "signalmeow_recipients", keySevens)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newClientRig(t)
+			r.intake(t)
+			e := c.envelope(t, r)
+			repair := c.breaks(t, r)
+			r.ends(t, e, 7)
+
+			// It is over just after the message was refused once more.
+			client, conn, statuses := r.connect(t)
+			repaired := make(chan struct{})
+			time.AfterFunc(100*time.Millisecond, func() {
+				repair()
+				close(repaired)
+			})
 			conn.deliver(e)
 			wantStatus(t, statuses, NotStored)
 			stop(t, client)
 			r.server.wantUnconfirmed(t)
-		}
+			waitFor(t, repaired, "the end of the outage")
+			r.wantOutbox(t, 0, 0)
+
+			_, conn, _ = r.connect(t)
+			id := conn.deliver(e)
+			if got := waitFor(t, r.server.confirmed, "the confirmation"); got != id {
+				t.Errorf("event %d was confirmed, want %d", got, id)
+			}
+			r.wantOutbox(t, 1, 0)
+		})
 	}
-	// passes has it confirmed, and the next one handled, by a client that lives on.
-	passes := func(t *testing.T, r *clientRig, e *signalpb.Envelope) {
-		t.Helper()
-		for len(r.events) > 0 {
-			<-r.events
-		}
-		client, conn, statuses := r.connect(t)
-		id := conn.deliver(e)
-		if got := waitFor(t, r.server.confirmed, "the confirmation"); got != id {
-			t.Errorf("event %d was confirmed, want %d", got, id)
-		}
-		if got := waitFor(t, r.lost, "what is lost"); got.ID == "" || !got.SentAt.Equal(time.UnixMilli(1735689600000)) {
-			t.Errorf("lost = %+v, want an id and the time", got)
-		}
-		r.store = func(events.SignalEvent) bool { return true }
-		conn.deliver(encrypt(t, r.peer, r.device, text("next")))
-		for waitFor(t, r.events, "the next message") != "next" {
-		}
-		stop(t, client)
-		wantClosed(t, statuses)
-		if len(r.lost) != 0 {
-			t.Errorf("lost more than once: %+v", <-r.lost)
-		}
-	}
-	t.Run("by the library", func(t *testing.T) {
-		r := newClientRig(t)
-		failing(t, r)
-		e := message(r, t)
-		ends(t, r, e, 5)
-		passes(t, r, e)
-	})
-	// The library does not confirm this one, but goes on to the next.
-	t.Run("by the library, somebody's", func(t *testing.T) {
-		r := newClientRig(t)
-		failing(t, r)
-		m := text("hello")
-		m.GetDataMessage().ProfileKey = profileKey
-		e := encrypt(t, r.peer, r.device, m)
-		ends(t, r, e, 5)
-		client, conn, statuses := r.connect(t)
-		conn.deliver(e)
-		waitFor(t, r.lost, "what is lost")
-		r.receive(t, conn, "next")
-		stop(t, client)
-		wantClosed(t, statuses)
-	})
-	t.Run("by the handler", func(t *testing.T) {
-		r := newClientRig(t)
-		r.store = func(e events.SignalEvent) bool { _, message := e.(*events.ChatEvent); return !message }
-		e := r.fromPeer(t, "hello")
-		ends(t, r, e, 5)
-		passes(t, r, e)
-	})
-	t.Run("while the database takes nothing", func(t *testing.T) {
-		r := newClientRig(t)
-		failing(t, r)
-		e := message(r, t)
-		ends(t, r, e, 5)
-		repair := r.failOnMore(t, "envelope_failures")
-		ends(t, r, e, 2)
-		repair()
-		passes(t, r, e)
-	})
-	t.Run("while the loss cannot be recorded", func(t *testing.T) {
-		r := newClientRig(t)
-		failing(t, r)
-		e := message(r, t)
-		ends(t, r, e, 5)
-		r.storeLost = false
-		ends(t, r, e, 2)
-		r.storeLost = true
-		for range 2 {
-			waitFor(t, r.lost, "the tries to record it")
-		}
-		passes(t, r, e)
-	})
-	t.Run("without an envelope", func(t *testing.T) { // nothing is lost then
-		r := newClientRig(t)
-		client, conn, statuses := r.connect(t)
-		for range 5 {
-			_, err := r.db.CountEnvelope(context.Background(), r.device.ACI, "")
-			must(t, err)
-		}
-		r.failOn(t, "INSERT OR UPDATE", "signalmeow_recipients", `WHEN (NEW.aci_uuid = '`+testUUID+`')`)
-		if _, err := client.Contact(context.Background(), uuid.MustParse(testUUID)); err == nil {
-			t.Error("no error")
-		}
-		r.receive(t, conn, "hello")
-		stop(t, client)
-		wantClosed(t, statuses)
-		if len(r.lost) != 0 {
-			t.Errorf("lost: %+v", <-r.lost)
-		}
-	})
 }
 
-// failOnMore is failOn for another table, while one fails already.
-func (r *clientRig) failOnMore(t *testing.T, table string) (repair func()) {
-	t.Helper()
-	r.exec(t, `CREATE TRIGGER fail_more BEFORE INSERT OR UPDATE ON `+table+` FOR EACH ROW EXECUTE FUNCTION fail()`)
-	return func() {
-		t.Helper()
-		r.exec(t, `DROP TRIGGER fail_more ON `+table)
+// Such an envelope never reaches the library's buffer of events.
+func TestRefusedEventOfAnUnreadableEnvelope(t *testing.T) {
+	r := newClientRig(t)
+	r.store = func(events.SignalEvent) bool { return false }
+	e := urgent(r.fromPeer(t, "hello"))
+	e.Content = []byte("garbage")
+	r.ends(t, e, 8)
+	r.noneLost(t)
+}
+
+func TestLossNamesTheRightEnvelope(t *testing.T) {
+	r := newClientRig(t)
+	unreadable := func(sent uint64) *signalpb.Envelope {
+		e := urgent(r.fromPeer(t, "hello"))
+		e.Content, e.ClientTimestamp = []byte("garbage"), proto.Uint64(sent)
+		return e
 	}
+	first, second := unreadable(1000), unreadable(2000)
+	good := r.fromPeer(t, "good")
+	r.store = func(e events.SignalEvent) bool {
+		if failed, ok := e.(*events.DecryptionError); ok && failed.Timestamp == 2000 {
+			panic("on the second")
+		}
+		return true
+	}
+	for i := range 6 {
+		client, conn, statuses := r.connect(t)
+		conn.deliver(first)
+		conn.deliver(good)
+		conn.deliver(second)
+		if i < 5 {
+			wantStatus(t, statuses, NotStored)
+		} else if got := waitFor(t, r.lost, "what is lost"); !got.SentAt.Equal(time.UnixMilli(2000)) {
+			t.Errorf("lost = %+v, want the second", got)
+		}
+		stop(t, client)
+	}
+}
+
+func TestCountStartsAgainAfterASuccess(t *testing.T) {
+	r := newClientRig(t)
+	e := r.fromPeer(t, "hello")
+	r.store = panics("hello")
+	r.ends(t, e, 5)
+	r.store = func(events.SignalEvent) bool { return true }
+	r.forgetEvents()
+	r.wantAgain(t, []*signalpb.Envelope{e}, "hello")
+	r.noneLost(t)
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM envelope_failures`); n != 0 {
+		t.Errorf("%d envelopes counted, want none", n)
+	}
+}
+
+// What fails outside an envelope says nothing about the next thing that fails.
+func TestManyFailuresDoNotSpoilAHistory(t *testing.T) {
+	r := newClientRig(t)
+	repair := r.failWith(t, "XX000", "signalmeow_recipients", "")
+	for range 100 {
+		c := r.client(t)
+		if _, err := c.Contact(context.Background(), uuid.New()); err == nil {
+			t.Fatal("no error")
+		}
+		if c.life.Err() == nil {
+			t.Fatal("the client goes on")
+		}
+		stop(t, c)
+	}
+	repair()
+	r.withHistory(t)
+	repair = r.failWith(t, "XX000", "signalmeow_device", "")
+	client, _, statuses := r.connect(t)
+	if err := client.WaitHistory(context.Background()); err == nil || errors.Is(err, ErrBadHistory) || errors.Is(err, ErrNoHistory) {
+		t.Errorf("WaitHistory = %v, want an error that says nothing of the history", err)
+	}
+	wantStatus(t, statuses, NotStored)
+	stop(t, client)
+	repair()
+	client, _, _ = r.connect(t)
+	must(t, client.WaitHistory(context.Background()))
+	r.noneLost(t)
 }

@@ -111,7 +111,13 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 	sender := deliver.New(db, server, cfg.EventsURL, cfg.EventsSecret, log)
 	intake := deliver.NewIntake(db, sender.Wake, log)
 	lost := func(ctx context.Context, accountID string, e signal.LostEnvelope) bool {
-		return intake.Accept(ctx, lostEvent(accountID, e))
+		// Not through the intake, which tries for a minute.
+		if _, err := db.Append(ctx, lostEvent(accountID, e)); err != nil {
+			log.Warn().Err(logid.Error(err)).Str("account", logid.Short(accountID)).Msg("The loss of an envelope is not recorded")
+			return false
+		}
+		sender.Wake(accountID)
+		return true
 	}
 	b.manager = session.New(session.Deps{
 		DB:              db,
@@ -132,8 +138,7 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 
 // refuseData stands in until events are converted and stored: it confirms none
 // that carries data, so Signal keeps them all. Each of them ends its client, which
-// is connected again after ever longer pauses. An event that has ended 5 of them is
-// recorded as lost and confirmed all the same: do not leave accounts to it.
+// is connected again after ever longer pauses.
 func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 	switch e.(type) {
 	case *events.QueueEmpty, *events.PrimaryDeviceSeen:
@@ -143,7 +148,7 @@ func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
 }
 
 // lostEvent tells the receiver that a message, or something else, has come that
-// could not be stored. Nothing is known of it but its time.
+// could not be handled. Nothing is known of it but its time.
 func lostEvent(accountID string, e signal.LostEnvelope) store.Event {
 	return store.Event{
 		AccountID: accountID, Kind: "message", DedupKey: "lost:" + e.ID, TS: e.SentAt,

@@ -20,6 +20,8 @@ func TestCountEnvelope(t *testing.T) {
 	count(aci, "1", 2)
 	count(aci, "2", 1)
 	count(uuid.New(), "1", 1)
+	must(t, d.ForgetEnvelope(ctx, aci, "1"))
+	count(aci, "1", 1)
 	TestExec(t, d, `UPDATE envelope_failures SET last_at = now() - interval '61 days' WHERE envelope = '1'`)
 	count(aci, "2", 2) // and forgets the old ones
 	if n := TestCount(t, d, `SELECT count(*) FROM envelope_failures`); n != 1 {
