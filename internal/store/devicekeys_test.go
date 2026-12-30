@@ -206,7 +206,8 @@ func TestFailuresAreReportedBeforeTheyAreReturned(t *testing.T) {
 			go func() {
 				defer unlock()
 				TestWaitForLockWaiter(t, d, "relation")
-				TestExec(t, d, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE NOT granted`)
+				TestExec(t, d, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE NOT granted
+					AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
 			}()
 		}, storeKey},
 		"connection": {func(_ *testing.T, d *DB) { d.clients.Close() }, storeKey},
