@@ -44,13 +44,16 @@ const (
 )
 
 var (
-	errNotConnected = errors.New("the account is not connected")
-	errNotInGroup   = errors.New("the account is not in the group")
-	errAdminsOnly   = errors.New("only admins may write to the group")
-	errGroupEnded   = errors.New("the group was ended")
-	errNoTurn       = errors.New("others were sent first for too long")
-	errBehindFiles  = errors.New("files are sent first, and it waits for them")
-	errPanicked     = errors.New("sending has panicked")
+	// ErrNotConnected: the account has no connection to Signal at the moment.
+	ErrNotConnected = errors.New("the account is not connected")
+	// ErrNotInGroup: Signal does not show the group to the account, or no longer.
+	ErrNotInGroup = errors.New("the account is not in the group")
+
+	errAdminsOnly  = errors.New("only admins may write to the group")
+	errGroupEnded  = errors.New("the group was ended")
+	errNoTurn      = errors.New("others were sent first for too long")
+	errBehindFiles = errors.New("files are sent first, and it waits for them")
+	errPanicked    = errors.New("sending has panicked")
 )
 
 // outcomeOf says what became of a send from what it has returned. begun says whether
@@ -68,7 +71,7 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 	case errors.Is(err, errBehindFiles):
 		return store.SendResult{State: store.SendRunning}
 
-	case errors.Is(err, errNotConnected), errors.Is(err, signal.ErrStopped) && !errors.Is(err, signal.ErrCutOff):
+	case errors.Is(err, ErrNotConnected), errors.Is(err, signal.ErrStopped) && !errors.Is(err, signal.ErrCutOff):
 		return failed(SendNotConnected)
 	case errors.Is(err, signalmeow.ErrUnregisteredUser):
 		return failed(SendUnregistered)
@@ -80,7 +83,7 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 		r.RetryAfter = int(math.Ceil(limited.RetryAfter.Seconds()))
 		return r
 	// The library asks for the group before it sends.
-	case errors.Is(err, errNotInGroup), errors.Is(err, signalmeow.ErrGroupMasterKeyNotFound),
+	case errors.Is(err, ErrNotInGroup), errors.Is(err, signalmeow.ErrGroupMasterKeyNotFound),
 		errors.Is(err, signalmeow.AuthorizationFailedError), errors.Is(err, signalmeow.NotFoundError):
 		return failed(SendNotInGroup)
 	case errors.Is(err, errAdminsOnly):

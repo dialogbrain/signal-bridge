@@ -9,7 +9,9 @@ CREATE TABLE IF NOT EXISTS bindings (
     paired_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     ready_at      TIMESTAMPTZ,
     confirmed_at  TIMESTAMPTZ,
-    logged_out_at TIMESTAMPTZ
+    logged_out_at TIMESTAMPTZ,
+    -- the account the link was taken from last, '' for none: a move can be repeated
+    moved_from    TEXT NOT NULL DEFAULT ''
 );
 
 -- Events waiting to be delivered, in id order per account. A delivered row

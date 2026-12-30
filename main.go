@@ -13,6 +13,7 @@ import (
 	ossignal "os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/source"
 	"github.com/dialogbrain/signal-bridge/internal/spool"
 	"github.com/dialogbrain/signal-bridge/internal/store"
+	"github.com/dialogbrain/signal-bridge/internal/version"
 )
 
 // How long a stop takes at most, with store.CloseWithin and store.ReleaseWithin.
@@ -122,12 +124,29 @@ func loadConfig(getenv func(string) string) (config, error) {
 
 // bridge is everything that works in the background.
 type bridge struct {
+	db      *store.DB
 	pairer  *signal.Pairer
 	manager *session.Manager
 	// alone: no process before this one can still be using the keys. Set by work.
 	alone bool
+	// locked: this process has got the process lock.
+	locked atomic.Bool
 	// lockLost is closed when the process lock is lost.
 	lockLost chan struct{}
+}
+
+// Health says how the process is, without a word about any account.
+func (b *bridge) Health(ctx context.Context) api.ProcessHealth {
+	h := api.ProcessHealth{Database: b.db.Ping(ctx) == nil, ProcessLock: api.LockWaiting}
+	if b.locked.Load() {
+		h.ProcessLock = api.LockHeld
+	}
+	select {
+	case <-b.lockLost:
+		h.ProcessLock = api.LockLost
+	default:
+	}
+	return h
 }
 
 // media is what files pass through on their way in and out.
@@ -151,7 +170,7 @@ func newMedia(cfg config) (m media, err error) {
 }
 
 func newBridge(db *store.DB, cfg config, files media, log zerolog.Logger) *bridge {
-	b := &bridge{lockLost: make(chan struct{})}
+	b := &bridge{db: db, lockLost: make(chan struct{})}
 	server := control.New(cfg.ControlURL, cfg.ControlToken)
 	sender := deliver.New(db, server, cfg.EventsURL, cfg.EventsSecret, log)
 	intake := deliver.NewIntake(db, sender.Wake, log)
@@ -214,7 +233,10 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	log.Info().Str("address", ln.Addr().String()).Msg("Listening")
 	ctx, end := context.WithCancelCause(asked)
 	defer end(nil)
-	server := newServer(api.New(api.Deps{Token: cfg.Token, Sends: b.manager, Media: b.manager, History: b.manager, Log: log}))
+	server := newServer(api.New(api.Deps{
+		Token: cfg.Token, Pairings: b.pairer, Accounts: b.manager, Lookups: b.manager, Sends: b.manager, Media: b.manager,
+		History: b.manager, Process: b, LibraryVersion: version.Library(), Log: log,
+	}))
 	go func() { end(fmt.Errorf("serve: %w", server.Serve(ln))) }()
 
 	var lock *store.ProcessLock // set when working has ended
@@ -316,6 +338,7 @@ func (b *bridge) work(
 	if err != nil {
 		return nil // ctx has ended
 	}
+	b.locked.Store(true)
 	go watch(lock) // which ends ctx when it is lost
 	if lock.Unclean {
 		log.Warn().Msg("The process before has not ended in order and may still be stopping, waiting for that")

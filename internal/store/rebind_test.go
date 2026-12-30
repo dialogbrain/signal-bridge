@@ -68,7 +68,7 @@ func TestRebindMovesEverything(t *testing.T) {
 
 	b := mustByAccount(t, d, "to")
 	if b.ACI != aci || b.DeviceID != before.DeviceID || !b.PairedAt.Equal(before.PairedAt) ||
-		b.ReadyAt == nil || !b.ReadyAt.Equal(*before.ReadyAt) || b.ConfirmedAt == nil {
+		b.ReadyAt == nil || !b.ReadyAt.Equal(*before.ReadyAt) || b.ConfirmedAt == nil || before.MovedFrom != "" || b.MovedFrom != "from" {
 		t.Errorf("binding of to = %+v, want the one of from, confirmed (was %+v)", b, before)
 	}
 	got := queryStrings(t, d, `

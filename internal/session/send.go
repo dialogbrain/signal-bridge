@@ -289,7 +289,7 @@ func (m *Manager) sendNow(
 ) (signal.Outcome, error) {
 	c, connected := m.connectedClient(accountID)
 	if !connected {
-		return signal.Outcome{}, errNotConnected
+		return signal.Outcome{}, ErrNotConnected
 	}
 	// Reactions and deletions are not writing: Signal's clients take them from
 	// everybody.
@@ -314,7 +314,7 @@ func (m *Manager) sendNow(
 	}
 	// The library would keep it until the connection is back.
 	if now, connected := m.connectedClient(accountID); !connected || now != c {
-		return signal.Outcome{}, errNotConnected
+		return signal.Outcome{}, ErrNotConnected
 	}
 	if !begin() {
 		return signal.Outcome{}, ctx.Err()
@@ -350,7 +350,7 @@ func (m *Manager) prepareChat(
 	case err != nil:
 		return timer{}, fmt.Errorf("read the group: %w", err)
 	case !slices.Contains(group.Members, self):
-		return timer{}, errNotInGroup
+		return timer{}, ErrNotInGroup
 	case group.Ended:
 		return timer{}, errGroupEnded
 	case writes && group.AdminsOnly && !slices.Contains(group.Admins, self):

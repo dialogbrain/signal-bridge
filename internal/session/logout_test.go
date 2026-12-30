@@ -21,7 +21,9 @@ func TestLogoutUnlinksThenDeletesKeys(t *testing.T) {
 			return errNoAnswer
 		}
 	})
-	wantErr(t, r.Logout("a"), errNoAnswer)
+	err := r.Logout("a")
+	wantErr(t, err, errNoAnswer)
+	wantErr(t, err, ErrNotUnlinked)
 	r.wantPassword(t, aci, "a")
 	if b := r.boundTo(t, "a"); b.LoggedOutAt != nil {
 		t.Error("marked logged out")

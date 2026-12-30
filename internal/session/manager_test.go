@@ -201,6 +201,40 @@ func TestGet(t *testing.T) {
 	}
 }
 
+func TestDisconnectOfAnUnknownAccount(t *testing.T) {
+	r := newRig(t)
+	wantErr(t, r.Disconnect("a"), ErrUnknownAccount)
+}
+
+// A process that waits for another one knows nothing of the accounts yet.
+func TestReady(t *testing.T) {
+	r := newRig(t)
+	must(t, r.Ready())
+	r.Manager.mu.Lock()
+	r.started = false
+	r.Manager.mu.Unlock()
+	wantErr(t, r.Ready(), ErrStarting)
+	must(t, r.RestoreAll(context.Background()))
+	must(t, r.Ready())
+}
+
+// Whoever holds the lock can do so for minutes.
+func TestLockOfAnotherIsNotWaitedForLong(t *testing.T) {
+	r := newRig(t)
+	aci := r.linked(t, "a")
+	unlock, err := r.db.LockACI(context.Background(), aci)
+	must(t, err)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = r.lockACIWithin(ctx, aci, time.Hour)
+	if errors.Is(err, ErrBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want that of the caller's own time", err)
+	}
+	_, err = r.lockACIWithin(context.Background(), aci, 50*time.Millisecond)
+	wantErr(t, err, ErrBusy)
+}
+
 func TestDisconnectLastsForTheLifeOfTheProcess(t *testing.T) {
 	r := newRig(t)
 	aci := r.linked(t, "a")

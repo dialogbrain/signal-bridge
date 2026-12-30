@@ -30,7 +30,7 @@ func TestOutcomeOf(t *testing.T) {
 		"nobody to get it": {signal.Outcome{}, nil, both, "sent", ""},
 		"all missed":       {signal.Outcome{Missed: 2}, nil, both, "unknown", "network"},
 
-		"not connected":     {err: errNotConnected, state: "failed", code: "not_connected"},
+		"not connected":     {err: ErrNotConnected, state: "failed", code: "not_connected"},
 		"stopped before":    {err: signal.ErrStopped, state: "failed", code: "not_connected"},
 		"unregistered":      {err: signalmeow.ErrUnregisteredUser, state: "failed", code: "unregistered"},
 		"rate limited":      {err: &signal.RateLimited{}, state: "failed", code: "rate_limited"},
@@ -39,7 +39,7 @@ func TestOutcomeOf(t *testing.T) {
 		"not given":         {err: signal.ErrNotSent, state: "failed", code: "network"},
 		"not given in time": {err: fmt.Errorf("%w: %w", signal.ErrNotSent, context.DeadlineExceeded), state: "failed", code: "timeout"},
 		"group ended":       {err: errGroupEnded, state: "failed", code: "refused"},
-		"not in the group":  {err: errNotInGroup, state: "failed", code: "not_in_group"},
+		"not in the group":  {err: ErrNotInGroup, state: "failed", code: "not_in_group"},
 		"unknown group":     {err: signalmeow.ErrGroupMasterKeyNotFound, state: "failed", code: "not_in_group"},
 		"group is closed":   {err: signalmeow.AuthorizationFailedError, state: "failed", code: "not_in_group"},
 		"no such group":     {err: signalmeow.NotFoundError, state: "failed", code: "not_in_group"},

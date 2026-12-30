@@ -11,13 +11,20 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
+var (
+	// ErrTargetLive: the account to move to has a working link of its own.
+	ErrTargetLive = store.ErrTargetLive
+	// ErrOtherAccount: it is, or was, linked to another Signal account.
+	ErrOtherAccount = store.ErrOtherAccount
+)
+
 // Rebind moves the link of from, and everything stored for it, to the account to,
 // which is confirmed and connected. After an error both are as they were, unless
 // the database could not even be asked whether the link has moved: repeating the
 // call settles that.
 //
-// Errors: ErrPairing, ErrUnknownAccount, ErrNotReady, ErrNotStopped, ErrSuspended,
-// store.ErrTargetLive, store.ErrOtherAccount, and those of the database. Repeating
+// Errors: ErrPairing, ErrBusy, ErrUnknownAccount, ErrNotReady, ErrNotStopped,
+// ErrSuspended, ErrTargetLive, ErrOtherAccount, and those of the database. Repeating
 // a Rebind that has succeeded succeeds.
 func (m *Manager) Rebind(from, to string) error {
 	end, err := m.begin(from, to)
@@ -94,8 +101,16 @@ func (m *Manager) pairing(accountID string) bool {
 func (m *Manager) bindingToRebind(from, to string) (*store.Binding, error) {
 	b, err := m.readyBinding(from)
 	if errors.Is(err, ErrUnknownAccount) {
-		_, err = m.readyBinding(to)
-		return nil, err
+		moved, err := m.binding(context.Background(), to)
+		switch {
+		case err != nil:
+			return nil, err
+		case moved.MovedFrom != from:
+			return nil, ErrUnknownAccount // to's link was never from's
+		case moved.ReadyAt == nil:
+			return nil, ErrNotReady
+		}
+		return nil, nil
 	}
 	return b, err
 }

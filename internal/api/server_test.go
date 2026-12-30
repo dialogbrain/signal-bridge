@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +66,7 @@ type rig struct {
 	sends   *fakeSends
 	media   *fakeMedia
 	history *fakeHistory
+	known   *fakeKnown
 	logs    *bytes.Buffer
 }
 
@@ -71,9 +74,12 @@ func newRig() *rig {
 	r := &rig{
 		sends: &fakeSends{result: session.SendResult{State: "sent", Timestamp: 1}},
 		media: &fakeMedia{closed: make(chan struct{}, 10)}, logs: &bytes.Buffer{},
-		history: &fakeHistory{},
+		history: &fakeHistory{}, known: &fakeKnown{},
 	}
-	r.Handler = New(Deps{Token: token, Sends: r.sends, Media: r.media, History: r.history, Log: zerolog.New(r.logs)})
+	r.Handler = New(Deps{
+		Token: token, Pairings: r.known, Accounts: accounts{r.known}, Lookups: r.known, Sends: r.sends, Media: r.media,
+		History: r.history, Process: r.known, LibraryVersion: "v1.2.3", Log: zerolog.New(r.logs),
+	})
 	return r
 }
 
@@ -119,11 +125,67 @@ func TestOnlyWithTheToken(t *testing.T) {
 	if w := r.do("POST", "/accounts/a/typing", `{}`, "bearer "+token); w.Code != 200 {
 		t.Errorf("with the token: %d %s", w.Code, w.Body)
 	}
-	open := New(Deps{Sends: r.sends, Log: zerolog.Nop()})
+	open := New(Deps{Accounts: accounts{r.known}, Sends: r.sends, Log: zerolog.Nop()})
 	w, req := httptest.NewRecorder(), httptest.NewRequest("POST", "/accounts/a/typing", strings.NewReader(`{}`))
 	req.Header.Set("Authorization", "Bearer ")
 	open.ServeHTTP(w, req)
 	wantError(t, w, 401, "unauthorized") // no token is configured
+}
+
+// The whole table of the README, and nothing else.
+func TestEveryRouteNeedsTheToken(t *testing.T) {
+	r := newRig()
+	patterns := slices.Clone(r.Handler.(*server).patterns)
+	slices.Sort(patterns)
+	want := []string{
+		"DELETE /accounts/{id}/pair",
+		"GET /accounts/{id}/contacts/{aci}",
+		"GET /accounts/{id}/groups/{gid}",
+		"GET /accounts/{id}/health",
+		"GET /accounts/{id}/history/batches",
+		"GET /accounts/{id}/history/batches/{batch}/chats",
+		"GET /accounts/{id}/history/batches/{batch}/events",
+		"GET /accounts/{id}/media/{ref}",
+		"GET /accounts/{id}/pair",
+		"GET /accounts/{id}/resolve",
+		"GET /accounts/{id}/sends/{timestamp}",
+		"GET /accounts/{id}/state",
+		"GET /health",
+		"POST /accounts/{id}/confirm",
+		"POST /accounts/{id}/connect",
+		"POST /accounts/{id}/delete",
+		"POST /accounts/{id}/disconnect",
+		"POST /accounts/{id}/edit",
+		"POST /accounts/{id}/history/batches/{batch}/ack",
+		"POST /accounts/{id}/logout",
+		"POST /accounts/{id}/pair",
+		"POST /accounts/{id}/react",
+		"POST /accounts/{id}/read",
+		"POST /accounts/{id}/rebind",
+		"POST /accounts/{id}/resume",
+		"POST /accounts/{id}/send",
+		"POST /accounts/{id}/send-media",
+		"POST /accounts/{id}/suspend",
+		"POST /accounts/{id}/typing",
+	}
+	if !slices.Equal(patterns, want) {
+		t.Errorf("routes = %q\nwant %q", patterns, want)
+	}
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pattern := range want {
+		method, path, _ := strings.Cut(pattern, " ")
+		wantError(t, r.do(method, path, "", ""), 401, "unauthorized")
+		wantError(t, r.do(method, path, "", "Bearer other"), 401, "unauthorized")
+		if !strings.Contains(string(readme), "| `"+pattern+"` |") {
+			t.Errorf("the README has no %s", pattern)
+		}
+	}
+	if r.sends.called != nil || r.media.called != nil || r.history.called != nil || r.known.called != nil {
+		t.Error("something was done without the token")
+	}
 }
 
 func TestRoutes(t *testing.T) {

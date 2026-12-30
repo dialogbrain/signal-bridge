@@ -6,8 +6,8 @@ lets another program read and send their messages over HTTP.
 This is an unofficial project. It is not affiliated with, endorsed by or
 supported by Signal Messenger or the Signal Technology Foundation.
 
-It is in early development: so far it creates its database, keeps linked accounts
-connected, posts what they receive, sends messages and files for them, and hands over the
+It is in early development: it links accounts, keeps them connected, posts what they
+receive, sends messages and files for them, looks people and groups up, and hands over the
 message history of the phone.
 
 ## Build
@@ -137,11 +137,128 @@ Seen on 2026-12-31 with two phones and signal-cli:
   look for any of them.
 - An event that was refused comes again on the next connection, before the later ones.
 
-## Sending
+## Routes
 
 Every request but `GET /live` needs `Authorization: Bearer <BRIDGE_TOKEN>`. An error is
-`{"error":{"code":"...","message":"..."}}`, and means that nothing was sent by this
-request. A field a route does not have is refused.
+`{"error":{"code":"...","message":"..."}}`. A field a route does not have is refused. `{id}`
+is any id the caller gives the account, percent-encoded like everything in a path.
+
+| Route | Example |
+|---|---|
+| `GET /live` | `{"ok":true}`, for as long as the process runs |
+| `GET /health` | `{"ok":true,"database":true,"process_lock":"held","library_version":"v0.2612.0"}` |
+| `POST /accounts/{id}/pair` | `{"state":"pending","qr":"sgnl://linkdevice?...","expires_at":"2025-01-01T00:00:45Z"}` |
+| `GET /accounts/{id}/pair` | `{"state":"paired","aci":"<aci>","number":"+10000000001","history_offered":true}` |
+| `DELETE /accounts/{id}/pair` | `{"state":"failed","code":"cancelled"}` |
+| `POST /accounts/{id}/confirm` | `{"ok":true}` |
+| `POST /accounts/{id}/connect` | `{"ok":true}` |
+| `POST /accounts/{id}/disconnect` | `{"ok":true}` |
+| `POST /accounts/{id}/logout` | `{"ok":true}` |
+| `POST /accounts/{id}/rebind` | `{"to":"<account id>"}` → `{"ok":true}` |
+| `POST /accounts/{id}/suspend` | `{"reason":"moves"}`, or no body → `{"ok":true}` |
+| `POST /accounts/{id}/resume` | `{"ok":true}` |
+| `GET /accounts/{id}/state` | `{"suspended":false,"connected":true,"confirmed":true,"pending_events":0,"parked_events":0,"last_event_at":"2025-01-01T00:00:00Z"}` |
+| `GET /accounts/{id}/health` | `{"connected":true,"aci":"<aci>","number":"+10000000001","last_error":{"code":"network","message":"...","at":"2025-01-01T00:00:00Z"},"library_version":"v0.2612.0"}` |
+| `GET /accounts/{id}/resolve` | `?number=%2B10000000001` → `{"chat":"signal:u:<aci>"}` |
+| `GET /accounts/{id}/contacts/{aci}` | `{"aci":"<aci>","name":"Ada Example","number":""}` |
+| `GET /accounts/{id}/groups/{gid}` | `{"id":"<group id>","revision":7,"title":"Friends","members":["<aci>"],"admins":["<aci>"],"expire_timer":0,"admins_only":false,"ended":false}` |
+| `POST /accounts/{id}/send` | `{"chat":"signal:u:<aci>","timestamp":1735689600000,"text":"hi"}`, see [Sending](#sending) |
+| `POST /accounts/{id}/send-media` | the same and `"files":[{"url":"https://..."}]`, see [Files](#files) |
+| `POST /accounts/{id}/edit` | `{"chat","timestamp","target":{"author","timestamp"},"text":"better"}` |
+| `POST /accounts/{id}/delete` | `{"chat","timestamp","target"}` |
+| `POST /accounts/{id}/react` | `{"chat","timestamp","target","emoji":"👍"}` |
+| `POST /accounts/{id}/read` | `{"chat","target"}` |
+| `POST /accounts/{id}/typing` | `{"chat","started":true}` |
+| `GET /accounts/{id}/sends/{timestamp}` | `?chat=signal:u:<aci>` → what became of it |
+| `GET /accounts/{id}/media/{ref}` | the file |
+| `GET /accounts/{id}/history/batches` | `{"batches":[...]}`, see [History](#history) |
+| `GET /accounts/{id}/history/batches/{batch}/chats` | `{"chats":[...]}` |
+| `GET /accounts/{id}/history/batches/{batch}/events` | `?after=0&limit=200` → `{"events":[...],"next_after":101}` |
+| `POST /accounts/{id}/history/batches/{batch}/ack` | `{"through":101}` → the batch |
+
+`GET /health` always answers with 200: look at `ok`. `process_lock` is `waiting` while
+another process still works on the database, and `lost` when this one is ending.
+
+The routes of an account answer 404 `unknown_account` when it has no link, if nothing else is
+said below, and 503 `starting`, `stopping` or `storage` when the request is to be repeated
+later. 500 `internal` is everything else.
+
+## Accounts
+
+**Linking.** `POST .../pair` answers with the first code, as the text of a QR code to scan with
+the phone. Whoever has it can link a device: show it to nobody else. A code lives 45 seconds.
+Ask `GET .../pair` every few seconds for the next one and for the end:
+
+| `state` | |
+|---|---|
+| `pending` | show `qr`. Without a `qr` the next code is on its way |
+| `scanned` | the link is being made |
+| `paired` | done: the account connects by itself |
+| `expired` | nobody has scanned any of 20 codes |
+| `failed` | `code` says why: `already_connected` (another account here has this Signal account; `already_connected_extra_device` when the new device could not be removed from the phone's list yet), `other_account` (this account belongs to another Signal account), `suspended`, `cancelled`, `device_limit`, `code_invalid`, `rate_limited`, `missing_capability` or `link_failed` |
+
+- While a pairing runs, another `POST` answers with the same one. To link an account again,
+  pair it with the same Signal account: until the scan the old link works on.
+- `POST` is refused with 409 `suspended`, and with 503 `cleaning_up` for some minutes after a
+  pairing that had to be undone.
+- The end is told for 10 minutes. After that, and after a restart of the bridge, `GET` answers
+  404 `unknown_pairing`: `health` tells whether there is a link.
+- `DELETE` cancels until somebody has scanned, and answers with where the pairing stands then:
+  `scanned` and `paired` mean that it was too late, `none` that there was none.
+
+**Confirming.** The events of an account wait until `confirm` has said that the caller keeps
+the account. After a scan in place of an old link nothing has to be confirmed again.
+
+**Changes.** Each of these can be repeated when its answer was lost, and goes on when the caller
+hangs up. Most take a moment, but those that end a connection can take 25 seconds, `logout` a
+minute and `rebind` two and a half: give them time.
+
+- `connect` does not wait for the connection: `state` tells of it. The bridge connects again by
+  itself after a loss, and all accounts when it starts. `disconnect` keeps the link, but lasts
+  only until the bridge starts again.
+- `suspend` stops the account until `resume`, also over a restart, and it can be neither
+  connected nor paired. An account without a link can be suspended too. It is at rest when its
+  `state` says that it is not `connected` and has no `pending_events`. `resume` succeeds also if
+  there is nothing to connect.
+- `logout` removes the device from the Signal account and deletes the keys. Events that wait are
+  still delivered. It succeeds too when the account has no link, so be sure of the id. A pairing
+  that nobody has scanned yet goes on: cancel it before.
+- `rebind` moves the link, the events and the history to the account `to`, which is confirmed
+  and connected.
+
+| Status and `code` | |
+|---|---|
+| 409 `suspended`, `logged_out`, `not_ready` | the account is suspended, needs a new pairing, or is not linked yet |
+| 409 `pairing` | an account of a `rebind` is being paired |
+| 409 `target_has_live_link`, `other_account` | `to` has a link that works, or an old one to another Signal account |
+| 502 `not_unlinked` | Signal has not removed the device, so nothing was deleted: repeat the `logout` |
+| 503 `not_stopped` | the connection has not ended in 25 seconds: repeat the request. A `suspend` counts all the same |
+| 503 `busy` | the link is being made or removed: nothing was done, try again later |
+| 400 `bad_account`, `bad_to`, `bad_reason`, `bad_json` | |
+
+**Health.** `last_error` is the last thing that went wrong with the connection, and may be over:
+`network`, `logged_out`, `stuck`, `storage`, `protocol` or `history_unreadable`. It is left out
+when there is none, and `number` when it is not known.
+
+**Lookups.** They ask Signal, so the account must be connected, and take at most 18 seconds.
+
+- `resolve` finds the chat of a phone number, a plus and digits only.
+- A contact is what the user calls the person, or what they call themselves. What is not known
+  is empty, and somebody who does not exist is no error.
+- A group is asked for by its bare id, the `chat` without `signal:g:`. Escape its `/` as `%2F`.
+
+| Status and `code` | |
+|---|---|
+| 400 `bad_number`, `bad_aci`, `bad_group` | |
+| 404 `not_on_signal`, `unknown_group` | |
+| 403 `not_in_group` | Signal does not show the group to the account |
+| 409 `not_connected`, `suspended`, `logged_out`, `not_ready` | |
+| 429 `rate_limited` | with `retry_after` in seconds in the error, and in the header `Retry-After`, when Signal has told |
+| 502 `lookup_failed`, 504 `timeout` | Signal has failed, or not answered in time |
+
+## Sending
+
+An error means that nothing was sent by this request.
 
 | `POST /accounts/{id}/...` | Body |
 |---|---|

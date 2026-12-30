@@ -162,3 +162,9 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 	return nil
 }
+
+// Ping says whether the database answers.
+func (d *DB) Ping(ctx context.Context) error {
+	_, err := d.db.Exec(ctx, `SELECT 1`)
+	return err
+}

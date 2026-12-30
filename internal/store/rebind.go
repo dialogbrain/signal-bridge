@@ -86,7 +86,7 @@ func (d *DB) checkRebind(ctx context.Context, from, to string) error {
 // rebindStatements take $1 = from and $2 = to. For each table the rows that
 // would collide are settled first, then the rest of from's rows are renamed.
 var rebindStatements = []string{
-	`UPDATE bindings SET account_id = $2 WHERE account_id = $1`,
+	`UPDATE bindings SET account_id = $2, moved_from = $1 WHERE account_id = $1`,
 
 	// One event on both sides: a delivered row beats an undelivered one and a
 	// waiting one beats a parked one. Of two waiting rows the one with the lower

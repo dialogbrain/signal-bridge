@@ -130,9 +130,12 @@ func TestResolveRefusesWhatIsNoNumber(t *testing.T) {
 	r := newClientRig(t)
 	c := r.client(t)
 	stop(t, c) // so that nothing could be asked
-	for _, number := range []string{"", "+", "10000000000", "+0000000000", "+123456", "+1234567890123456", "+1 000 000 00 00", "+1000000000a"} {
+	for _, number := range []string{"", "+", "10000000000", "+0000000000", "+123456", "+1234567890123456", "+1 000 000 00 00", "+1000000000a", "+10000000000\n", "+１0000000000"} {
 		if _, err := c.Resolve(context.Background(), number); !errors.Is(err, ErrBadNumber) {
 			t.Errorf("Resolve(%q): %v, want ErrBadNumber", number, err)
+		}
+		if IsNumber(number) {
+			t.Errorf("%q is a number", number)
 		}
 	}
 	if _, err := c.Resolve(context.Background(), "+10000000000"); !errors.Is(err, ErrStopped) {
@@ -156,6 +159,28 @@ func TestLookupRateLimit(t *testing.T) {
 	}
 	if err := lookupError(websocket.CloseError{Code: 1011}); errors.Is(err, ErrRateLimited) {
 		t.Errorf("error = %v, want no rate limit", err)
+	}
+}
+
+// Signal can also refuse the request that comes before the lookup.
+func TestLookupIsRefusedBeforeItBegins(t *testing.T) {
+	for status, limited := range map[uint32]bool{429: true, 500: false} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			r := newClientRig(t)
+			r.server.answer = func(q request) (uint32, string) {
+				if q.path == "/v2/directory/auth" {
+					return status, ""
+				}
+				return answer(q)
+			}
+			c, _, _ := r.connect(t)
+			if _, err := c.Resolve(context.Background(), "+10000000000"); err == nil || errors.Is(err, ErrRateLimited) != limited {
+				t.Errorf("error = %v, want a rate limit: %v", err, limited)
+			}
+			if strings.Contains(r.logs.String(), "10000000000") {
+				t.Errorf("the log has the number: %s", r.logs)
+			}
+		})
 	}
 }
 

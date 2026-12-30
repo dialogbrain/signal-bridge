@@ -20,7 +20,7 @@ type Media interface {
 }
 
 func (s *server) mediaRoutes() {
-	s.mux.HandleFunc("GET /accounts/{id}/media/{ref}", s.serveMedia)
+	s.route("GET /accounts/{id}/media/{ref}", s.serveMedia)
 	s.handle("POST /accounts/{id}/send-media", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var body struct {
 			envelope

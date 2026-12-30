@@ -50,6 +50,10 @@ var (
 	ErrRateLimited = errors.New("Signal wants fewer requests")
 )
 
+// IsNumber says whether text is a phone number in the international form: a plus and 7 to
+// 15 digits.
+func IsNumber(text string) bool { return e164.MatchString(text) }
+
 // RateLimited is Signal's refusal of a request because there were too many.
 type RateLimited struct {
 	// RetryAfter is how long to wait, 0 when Signal has not told.

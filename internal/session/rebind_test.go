@@ -121,9 +121,18 @@ func TestRebindRefuses(t *testing.T) {
 			store.TestExec(t, r.db, `UPDATE bindings SET ready_at = NULL`)
 		}, ErrNotReady},
 		"moved, not ready": {func(t *testing.T, r *rig) {
-			r.linked(t, "b")
+			r.linked(t, "a")
+			must(t, r.db.Rebind(context.Background(), "a", "b"))
 			store.TestExec(t, r.db, `UPDATE bindings SET ready_at = NULL`)
 		}, ErrNotReady},
+		"nothing to move, to has a link of its own": {func(t *testing.T, r *rig) {
+			r.linked(t, "b")
+			must(t, r.db.Confirm(context.Background(), "b"))
+		}, ErrUnknownAccount},
+		"nothing to move, to has the link of a third": {func(t *testing.T, r *rig) {
+			r.linked(t, "c")
+			must(t, r.db.Rebind(context.Background(), "c", "b"))
+		}, ErrUnknownAccount},
 		"from is being paired": {func(t *testing.T, r *rig) {
 			r.linked(t, "a")
 			r.set(func(h *hooks) { h.pairing = isPairing("a", signal.StatePending) })

@@ -18,6 +18,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 
+	"github.com/dialogbrain/signal-bridge/internal/api"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -247,6 +248,75 @@ func TestRequestsReachTheManager(t *testing.T) {
 	if strings.Contains(i.log.String(), "some-") {
 		t.Errorf("the log tells too much: %s", i.log.String())
 	}
+}
+
+// What was wired to the routes for the accounts, the pairings, the lookups and the process.
+func TestRoutesOfTheAccounts(t *testing.T) {
+	db, database := store.TestDBAddress(t)
+	i := start(t, database)
+	i.waitLog(t, "Started")
+	ctx := context.Background()
+	if err := errors.Join(
+		db.Bind(ctx, store.Binding{AccountID: "b", ACI: uuid.New(), DeviceID: 2}), db.Suspend(ctx, "b", ""),
+	); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "requests are accepted", func() bool {
+		return !strings.Contains(i.ask(t, "t", "GET", "/accounts/b/state", ""), `"starting"`)
+	})
+	for _, c := range [][4]string{
+		{"GET", "/accounts/b/state", "", `{"suspended":true,"connected":false,"confirmed":false,`},
+		{"GET", "/accounts/b/health", "", `{"connected":false,"aci":"`},
+		{"POST", "/accounts/b/pair", "", `"suspended"`},
+		{"GET", "/accounts/b/pair", "", `{"state":"failed","code":"suspended"}`},
+		{"GET", "/accounts/b/resolve?number=+10000000001", "", `"suspended"`},
+		{"POST", "/accounts/b/confirm", "", `{"ok":true}`},
+		{"POST", "/accounts/b/rebind", `{"to":"c"}`, `"not_ready"`},
+		{"GET", "/accounts/a/state", "", `"unknown_account"`},
+	} {
+		if body := i.ask(t, "t", c[0], c[1], c[2]); !strings.Contains(body, c[3]) {
+			t.Errorf("%s %s = %s, want %s", c[0], c[1], body, c[3])
+		}
+	}
+	if body := i.ask(t, "t", "GET", "/health", ""); !strings.HasPrefix(body, `{"ok":true,"database":true,"process_lock":"held","library_version":"`) {
+		t.Errorf("GET /health = %s", body)
+	}
+
+	second := start(t, database)
+	second.waitLog(t, "Another process")
+	for path, want := range map[string]string{
+		"/health":           `{"ok":false,"database":true,"process_lock":"waiting",`,
+		"/accounts/b/state": `"starting"`, "/accounts/b/health": `"starting"`, "/accounts/b/pair": `"starting"`,
+	} {
+		if body := second.ask(t, "t", "GET", path, ""); !strings.Contains(body, want) {
+			t.Errorf("GET %s of a process that waits = %s, want %s", path, body, want)
+		}
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if strings.Contains(i.log.String(), "0000001") {
+		t.Errorf("the log has the number: %s", i.log.String())
+	}
+}
+
+func TestHealthOfTheProcess(t *testing.T) {
+	db := store.TestDB(t)
+	b := &bridge{db: db, lockLost: make(chan struct{})}
+	want := func(want api.ProcessHealth) {
+		t.Helper()
+		if got := b.Health(context.Background()); got != want {
+			t.Errorf("health = %+v, want %+v", got, want)
+		}
+	}
+	want(api.ProcessHealth{Database: true, ProcessLock: "waiting"})
+	b.locked.Store(true)
+	want(api.ProcessHealth{Database: true, ProcessLock: "held"})
+	close(b.lockLost)
+	want(api.ProcessHealth{Database: true, ProcessLock: "lost"})
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want(api.ProcessHealth{ProcessLock: "lost"})
 }
 
 // The account has no keys: an instance that takes care of it finds it logged

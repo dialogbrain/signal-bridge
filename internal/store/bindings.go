@@ -26,6 +26,9 @@ type Binding struct {
 	ReadyAt     *time.Time
 	ConfirmedAt *time.Time
 	LoggedOutAt *time.Time
+	// MovedFrom is the account the last Rebind has taken the link from, "" when there was
+	// none.
+	MovedFrom string
 }
 
 var (
@@ -78,13 +81,13 @@ func (d *DB) bind(ctx context.Context, b Binding) error {
 }
 
 const selectBinding = `
-	SELECT account_id, aci, device_id, paired_at, ready_at, confirmed_at, logged_out_at
+	SELECT account_id, aci, device_id, paired_at, ready_at, confirmed_at, logged_out_at, moved_from
 	  FROM bindings `
 
 func scanBinding(row dbutil.Scannable) (*Binding, error) {
 	var b Binding
 	err := row.Scan(&b.AccountID, &b.ACI, &b.DeviceID, &b.PairedAt,
-		&b.ReadyAt, &b.ConfirmedAt, &b.LoggedOutAt)
+		&b.ReadyAt, &b.ConfirmedAt, &b.LoggedOutAt, &b.MovedFrom)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoBinding
 	} else if err != nil {

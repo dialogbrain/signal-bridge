@@ -17,7 +17,8 @@ import (
 // logged_out event is sent.
 //
 // When the client does not stop or Signal does not unlink the device, nothing is
-// deleted, a client that ran is started again, and the error is returned. When
+// deleted, a client that ran is started again, and ErrNotStopped or ErrNotUnlinked is
+// returned. ErrBusy says that the link could not be looked at. When
 // only the deletion fails the client stays stopped: Logout has to be repeated.
 // Logging out an account that is logged out does nothing.
 func (m *Manager) Logout(accountID string) error {
@@ -82,10 +83,15 @@ func (m *Manager) stopAndUnlink(accountID string, aci uuid.UUID) error {
 	return nil
 }
 
+// ErrNotUnlinked: Signal has not unlinked the device, and nothing was deleted.
+var ErrNotUnlinked = errors.New("Signal has not unlinked the device")
+
 // unlinkError: Signal has not unlinked the device.
 type unlinkError struct{ error }
 
 func (e unlinkError) Unwrap() error { return e.error }
+
+func (e unlinkError) Is(target error) bool { return target == ErrNotUnlinked }
 
 // deleteKeys deletes the keys of a Signal account, whose lock the caller holds,
 // together with what record writes, both or neither. Before that it deletes the account's

@@ -36,6 +36,8 @@ var (
 	// ErrNotStopped: the client still runs. No other one is started for the account
 	// until it has ended, which it does by itself as soon as it can.
 	ErrNotStopped = errors.New("the Signal client does not stop")
+	// ErrBusy: somebody else is working on the link, a pairing for one.
+	ErrBusy = errors.New("the link of the account is being worked on")
 	// ErrStarting: RestoreAll has not begun to connect accounts yet.
 	ErrStarting = errors.New("the bridge is starting")
 	// ErrShutdown: the process is ending.
@@ -250,6 +252,18 @@ func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 	return nil, err
 }
 
+// Ready fails with ErrStarting for as long as no operation is accepted. Until then another
+// process can still be working for the accounts, and State and Health, which answer all the
+// same, know nothing of that.
+func (m *Manager) Ready() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.started {
+		return ErrStarting
+	}
+	return nil
+}
+
 // operationEnded needs Manager.mu.
 func (m *Manager) operationEnded() {
 	if m.operations--; m.operations == 0 && m.idle != nil {
@@ -276,11 +290,20 @@ func (m *Manager) forget(accountID string) {
 	a.wanted, a.lastError = false, nil
 }
 
-// lockACI takes the lock of a Signal account, or fails when that takes too long.
+// lockACI takes the lock of a Signal account, or fails with ErrBusy when that takes too
+// long.
 func (m *Manager) lockACI(ctx context.Context, aci uuid.UUID) (unlock func(), err error) {
-	ctx, cancel := context.WithTimeout(ctx, lockTimeout)
+	return m.lockACIWithin(ctx, aci, lockTimeout)
+}
+
+func (m *Manager) lockACIWithin(ctx context.Context, aci uuid.UUID, within time.Duration) (unlock func(), err error) {
+	limited, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
-	return m.DB.LockACI(ctx, aci)
+	unlock, err = m.DB.LockACI(limited, aci)
+	if err != nil && limited.Err() != nil && ctx.Err() == nil {
+		err = fmt.Errorf("%w: %w", ErrBusy, err)
+	}
+	return unlock, err
 }
 
 func (m *Manager) binding(ctx context.Context, accountID string) (*store.Binding, error) {
@@ -419,14 +442,22 @@ func (m *Manager) connect(accountID string) error {
 
 // Disconnect closes the account's connection and keeps its link. That holds
 // until the next Connect, or until the process starts again: RestoreAll connects
-// the account like any other. What has to last is a Suspend.
+// the account like any other. What has to last is a Suspend. It fails with
+// ErrNotStopped, or with ErrUnknownAccount when there was nothing to disconnect.
 func (m *Manager) Disconnect(accountID string) error {
 	end, err := m.begin(accountID)
 	if err != nil {
 		return err
 	}
 	defer end()
-	return m.disconnect(accountID)
+	if err := m.disconnect(accountID); err != nil {
+		return err
+	}
+	// Whether the database can be asked makes no difference to a client that has stopped.
+	if _, err := m.binding(context.Background(), accountID); errors.Is(err, ErrUnknownAccount) {
+		return err
+	}
+	return nil
 }
 
 // disconnect is Disconnect for a caller that holds the operation lock.

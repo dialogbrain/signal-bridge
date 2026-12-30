@@ -69,6 +69,11 @@ var (
 	// this error, so that it does not match.
 	keysAnswer = regexp.MustCompile(`^error decoding response body: unexpected response status (\d{3})`)
 
+	// lookupRefused is the library's error when Signal refuses, because of too many
+	// requests, what has to come before a lookup.
+	lookupRefused = regexp.MustCompile(`^failed to fetch contact discovery auth: failed to decode response: ` +
+		`unexpected response status 429$`)
+
 	errStillStopping = errors.New("the Signal library still uses the keys")
 	errNobodyReached = errors.New("Signal has taken the message for nobody")
 	errSignInRefused = errors.New("Signal refuses connections without a sign-in")
@@ -611,7 +616,7 @@ func (c *libClient) Contact(ctx context.Context, aci uuid.UUID) (*Contact, error
 }
 
 func (c *libClient) Resolve(ctx context.Context, number string) (string, error) {
-	if !e164.MatchString(number) {
+	if !IsNumber(number) {
 		return "", ErrBadNumber
 	}
 	digits, err := strconv.ParseUint(number[1:], 10, 64)
@@ -650,6 +655,9 @@ func lookupError(err error) error {
 		}
 		_ = json.Unmarshal([]byte(closed.Reason), &reason)
 		return &RateLimited{RetryAfter: time.Duration(reason.RetryAfter) * time.Second}
+	}
+	if lookupRefused.MatchString(err.Error()) {
+		return &RateLimited{}
 	}
 	return err
 }
