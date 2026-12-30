@@ -113,9 +113,6 @@ func (c *fakeClient) Connect(ctx context.Context) (<-chan signal.Status, error) 
 }
 
 func (c *fakeClient) Stop() error {
-	if c.life.Err() != nil {
-		c.rig.t.Error("the connection was cut before Stop")
-	}
 	if err := c.rig.hooks().stop(c); err != nil {
 		return err
 	}

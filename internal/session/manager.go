@@ -35,6 +35,8 @@ var (
 	ErrNotStopped = errors.New("the Signal client does not stop")
 	// ErrShutdown: the process is ending.
 	ErrShutdown = errors.New("the bridge is shutting down")
+
+	errOtherLink = errors.New("the account was linked to another Signal account meanwhile")
 )
 
 const (
@@ -119,15 +121,23 @@ type Manager struct {
 	mu       sync.Mutex
 	accounts map[string]*account
 	closed   bool
+	// operations counts those that have begun and not ended. idle, unless nil, is
+	// closed when there are none.
+	operations int
+	idle       chan struct{}
 
-	// unlinkFailedSince is used by the reaper's goroutine only.
-	unlinkFailedSince map[string]time.Time
+	// unlinkFailed is used by the reaper's goroutine only.
+	unlinkFailed map[string]unlinkFailure
+
+	// rebind is DB.Rebind. Replaced by tests.
+	rebind func(ctx context.Context, from, to string) error
 }
 
-// account is what is remembered of an account while the process lives. All but
-// op is guarded by Manager.mu.
+// account is what is remembered of an account while the process lives, as long as
+// there is something. All but op is guarded by Manager.mu.
 type account struct {
-	op sync.Mutex
+	op    sync.Mutex
+	users int // operations that hold op or wait for it
 	// wanted: the account should be connected. It stays true when only a pairing
 	// has stopped the client.
 	wanted    bool
@@ -144,39 +154,73 @@ func New(deps Deps) *Manager {
 		deps.After = time.After
 	}
 	return &Manager{
-		Deps:              deps,
-		accounts:          make(map[string]*account),
-		unlinkFailedSince: make(map[string]time.Time),
+		Deps:         deps,
+		accounts:     make(map[string]*account),
+		unlinkFailed: make(map[string]unlinkFailure),
+		rebind:       deps.DB.Rebind,
 	}
 }
 
-// account returns the account's record. It needs Manager.mu.
-func (m *Manager) account(accountID string) *account {
-	a := m.accounts[accountID]
-	if a == nil {
-		a = &account{}
-		m.accounts[accountID] = a
-	}
-	return a
-}
-
-// lockOperations takes the operation lock of each account.
-func (m *Manager) lockOperations(accountIDs ...string) (unlock func()) {
+// begin starts an operation on the accounts: it takes the operation lock of each.
+// It fails only at shutdown, which waits for the operations that have begun.
+func (m *Manager) begin(accountIDs ...string) (end func(), err error) {
 	slices.Sort(accountIDs)
 	accountIDs = slices.Compact(accountIDs)
 	var locked []*account
+	m.mu.Lock()
+	m.operations++
 	for _, id := range accountIDs {
-		m.mu.Lock()
-		a := m.account(id)
-		m.mu.Unlock()
-		a.op.Lock()
+		a := m.accounts[id]
+		if a == nil {
+			a = &account{}
+			m.accounts[id] = a
+		}
+		a.users++
 		locked = append(locked, a)
 	}
-	return func() {
-		for _, a := range locked {
+	m.mu.Unlock()
+	for _, a := range locked {
+		a.op.Lock()
+	}
+	end = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for i, a := range locked {
 			a.op.Unlock()
+			a.users--
+			m.tidy(accountIDs[i])
+		}
+		if m.operations--; m.operations == 0 && m.idle != nil {
+			close(m.idle)
+			m.idle = nil
 		}
 	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		end()
+		return nil, ErrShutdown
+	}
+	return end, nil
+}
+
+// tidy drops the account's record when there is nothing in it. It needs
+// Manager.mu.
+func (m *Manager) tidy(accountID string) {
+	a := m.accounts[accountID]
+	if a != nil && a.users == 0 && a.run == nil && !a.wanted && a.lastError == nil {
+		delete(m.accounts, accountID)
+	}
+}
+
+// forget clears what is remembered of an account that has no link any more. The
+// caller holds the operation lock.
+func (m *Manager) forget(accountID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.accounts[accountID]
+	a.wanted, a.lastError = false, nil
 }
 
 // lockACI takes the lock of a Signal account, or fails when that takes too long.
@@ -275,9 +319,12 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 // restore starts the account's client and waits until its first try is over. A
 // suspended account's run ends by itself.
 func (m *Manager) restore(ctx context.Context, accountID string) {
-	unlock := m.lockOperations(accountID)
+	end, err := m.begin(accountID)
+	if err != nil {
+		return
+	}
 	r, err := m.startRun(accountID)
-	unlock()
+	end()
 	if err != nil {
 		return
 	}
@@ -289,11 +336,15 @@ func (m *Manager) restore(ctx context.Context, accountID string) {
 }
 
 // Connect connects the account and keeps it connected. It does not wait for the
-// connection. It returns nil when the account is connected, or being connected,
-// already, and otherwise may refuse with ErrUnknownAccount, ErrNotReady,
+// connection, but ends the pause between two tries. It returns nil when the
+// account is connected, or being connected, already, and otherwise may refuse with ErrUnknownAccount, ErrNotReady,
 // ErrLoggedOut or ErrSuspended.
 func (m *Manager) Connect(accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	return m.connect(accountID)
 }
 
@@ -310,14 +361,18 @@ func (m *Manager) connect(accountID string) error {
 // until the next Connect, or until the process starts again: RestoreAll connects
 // the account like any other. What has to last is a Suspend.
 func (m *Manager) Disconnect(accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	return m.disconnect(accountID)
 }
 
 // disconnect is Disconnect for a caller that holds the operation lock.
 func (m *Manager) disconnect(accountID string) error {
 	m.mu.Lock()
-	m.account(accountID).wanted = false
+	m.accounts[accountID].wanted = false
 	m.mu.Unlock()
 	return m.Stop(accountID)
 }
@@ -330,8 +385,9 @@ func (m *Manager) disconnect(accountID string) error {
 // even while Stop still waits, is not touched.
 func (m *Manager) Stop(accountID string) error {
 	m.mu.Lock()
-	r := m.account(accountID).run
-	if r != nil {
+	var r *run
+	if a := m.accounts[accountID]; a != nil && a.run != nil {
+		r = a.run
 		r.cancel()
 	}
 	m.mu.Unlock()
@@ -350,9 +406,13 @@ func (m *Manager) Stop(accountID string) error {
 // paired account is connected; after a failure the client that ran before the
 // pairing is started again, if the pairing had stopped it.
 func (m *Manager) PairingEnded(accountID string, state signal.PairState) {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return
+	}
+	defer end()
 	m.mu.Lock()
-	a := m.account(accountID)
+	a := m.accounts[accountID]
 	paired := state.State == signal.StatePaired
 	if paired {
 		a.lastError = nil // of the old link
@@ -374,9 +434,9 @@ func (m *Manager) PairingEnded(accountID string, state signal.PairState) {
 func (m *Manager) Reconnect(accountID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r := m.account(accountID).run; r != nil {
+	if a := m.accounts[accountID]; a != nil && a.run != nil {
 		select {
-		case r.restart <- struct{}{}:
+		case a.run.restart <- struct{}{}:
 		default:
 		}
 	}
@@ -396,7 +456,11 @@ func (m *Manager) Get(accountID string) (signal.Client, bool) {
 // Confirm records that the control server keeps the account. From then on its
 // events are delivered.
 func (m *Manager) Confirm(accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	return m.confirm(accountID)
 }
 
@@ -410,8 +474,8 @@ func (m *Manager) confirm(accountID string) error {
 	return nil
 }
 
-// Shutdown stops every client, all at once, and then the sender. Nothing is
-// started any more. When ctx ends first, its error is returned and what still
+// Shutdown stops every client, all at once, waits for the operations that have
+// begun, and stops the sender. Nothing is started any more. When ctx ends first, its error is returned and what still
 // runs goes on stopping.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
@@ -423,6 +487,13 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 			running[id] = a.run
 		}
 	}
+	var idle chan struct{} // nil when there is nothing to wait for
+	if m.operations > 0 {
+		if m.idle == nil {
+			m.idle = make(chan struct{})
+		}
+		idle = m.idle
+	}
 	m.mu.Unlock()
 	var failed error
 	for id, r := range running {
@@ -431,6 +502,14 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		case <-ctx.Done():
 			m.Log.Error().Str("account", logid.Short(id)).Msg("The Signal client did not stop before the end")
 			failed = fmt.Errorf("stop the Signal clients: %w", ctx.Err())
+		}
+	}
+	if idle != nil {
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			m.Log.Error().Msg("An operation did not end before the end")
+			failed = fmt.Errorf("end the operations: %w", ctx.Err())
 		}
 	}
 	return errors.Join(failed, m.Sender.StopAll(ctx))

@@ -10,7 +10,11 @@ import "context"
 // ErrNotStopped is returned and the account is suspended all the same: Suspend
 // can be called again to wait for the client.
 func (m *Manager) Suspend(accountID, reason string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
 	defer cancel()
 	if err := m.DB.Suspend(ctx, accountID, reason); err != nil {
@@ -23,7 +27,11 @@ func (m *Manager) Suspend(accountID, reason string) error {
 // also when the account then cannot be connected, for which the errors are those
 // of Connect.
 func (m *Manager) Resume(accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
 	defer cancel()
 	if err := m.DB.Unsuspend(ctx, accountID); err != nil {

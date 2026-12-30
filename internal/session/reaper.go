@@ -21,6 +21,9 @@ const (
 	pruneTimeout = time.Minute
 )
 
+// unlinkFailure is since when the device of one pairing could not be unlinked.
+type unlinkFailure struct{ pairedAt, since time.Time }
+
 // RunReaper removes, every 10 minutes until ctx ends, what belongs to accounts
 // the control server no longer has, so that no Signal account stays taken by an
 // account nobody can reach. Only the server's plain "no such account" counts: no
@@ -50,13 +53,15 @@ func (m *Manager) reap(ctx context.Context) {
 		}
 		exists, known := m.Control.Exists(ctx, b.AccountID)
 		if known && exists {
-			delete(m.unlinkFailedSince, b.AccountID)
+			delete(m.unlinkFailed, b.AccountID)
+			m.bringBack(b.AccountID)
 		} else if known {
 			if err := m.remove(ctx, b); err != nil {
 				m.reapFailed(b.AccountID, err)
 			}
 		}
 	}
+	m.forgetUnbound(ctx, bound)
 	for _, id := range waiting {
 		if !bound[id] {
 			m.settleUnbound(ctx, id)
@@ -95,11 +100,62 @@ func (m *Manager) spared(ctx context.Context, accountID string) bool {
 	return err != nil || suspended || m.pairing(accountID)
 }
 
+// bringBack connects an account that exists, should be connected, and has no
+// client: its removal was begun and not finished, or a pairing of another account
+// has stopped the client and then failed.
+func (m *Manager) bringBack(accountID string) {
+	if !m.leftStopped(accountID) {
+		return
+	}
+	end, err := m.begin(accountID)
+	if err != nil {
+		return
+	}
+	defer end()
+	if m.leftStopped(accountID) {
+		_, _ = m.startRun(accountID) // which fails only at shutdown
+	}
+}
+
+func (m *Manager) leftStopped(accountID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.accounts[accountID]
+	return a != nil && a.wanted && (a.run == nil || a.run.ctx.Err() != nil)
+}
+
+// forgetUnbound forgets the accounts that have lost their link to another one.
+func (m *Manager) forgetUnbound(ctx context.Context, bound map[string]bool) {
+	var unbound []string
+	m.mu.Lock()
+	for id := range m.accounts {
+		if !bound[id] {
+			unbound = append(unbound, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range unbound {
+		end, err := m.begin(id)
+		if err != nil {
+			return
+		}
+		// It may have been paired since the accounts were listed.
+		if _, err := m.binding(ctx, id); errors.Is(err, store.ErrNoBinding) {
+			m.forget(id)
+		}
+		end()
+	}
+}
+
 // remove unlinks the device of an account that is gone and deletes what is stored
 // for it, but for the events, which are parked.
 func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 	id := b.AccountID
-	defer m.lockOperations(id)()
+	end, err := m.begin(id)
+	if err != nil {
+		return err
+	}
+	defer end()
 	unlock, err := m.lockACI(ctx, b.ACI)
 	if err != nil {
 		return err
@@ -108,11 +164,9 @@ func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 	if same, err := m.stillRemovable(ctx, b); err != nil || !same {
 		return err
 	}
-	m.mu.Lock()
-	m.account(id).wanted = false
-	m.mu.Unlock()
+	// Until all of it is done the account stays wanted: see bringBack.
 	if err := m.stopAndUnlink(id, b.ACI); err != nil {
-		if !m.giveUpUnlinking(id, err) {
+		if !m.giveUpUnlinking(b, err) {
 			return err
 		}
 		m.Log.Error().Err(logid.Error(err)).Str("account", logid.Short(id)).
@@ -121,7 +175,8 @@ func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 	if err := m.deleteKeys(ctx, b.ACI, func(ctx context.Context) error { return m.DB.Unbind(ctx, id) }); err != nil {
 		return err
 	}
-	delete(m.unlinkFailedSince, id)
+	m.forget(id)
+	delete(m.unlinkFailed, id)
 	m.Log.Warn().Str("account", logid.Short(id)).Msg("Account is gone, its link is removed")
 	unlock() // the Signal account is free, and the sender may take its time
 	return m.parkAll(ctx, id)
@@ -150,16 +205,16 @@ func (m *Manager) stillRemovable(ctx context.Context, b store.Binding) (bool, er
 
 // giveUpUnlinking says whether err is Signal's failure to unlink the device, and
 // has been so for a day.
-func (m *Manager) giveUpUnlinking(accountID string, err error) bool {
+func (m *Manager) giveUpUnlinking(b store.Binding, err error) bool {
 	if !errors.As(err, new(unlinkError)) {
 		return false
 	}
-	since, known := m.unlinkFailedSince[accountID]
-	if !known {
-		since = m.Now()
-		m.unlinkFailedSince[accountID] = since
+	first, known := m.unlinkFailed[b.AccountID]
+	if !known || !first.pairedAt.Equal(b.PairedAt) {
+		first = unlinkFailure{pairedAt: b.PairedAt, since: m.Now()}
+		m.unlinkFailed[b.AccountID] = first
 	}
-	return m.Now().Sub(since) >= unlinkFor
+	return m.Now().Sub(first.since) >= unlinkFor
 }
 
 // settleUnbound decides about the events that wait for an account without a
@@ -189,7 +244,11 @@ func (m *Manager) release(accountID string) {
 }
 
 func (m *Manager) parkUnbound(ctx context.Context, accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	// It may have been paired since it was listed.
 	if _, err := m.binding(ctx, accountID); !errors.Is(err, store.ErrNoBinding) {
 		return err

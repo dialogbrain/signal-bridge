@@ -131,6 +131,91 @@ func TestReaperKeepsWhatItCannotStop(t *testing.T) {
 	}
 }
 
+// The control server had only lost sight of the account for a while.
+func TestReaperBringsBackAnAccountThatExists(t *testing.T) {
+	for name, abort := range map[string]func(t *testing.T, r *rig) (repair func()){
+		"not unlinked": func(_ *testing.T, r *rig) func() {
+			r.set(func(h *hooks) { h.unlink = func() error { return errNoAnswer } })
+			return func() {}
+		},
+		"keys not deleted": func(t *testing.T, r *rig) func() {
+			return r.failOn(t, "DELETE", "signalmeow_device")
+		},
+		"client not stopped": func(_ *testing.T, r *rig) func() {
+			release := make(chan struct{})
+			r.set(func(h *hooks) {
+				h.stop = func(*fakeClient) error {
+					<-release
+					return nil
+				}
+			})
+			go func() { r.stopOver <- time.Time{} }()
+			return func() { close(release) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.linked(t, "a")
+			r.connect(t, "a")
+			repair := abort(t, r)
+			r.set(func(h *hooks) { h.control = goneExcept() })
+			r.reapOnce(t)
+			if _, ok := r.Get("a"); ok {
+				t.Fatal("the client still runs")
+			}
+			repair()
+			r.set(func(h *hooks) { h.control = goneExcept("a") })
+			r.takeCalls()
+			r.reapOnce(t)
+			r.next(t, "a")
+		})
+	}
+}
+
+// A pairing of another account has stopped the client, to take its Signal
+// account over, and has failed: its hook names only the other account.
+func TestReaperBringsBackAfterAFailedTakeOver(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.linked(t, "disconnected")
+	r.connect(t, "disconnected")
+	must(t, r.Disconnect("disconnected"))
+	r.connect(t, "a")
+	must(t, r.Stop("a"))
+	r.PairingEnded("other", signal.PairState{State: signal.StateFailed})
+	r.reapOnce(t)
+	r.next(t, "a")
+	r.takeCalls()
+	r.reapOnce(t)
+	r.idle(t, "disconnected")
+	r.noneConnected(t)
+}
+
+func TestReaperLeavesAPauseAlone(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.failing(t, "a")
+	r.set(func(h *hooks) { h.connect = up })
+	r.reapOnce(t)
+	time.Sleep(20 * time.Millisecond)
+	r.noneConnected(t)
+}
+
+func TestDayOfUnlinkingBelongsToOnePairing(t *testing.T) {
+	r := newRig(t)
+	aci := r.linked(t, "a")
+	r.set(func(h *hooks) {
+		h.control = goneExcept()
+		h.unlink = func() error { return errNoAnswer }
+	})
+	r.reapOnce(t)
+	r.pass(25 * time.Hour)
+	r.link(t, "a", aci, 3, "new")
+	r.takeCalls()
+	r.reapOnce(t)
+	r.wantPassword(t, aci, "new")
+}
+
 func TestReaperSettlesEventsWithoutABinding(t *testing.T) {
 	r := newRig(t)
 	for _, account := range []string{"exists", "gone", "suspended", "unknown"} {

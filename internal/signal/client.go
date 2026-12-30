@@ -18,18 +18,26 @@ var ErrNotOnSignal = errors.New("the number is not on Signal")
 // Client is the connection of one linked device to Signal. It is connected once
 // and stopped once: to connect again, make another.
 type Client interface {
-	// Connect opens the connection and returns without waiting for it to be up,
-	// which the channel tells. ctx is the life of the connection, not of the call.
+	// Connect opens the connection and returns at once, without waiting for it to
+	// be up, which the channel tells: it is called with the lock of the Signal
+	// account held. ctx is the life of the connection, not of the call. It ends
+	// after Stop, but when the client has to be stopped while Connect still runs, it
+	// ends at once, and Stop is called if Connect then succeeds all the same.
 	//
 	// The client reconnects by itself after a Disconnected. The channel is closed
 	// when the connection has ended for good. Nobody reads it once Stop was called,
 	// which must not hang on that. After an error nothing runs, and Stop is not
 	// called.
 	Connect(ctx context.Context) (<-chan Status, error)
-	// Stop ends the connection. When it returns nil, nothing of the client uses the
-	// keys of the device any more, running calls of the other methods included, and
-	// those fail from then on. After an error the client may still be running, and
-	// Stop is called again. It may not wait for the event handler to answer true.
+	// Stop ends the connection. When it returns nil, no goroutine uses the keys of
+	// the device any more, and the other methods fail from then on. That includes the
+	// library's goroutine that decrypts and handles messages, which the library's own
+	// stop does not wait for, and running sends and other calls.
+	//
+	// Stop is bounded: when that takes more than about 10 seconds it returns an
+	// error. The client may then still be running, no other is started for the
+	// device, and Stop is called again until it returns nil. The context of the event
+	// handler has ended by then, so the handler returns soon, answering false.
 	Stop() error
 
 	Send(ctx context.Context, chat string, c *signalpb.Content) (Outcome, error)

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"testing"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
@@ -28,9 +29,73 @@ func TestRebind(t *testing.T) {
 
 	// The answer may have been lost.
 	must(t, r.Rebind("a", "b"))
-	r.wantCalls(t)
+	r.wantCalls(t, "start b")
 	r.noneConnected(t)
 	r.wantLive(t, "b", 1)
+}
+
+// The link has moved, but whoever moved it could not go on: the old account's
+// client may even run.
+func TestRepeatedRebindConnectsTheTarget(t *testing.T) {
+	r, ctx := newRig(t), context.Background()
+	r.linked(t, "a")
+	r.connect(t, "a")
+	must(t, r.db.Rebind(ctx, "a", "b"))
+	r.set(func(h *hooks) {
+		h.connect = func(c *fakeClient) error {
+			r.wantLive(t, "a", 0) // the keys are the same
+			return up(c)
+		}
+	})
+	r.takeCalls()
+	must(t, r.Rebind("a", "b"))
+	r.next(t, "b")
+	r.wantCalls(t, "start b")
+}
+
+func TestRebindWhoseAnswerIsLost(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.connect(t, "a")
+	r.takeCalls()
+	r.rebind = func(ctx context.Context, from, to string) error {
+		must(t, r.db.Rebind(ctx, from, to))
+		return errNoAnswer
+	}
+	must(t, r.Rebind("a", "b"))
+	r.next(t, "b")
+	r.wantLive(t, "a", 0)
+	r.wantCalls(t, "stop a", "stop b", "start b")
+}
+
+func TestRebindLooksAgainOnceItHasTheLock(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(t *testing.T, r *rig)
+		want   error
+	}{
+		"another Signal account": {func(t *testing.T, r *rig) {
+			must(t, r.db.Unbind(context.Background(), "a"))
+			r.linked(t, "a")
+		}, errOtherLink},
+		"not ready": {func(t *testing.T, r *rig) {
+			store.TestExec(t, r.db, `UPDATE bindings SET ready_at = NULL`)
+		}, ErrNotReady},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			unlock, err := r.db.LockACI(context.Background(), r.linked(t, "a"))
+			must(t, err)
+			rebound := inBackground(func() error { return r.Rebind("a", "b") })
+			store.TestWaitForLockWaiter(t, r.db, "advisory")
+			c.change(t, r)
+			unlock()
+			wantErr(t, waitFor(t, rebound, "Rebind"), c.want)
+			if r.boundTo(t, "a") == nil || r.boundTo(t, "b") != nil {
+				t.Error("the link was moved")
+			}
+			r.wantCalls(t)
+		})
+	}
 }
 
 func TestRebindToItselfConfirms(t *testing.T) {

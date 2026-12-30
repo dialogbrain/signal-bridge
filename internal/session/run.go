@@ -31,8 +31,12 @@ type run struct {
 	// ctx ends when the run has to stop.
 	ctx    context.Context
 	cancel context.CancelFunc
-	// restart asks for a new client.
+	// restart asks for a new client in place of the one that runs.
 	restart chan struct{}
+	// asked tells that startRun was called, with Manager.mu held, while this run was
+	// there but not connected. It ends a pause, and what the run has read before may
+	// be out of date.
+	asked chan struct{}
 	// settled is closed, by settle, when the first client has connected or failed.
 	settled chan struct{}
 	settle  func()
@@ -44,9 +48,6 @@ type run struct {
 	previous  *run
 	client    signal.Client
 	connected bool
-	// asked: startRun was called while this run was there already. What the run
-	// has read before that may be out of date.
-	asked bool
 }
 
 // startRun returns the account's run, a new one if none runs or the last one is
@@ -57,10 +58,15 @@ func (m *Manager) startRun(accountID string) (*run, error) {
 	if m.closed {
 		return nil, ErrShutdown
 	}
-	a := m.account(accountID)
+	a := m.accounts[accountID]
 	a.wanted = true
 	if a.run != nil && a.run.ctx.Err() == nil {
-		a.run.asked = true
+		if !a.run.connected {
+			select {
+			case a.run.asked <- struct{}{}:
+			default:
+			}
+		}
 		return a.run, nil
 	}
 	settled := make(chan struct{})
@@ -68,6 +74,7 @@ func (m *Manager) startRun(accountID string) (*run, error) {
 		accountID: accountID,
 		log:       m.Log.With().Str("account", logid.Short(accountID)).Logger(),
 		restart:   make(chan struct{}, 1),
+		asked:     make(chan struct{}, 1),
 		settled:   settled,
 		settle:    sync.OnceFunc(func() { close(settled) }),
 		done:      make(chan struct{}),
@@ -130,6 +137,7 @@ func (m *Manager) keep(r *run) {
 		}
 		select {
 		case <-m.After(pause(failures)):
+		case <-r.asked:
 		case <-r.ctx.Done():
 		}
 	}
@@ -140,11 +148,13 @@ func (m *Manager) keep(r *run) {
 func (m *Manager) giveUp(r *run) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if r.asked {
+	select {
+	case <-r.asked:
 		return false
+	default:
 	}
 	r.cancel()
-	if a := m.account(r.accountID); a.run == r {
+	if a := m.accounts[r.accountID]; a.run == r {
 		a.wanted = false
 	}
 	return true
@@ -171,8 +181,9 @@ func (m *Manager) awaitPrevious(r *run) {
 
 func (m *Manager) finish(r *run) {
 	m.mu.Lock()
-	if a := m.account(r.accountID); a.run == r {
+	if a := m.accounts[r.accountID]; a.run == r {
 		a.run = nil
+		m.tidy(r.accountID)
 	}
 	m.mu.Unlock()
 	r.settle()
@@ -187,9 +198,10 @@ func (m *Manager) connection(r *run) (steady bool, err error) {
 	case <-r.restart: // the new connection is what was asked for
 	default:
 	}
-	m.mu.Lock()
-	r.asked = false
-	m.mu.Unlock()
+	select {
+	case <-r.asked: // before anything is read
+	default:
+	}
 	c, b, err := m.open(r)
 	if err == nil {
 		steady, err = m.watch(r, c)
@@ -227,7 +239,7 @@ func (m *Manager) open(r *run) (*openClient, *store.Binding, error) {
 	if b, err = m.connectable(r.ctx, r.accountID); err != nil {
 		return nil, nil, err
 	} else if b.ACI != aci {
-		return nil, nil, errors.New("the account was linked to another Signal account meanwhile")
+		return nil, nil, errOtherLink
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, databaseTimeout)
 	defer cancel()

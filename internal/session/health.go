@@ -63,7 +63,7 @@ type State struct {
 func (m *Manager) setError(accountID, code string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.account(accountID).lastError = &LastError{Code: code, Message: messages[code], At: m.Now()}
+	m.accounts[accountID].lastError = &LastError{Code: code, Message: messages[code], At: m.Now()}
 }
 
 // status is what the process itself knows of the account. running: it has a

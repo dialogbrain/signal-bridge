@@ -300,6 +300,45 @@ func (r *rig) stopping(account string) bool {
 	return last != nil && last.ctx.Err() != nil
 }
 
+func TestConnectionIsNotCutBeforeStop(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	r.connect(t, "a")
+	r.set(func(h *hooks) {
+		h.stop = func(c *fakeClient) error {
+			time.Sleep(20 * time.Millisecond)
+			return c.life.Err()
+		}
+	})
+	must(t, r.Stop("a"))
+	if len(r.pauses) != 0 {
+		t.Error("the connection was cut before the client had stopped")
+	}
+}
+
+// Else a Connect that hangs would hold the lock of the Signal account.
+func TestStopEndsAConnectThatHangs(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	connecting := make(chan struct{})
+	for name, result := range map[string]func(c *fakeClient) error{
+		"it fails":                       func(c *fakeClient) error { return c.life.Err() },
+		"it succeeds at the last moment": func(*fakeClient) error { return nil },
+	} {
+		r.set(func(h *hooks) {
+			h.connect = func(c *fakeClient) error {
+				connecting <- struct{}{}
+				<-c.life.Done()
+				return result(c)
+			}
+		})
+		must(t, r.Connect("a"))
+		waitFor(t, connecting, "Connect, where "+name)
+		must(t, r.Stop("a"))
+		r.wantLive(t, "a", 0)
+	}
+}
+
 func TestStopIsRepeatedAfterAnError(t *testing.T) {
 	r := newRig(t)
 	r.linked(t, "a")
@@ -483,6 +522,90 @@ func TestPausesStartAgainAfterASteadyConnection(t *testing.T) {
 	if want := []time.Duration{5 * time.Second, 10 * time.Second, 5 * time.Second, 10 * time.Second}; !slices.Equal(r.pauses, want) {
 		t.Errorf("pauses = %v, want %v", r.pauses, want)
 	}
+}
+
+// failing leaves the account in a pause between two tries.
+func (r *rig) failing(t *testing.T, account string) {
+	t.Helper()
+	r.mu.Lock()
+	r.holdPauses = true
+	r.mu.Unlock()
+	r.set(func(h *hooks) { h.connect = func(*fakeClient) error { return errNoAnswer } })
+	must(t, r.Connect(account))
+	waitUntil(t, "the pause", func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.pauses) == 1
+	})
+}
+
+func TestConnectEndsAPause(t *testing.T) {
+	for name, ask := range map[string]func(r *rig) error{
+		"Connect": func(r *rig) error { return r.Connect("a") },
+		"PairingEnded": func(r *rig) error {
+			r.PairingEnded("a", signal.PairState{State: signal.StatePaired})
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.linked(t, "a")
+			r.failing(t, "a")
+			r.set(func(h *hooks) { h.connect = up })
+			must(t, ask(r))
+			c := r.next(t, "a")
+
+			// Asking a connected account leaves its next pause as it is.
+			must(t, r.Connect("a"))
+			c.statuses <- signal.Status{Event: signal.Failed}
+			r.waitConnected(t, "a", false)
+			time.Sleep(20 * time.Millisecond)
+			r.noneConnected(t)
+			send(t, r.tryAgain, time.Time{}, "another try")
+			r.next(t, "a")
+		})
+	}
+}
+
+func (r *rig) wantRemembered(t *testing.T, want int) {
+	t.Helper()
+	r.Manager.mu.Lock()
+	defer r.Manager.mu.Unlock()
+	if got := len(r.accounts); got != want {
+		t.Errorf("%d accounts are remembered, want %d", got, want)
+	}
+}
+
+func TestOnlyLinkedAccountsAreRemembered(t *testing.T) {
+	r := newRig(t)
+	_ = r.Stop("1")
+	r.Reconnect("2")
+	_ = r.Connect("3")
+	_ = r.Disconnect("4")
+	_ = r.Logout("5")
+	_ = r.Confirm("6")
+	_ = r.Suspend("7", "")
+	_ = r.Resume("7")
+	_ = r.Rebind("8", "9")
+	r.PairingEnded("10", signal.PairState{State: signal.StateFailed})
+	r.wantRemembered(t, 0)
+
+	for _, account := range []string{"a", "gone", "taken"} {
+		r.linked(t, account)
+		c := r.connect(t, account)
+		c.statuses <- signal.Status{Event: signal.Failed} // to have an error
+		r.next(t, account)
+	}
+	r.wantRemembered(t, 3)
+	must(t, r.Rebind("a", "b"))
+	r.next(t, "b")
+	r.wantRemembered(t, 3)
+	must(t, r.Stop("taken"))
+	must(t, r.db.Unbind(context.Background(), "taken"))
+	r.set(func(h *hooks) { h.control = goneExcept("b", "taken") })
+	r.takeCalls()
+	r.reapOnce(t)
+	r.wantRemembered(t, 1)
 }
 
 // The library connects a lost websocket again by itself.
@@ -693,6 +816,40 @@ func TestShutdown(t *testing.T) {
 		r.wantLive(t, account, 0)
 	}
 	r.noneConnected(t)
+}
+
+// A logout cut short between Signal and the database would leave dead keys.
+func TestShutdownWaitsForOperations(t *testing.T) {
+	r := newRig(t)
+	aci := r.linked(t, "a")
+	unlinking, proceed := make(chan struct{}), make(chan struct{})
+	r.set(func(h *hooks) {
+		h.unlink = func() error {
+			close(unlinking)
+			<-proceed
+			return nil
+		}
+	})
+	loggedOut := inBackground(func() error { return r.Logout("a") })
+	waitFor(t, unlinking, "the unlink")
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	wantErr(t, r.Shutdown(ended), context.Canceled)
+	r.takeCalls()
+
+	shutDown := inBackground(func() error { return r.Shutdown(context.Background()) })
+	select {
+	case <-shutDown:
+		t.Error("Shutdown did not wait")
+	case <-time.After(20 * time.Millisecond):
+	}
+	r.wantCalls(t) // the sender goes last
+	close(proceed)
+	must(t, waitFor(t, loggedOut, "the logout"))
+	must(t, waitFor(t, shutDown, "the end"))
+	r.wantPassword(t, aci, "")
+	r.wantCalls(t, "stop all")
+	wantErr(t, r.Logout("a"), ErrShutdown)
 }
 
 func TestShutdownIsBounded(t *testing.T) {

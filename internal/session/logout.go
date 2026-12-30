@@ -21,7 +21,11 @@ import (
 // only the deletion fails the client stays stopped: Logout has to be repeated.
 // Logging out an account that is logged out does nothing.
 func (m *Manager) Logout(accountID string) error {
-	defer m.lockOperations(accountID)()
+	end, err := m.begin(accountID)
+	if err != nil {
+		return err
+	}
+	defer end()
 	b, err := m.readyBinding(accountID)
 	if err != nil || b.LoggedOutAt != nil {
 		return err
@@ -40,7 +44,7 @@ func (m *Manager) Logout(accountID string) error {
 		return err
 	}
 	m.mu.Lock()
-	m.account(accountID).wanted = false
+	m.accounts[accountID].wanted = false
 	m.mu.Unlock()
 	return m.deleteKeys(context.Background(), b.ACI, func(ctx context.Context) error {
 		return m.DB.MarkLoggedOut(ctx, accountID)
@@ -51,7 +55,7 @@ func (m *Manager) Logout(accountID string) error {
 // The caller holds the operation lock.
 func (m *Manager) startAgain(accountID string) {
 	m.mu.Lock()
-	wanted := m.account(accountID).wanted
+	wanted := m.accounts[accountID].wanted
 	m.mu.Unlock()
 	if wanted {
 		_, _ = m.startRun(accountID) // which fails only at shutdown
