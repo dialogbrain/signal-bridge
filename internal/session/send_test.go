@@ -120,6 +120,14 @@ func (r *sendRig) wantStored(t *testing.T, req SendRequest, state, code string) 
 	r.wantResult(t, got, state, code)
 }
 
+func (r *sendRig) waitStored(t *testing.T, req SendRequest, state, code string) {
+	t.Helper()
+	waitUntil(t, "the send is stored as "+state, func() bool {
+		got, err := r.Sent(context.Background(), "a", req.Chat, req.Kind, req.Timestamp)
+		return err == nil && got.State == state && got.Error == code
+	})
+}
+
 func (r *sendRig) waitLogged(t *testing.T, message string, times int) {
 	t.Helper()
 	waitUntil(t, "the log says "+message, func() bool { return strings.Count(r.logs.String(), message) == times })
@@ -618,21 +626,27 @@ func TestTurnThatDoesNotCome(t *testing.T) {
 	r.contents(t, 1)
 }
 
+// waitQueued waits until so many sends are in the queue, those that run included.
+func (r *sendRig) waitQueued(t *testing.T, want int) {
+	t.Helper()
+	waitUntil(t, fmt.Sprintf("%d sends are in the queue", want), func() bool {
+		r.sends.mu.Lock()
+		defer r.sends.mu.Unlock()
+		n := 0
+		for _, places := range r.sends.chats {
+			n += len(places)
+		}
+		return n == want
+	})
+}
+
 func TestOrderAndHowManyAtOnce(t *testing.T) {
 	r := newSendRig(t)
 	f := r.hold()
 	var answers []<-chan sendAnswer
 	enter := func(chat string, ts int64) {
 		answers = append(answers, r.sending(helloTo(chat, ts)))
-		waitUntil(t, "it is in the queue", func() bool {
-			r.sends.mu.Lock()
-			defer r.sends.mu.Unlock()
-			n := 0
-			for _, places := range r.sends.chats {
-				n += len(places)
-			}
-			return n == len(answers)
-		})
+		r.waitQueued(t, len(answers))
 	}
 	for i := range 5 {
 		enter(peerChat, sentAt+int64(i))

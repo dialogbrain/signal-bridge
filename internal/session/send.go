@@ -23,8 +23,12 @@ const (
 	// is unknown what became of it. One with files has filesWithin.
 	sendWithin = time.Minute
 	// startWithin is how long it may wait for its turn. One that began later would
-	// likely be cut in the middle: not sent, for certain, is the better answer.
+	// likely be cut in the middle: not sent, for certain, is the better answer. Only one
+	// behind a message with files waits on: see queuedWithin.
 	startWithin = 45 * time.Second
+	// queuedWithin is how long one may wait whose turn does not come because of files
+	// that are sent before it. Its caller is told after startWithin that it goes on.
+	queuedWithin = 5 * time.Minute
 	// lateWithin is how much longer one that has begun may go on after its caller was
 	// told that it is unknown. Its answer, if there is one, still settles it.
 	lateWithin = 2 * time.Minute
@@ -70,7 +74,8 @@ func resultOf(r store.SendResult, aci uuid.UUID, kind string, timestamp int64) S
 // became of it. A request that was made before is not sent again, but answered with
 // what is known, unless nobody has got it: see SendRequest.ResendUnknown too.
 //
-// Once begun it goes on without ctx, whose end only ends the wait: see Sent.
+// Once begun it goes on without ctx, whose end only ends the wait: see Sent. That is so
+// too after the answer that it is in progress, when files before it take their time.
 //
 // An error means that nothing was sent by this call: a BadRequest, ErrNoSources,
 // ErrTimestampReused, ErrUnknownAccount, ErrStarting, ErrShutdown or ErrStorage.
@@ -86,11 +91,22 @@ func (m *Manager) SendContent(ctx context.Context, accountID string, req SendReq
 	if err != nil {
 		return SendResult{}, err
 	}
-	place := m.sends.enter(accountID, req.Chat)
+	place := m.sends.enter(accountID, req.Chat, len(req.Files) > 0)
 	return detached(ctx, func() (SendResult, error) {
-		defer end()
-		defer place.leave()
-		return m.send(accountID, msg, place)
+		r, rest, err := m.send(accountID, msg, place)
+		over := func() {
+			place.leave()
+			end()
+		}
+		if rest == nil {
+			over()
+			return r, err
+		}
+		go func() {
+			defer over()
+			rest()
+		}()
+		return r, nil
 	})
 }
 
@@ -131,21 +147,23 @@ func (m *Manager) beginSend() (end func(), err error) {
 	}, nil
 }
 
-func (m *Manager) send(accountID string, msg *outgoing, place *place) (SendResult, error) {
+// send sends a message, in its turn. When files before it take their time, rest is what
+// is still to be done after the caller has the answer that it is in progress.
+func (m *Manager) send(accountID string, msg *outgoing, place *place) (answer SendResult, rest func(), err error) {
 	b, err := m.linked(accountID)
 	if err != nil {
-		return SendResult{}, err
+		return SendResult{}, nil, err
 	}
 	if (msg.Kind == KindEdit || msg.Kind == KindDelete) && msg.targetAuthor != b.ACI {
-		return SendResult{}, &BadRequest{"not_own_message", "only messages of the account itself can be edited or deleted"}
+		return SendResult{}, nil, &BadRequest{"not_own_message", "only messages of the account itself can be edited or deleted"}
 	}
 	key := store.SendKey{AccountID: accountID, Chat: msg.Chat, Kind: msg.Kind, TS: msg.Timestamp}
 	attempt := uuid.New()
 	earlier, doubtful, err := m.recordBegin(key, attempt, msg)
 	if err != nil {
-		return SendResult{}, err
+		return SendResult{}, nil, err
 	} else if earlier != nil {
-		return resultOf(*earlier, b.ACI, msg.Kind, msg.Timestamp), nil
+		return resultOf(*earlier, b.ACI, msg.Kind, msg.Timestamp), nil, nil
 	}
 
 	log := m.Log.With().Str("account", logid.Short(accountID)).Str("kind", msg.Kind).Logger()
@@ -161,18 +179,39 @@ func (m *Manager) send(accountID string, msg *outgoing, place *place) (SendResul
 	if len(msg.Files) > 0 {
 		within = filesWithin
 	}
+	late := func(r store.SendResult) { settle(r) }
+	now := func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
+		return m.sendNow(ctx, accountID, b.ACI, msg, begin)
+	}
 	r := m.try(within, func(ctx context.Context, begin func() bool) (signal.Outcome, error) {
 		select {
 		case <-place.turn:
+			return now(ctx, begin)
 		case <-m.After(startWithin):
+			if place.behindFiles() {
+				return signal.Outcome{}, errBehindFiles
+			}
 			return signal.Outcome{}, errNoTurn
 		case <-ctx.Done():
 			return signal.Outcome{}, ctx.Err()
 		}
-		return m.sendNow(ctx, accountID, b.ACI, msg, begin)
-	}, func(r store.SendResult) { settle(r) })
+	}, late)
+	if r.State == store.SendRunning {
+		return resultOf(r, b.ACI, msg.Kind, msg.Timestamp), func() {
+			r := store.SendResult{State: store.SendFailed, Error: SendTimeout}
+			select {
+			case <-place.turn:
+				r = m.try(within, now, late)
+			case <-m.After(queuedWithin - startWithin):
+			case <-m.working.Done():
+				r.Error = SendInterrupted
+			}
+			place.leave()
+			settle(r)
+		}, nil
+	}
 	place.leave()
-	return resultOf(settle(r), b.ACI, msg.Kind, msg.Timestamp), nil
+	return resultOf(settle(r), b.ACI, msg.Kind, msg.Timestamp), nil, nil
 }
 
 // linked returns the account's binding, ErrUnknownAccount or an ErrStorage.

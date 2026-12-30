@@ -181,7 +181,7 @@ type rig struct {
 	// the reaper and, with holdPauses, before another try.
 	stopOver, reapNow, tryAgain chan time.Time
 	// So do these: for a send, and for its turn.
-	sendOver, filesOver, turnOver, attemptOver chan time.Time
+	sendOver, filesOver, turnOver, queueOver, attemptOver chan time.Time
 
 	mu         sync.Mutex
 	h          hooks
@@ -200,8 +200,9 @@ func newRig(t *testing.T) *rig {
 		connected: make(chan *fakeClient, 1000),
 		stopOver:  make(chan time.Time), reapNow: make(chan time.Time), tryAgain: make(chan time.Time),
 		sendOver: make(chan time.Time), filesOver: make(chan time.Time), turnOver: make(chan time.Time), attemptOver: make(chan time.Time),
-		time: time.Unix(1735689600, 0),
-		live: map[string]int{},
+		queueOver: make(chan time.Time),
+		time:      time.Unix(1735689600, 0),
+		live:      map[string]int{},
 	}
 	r.h = hooks{
 		factory:  func(string) error { return nil },
@@ -307,6 +308,8 @@ func (r *rig) after(d time.Duration) <-chan time.Time {
 		return r.attemptOver
 	case startWithin:
 		return r.turnOver
+	case queuedWithin - startWithin:
+		return r.queueOver
 	case settleWithin:
 		return nil
 	}

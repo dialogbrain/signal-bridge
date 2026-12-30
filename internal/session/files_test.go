@@ -102,7 +102,7 @@ func TestFilesAreSent(t *testing.T) {
 	photo, voice, other, unsaid := r.file("/photo"), r.file("/voice"), r.file("/other"), r.file("/unsaid")
 	photo.Filename, photo.Width, photo.Height = "photo.png", 640, 480
 	voice.Voice, voice.Mime = true, "audio/aac"
-	other.Voice, other.Mime = true, "audio/ogg"
+	other.Mime = "audio/ogg"
 	unsaid.Mime = ""
 	req := r.sendFile(sentAt, photo, voice, other, unsaid)
 	req.Text = strings.Repeat("a", 3000)
@@ -156,6 +156,9 @@ func TestBadFiles(t *testing.T) {
 		"no type":        {func(f *File) { f.Mime = "png" }, "bad_files"},
 		"strange type":   {func(f *File) { f.Mime = "image/png\n" }, "bad_files"},
 		"long type":      {func(f *File) { f.Mime = "image/" + strings.Repeat("a", 100) }, "bad_files"},
+		"voice":          {func(f *File) { f.Voice, f.Mime = true, "audio/aac" }, ""},
+		"voice in ogg":   {func(f *File) { f.Voice, f.Mime = true, "audio/ogg" }, "voice_format"},
+		"voice, no type": {func(f *File) { f.Voice, f.Mime = true, "" }, "voice_format"},
 		"as a long text": {func(f *File) { f.Mime = "Text/X-Signal-Plain" }, "bad_files"},
 		"other host":     {func(f *File) { f.URL = "https://example.org/a" }, "media_source_not_allowed"},
 		"no address":     {func(f *File) { f.URL = "" }, "media_source_not_allowed"},
@@ -170,6 +173,9 @@ func TestBadFiles(t *testing.T) {
 				return
 			}
 			wantBad(t, err, c.code)
+			if _, err := r.Sent(context.Background(), "a", peerChat, KindMessage, r.now().UnixMilli()); !errors.Is(err, ErrUnknownSend) {
+				t.Errorf("it was begun: %v", err)
+			}
 		})
 	}
 	r.pass(time.Second)
@@ -298,6 +304,123 @@ func TestTwoFilesAtOnce(t *testing.T) {
 	}
 	if most.Load() != 2 {
 		t.Errorf("%d uploads at once, want 2", most.Load())
+	}
+}
+
+// uploading has a file on its way to peerChat, and two texts that wait behind it. release
+// lets the file go.
+func (r *filesRig) uploading(t *testing.T) (file <-chan sendAnswer, texts []<-chan sendAnswer, release func()) {
+	t.Helper()
+	uploading, goOn := make(chan struct{}), make(chan struct{})
+	r.set(func(h *hooks) {
+		h.upload = func(ctx context.Context, _ []byte) (*signalpb.AttachmentPointer, error) {
+			close(uploading)
+			select {
+			case <-goOn:
+				return &signalpb.AttachmentPointer{}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	})
+	file = r.sending(r.sendFile(sentAt, r.file("/a")))
+	waitFor(t, uploading, "the upload")
+	for i := range int64(2) {
+		texts = append(texts, r.sending(helloTo(peerChat, sentAt+1+i)))
+		r.waitQueued(t, 2+int(i))
+	}
+	return file, texts, func() { close(goOn) }
+}
+
+// A file and then a text: the text waits for as long as the file takes, but its caller
+// does not.
+func TestTextBehindAFileKeepsItsPlace(t *testing.T) {
+	r := newFilesRig(t)
+	file, texts, release := r.uploading(t)
+	for range texts {
+		send(t, r.turnOver, time.Time{}, "the wait for the turn")
+	}
+	for i, text := range texts {
+		r.wantResult(t, waitFor(t, text, "the answer").SendResult, "in_progress", "")
+		r.wantStored(t, helloTo(peerChat, sentAt+1+int64(i)), "in_progress", "")
+	}
+	r.want(t, helloTo(peerChat, sentAt+1), "in_progress", "") // a repeat changes nothing
+	r.contents(t, 0)
+	release()
+	r.wantResult(t, waitFor(t, file, "the file").SendResult, "sent", "")
+	r.waitQueued(t, 0)
+	for i, c := range r.contents(t, 3) {
+		if got := c.GetDataMessage().GetTimestamp(); got != uint64(sentAt)+uint64(i) {
+			t.Errorf("sent %d in place %d", got, i)
+		}
+	}
+	for i := range int64(2) {
+		r.waitStored(t, helloTo(peerChat, sentAt+1+i), "sent", "")
+	}
+}
+
+// So it does when it waits for the account: files to others take all of its places.
+func TestTextWaitsForFilesToOthers(t *testing.T) {
+	r := newFilesRig(t)
+	goOn := make(chan struct{})
+	r.set(func(h *hooks) {
+		h.upload = func(context.Context, []byte) (*signalpb.AttachmentPointer, error) {
+			<-goOn
+			return &signalpb.AttachmentPointer{}, nil
+		}
+	})
+	var files []<-chan sendAnswer
+	for i := range maxSends {
+		req := r.sendFile(sentAt, r.file("/a"))
+		req.Chat = "signal:u:" + newID()
+		files = append(files, r.sending(req))
+		r.waitQueued(t, i+1)
+	}
+	text := r.sending(helloTo(peerChat, sentAt))
+	send(t, r.turnOver, time.Time{}, "the wait for the turn")
+	r.wantResult(t, waitFor(t, text, "the answer").SendResult, "in_progress", "")
+	close(goOn)
+	for _, f := range files {
+		r.wantResult(t, waitFor(t, f, "a file").SendResult, "sent", "")
+	}
+	r.waitStored(t, helloTo(peerChat, sentAt), "sent", "")
+}
+
+func TestTextBehindAFileForTooLong(t *testing.T) {
+	r := newFilesRig(t)
+	file, texts, release := r.uploading(t)
+	for _, text := range texts {
+		send(t, r.turnOver, time.Time{}, "the wait for the turn")
+		waitFor(t, text, "the answer")
+	}
+	for range texts {
+		send(t, r.queueOver, time.Time{}, "the 5 minutes")
+	}
+	r.waitQueued(t, 1)
+	release()
+	waitFor(t, file, "the file")
+	r.contents(t, 1)
+	for i := range int64(2) {
+		r.waitStored(t, helloTo(peerChat, sentAt+1+i), "failed", "timeout")
+	}
+}
+
+// Its caller has an answer long since, so the end of the process must settle it.
+func TestShutdownSettlesATextBehindAFile(t *testing.T) {
+	r := newFilesRig(t)
+	_, texts, _ := r.uploading(t)
+	for _, text := range texts {
+		send(t, r.turnOver, time.Time{}, "the wait for the turn")
+		waitFor(t, text, "the answer")
+	}
+	must(t, r.Shutdown(context.Background()))
+	r.contents(t, 0)
+	for i := range int64(2) {
+		got, err := r.db.Send(context.Background(), store.SendKey{AccountID: "a", Chat: peerChat, Kind: KindMessage, TS: sentAt + 1 + i})
+		must(t, err)
+		if got.State != store.SendFailed {
+			t.Errorf("state = %s, want failed", got.State)
+		}
 	}
 }
 

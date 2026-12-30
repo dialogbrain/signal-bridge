@@ -159,7 +159,7 @@ The answer, always with the status 200, says what became of it:
 |---|---|
 | `sent` | at least one person has got it, or there was nobody else to get it |
 | `failed` | nobody has got it, for certain: the same request sends it again |
-| `in_progress` | the same request is being worked on |
+| `in_progress` | the same request is being worked on, or waits behind [files](#files) |
 | `unknown` | somebody may have got it: the same request answers this again, and sends only with `"resend_unknown":true` |
 
 `error` is why: `not_connected`, `unregistered`, `not_in_group`, `admins_only`,
@@ -208,14 +208,15 @@ take a while; a caller who takes nothing for 60 seconds is cut off.
   `media_source_not_allowed`, and with 403 when there is none in the list.
 - Only `url` is required. An empty `mime` is found out from the content. `width` and
   `height` are for pictures and videos.
-- `voice` makes a voice message of a file whose `mime` is exactly `audio/aac`. Any other
-  sound is sent as an ordinary file.
+- `voice` makes a voice message. Its `mime` must be exactly `audio/aac`: anything else is
+  refused with 400 `voice_format`.
 - A repeated request may have other addresses for the same files, because they are not
   compared; `text`, `filename`, `mime`, `voice` and the number of files are. Nothing is
   fetched for a request that is answered with what is known.
 - The answer is that of `send`, but can take 4 minutes. The messages after it in the chat
-  wait, at most 45 seconds each, and are then `failed` because of a `timeout`: send them
-  again.
+  wait and go out in their turn. After 45 seconds their requests are answered with
+  `in_progress`, and `GET /accounts/{id}/sends/{timestamp}` tells later what became of them.
+  One whose turn has not come after 5 minutes is `failed` because of a `timeout`.
 
 ## Test
 

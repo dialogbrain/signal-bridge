@@ -29,17 +29,19 @@ type place struct {
 	chatOf
 	// turn is closed when the turn has come.
 	turn chan struct{}
+	// files: it is of a message with files, which can take minutes.
+	files bool
 	// Guarded by queue.mu.
 	running, left bool
 }
 
-func (q *queue) enter(accountID, chat string) *place {
+func (q *queue) enter(accountID, chat string, files bool) *place {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.chats == nil {
 		q.chats, q.running, q.full = map[chatOf][]*place{}, map[string]int{}, map[string][]*place{}
 	}
-	p := &place{queue: q, chatOf: chatOf{accountID, chat}, turn: make(chan struct{})}
+	p := &place{queue: q, chatOf: chatOf{accountID, chat}, turn: make(chan struct{}), files: files}
 	q.chats[p.chatOf] = append(q.chats[p.chatOf], p)
 	if len(q.chats[p.chatOf]) == 1 {
 		q.start(p)
@@ -57,6 +59,26 @@ func (q *queue) start(p *place) {
 	q.running[p.accountID]++
 	p.running = true
 	close(p.turn)
+}
+
+// behindFiles says whether files are sent before the place: in its chat or, when the
+// chat waits for the account, in any chat of it.
+func (p *place) behindFiles() bool {
+	q := p.queue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	chat := q.chats[p.chatOf]
+	if slices.ContainsFunc(chat[:slices.Index(chat, p)], func(before *place) bool { return before.files }) {
+		return true
+	} else if chat[0].running {
+		return false
+	}
+	for of, places := range q.chats {
+		if of.accountID == p.accountID && places[0].running && places[0].files {
+			return true
+		}
+	}
+	return false
 }
 
 // leave may be called again.

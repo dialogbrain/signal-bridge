@@ -49,6 +49,7 @@ var (
 	errAdminsOnly   = errors.New("only admins may write to the group")
 	errGroupEnded   = errors.New("the group was ended")
 	errNoTurn       = errors.New("others were sent first for too long")
+	errBehindFiles  = errors.New("files are sent first, and it waits for them")
 	errPanicked     = errors.New("sending has panicked")
 )
 
@@ -64,6 +65,8 @@ func outcomeOf(o signal.Outcome, err error, begun bool) store.SendResult {
 		return store.SendResult{State: store.SendUnknown, Missed: o.Missed, Error: SendNetwork}
 	case err == nil:
 		return store.SendResult{State: store.SendSent, Delivered: o.Delivered, Missed: o.Missed}
+	case errors.Is(err, errBehindFiles):
+		return store.SendResult{State: store.SendRunning}
 
 	case errors.Is(err, errNotConnected), errors.Is(err, signal.ErrStopped) && !errors.Is(err, signal.ErrCutOff):
 		return failed(SendNotConnected)

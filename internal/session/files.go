@@ -47,7 +47,7 @@ type File struct {
 	Filename string `json:"filename"`
 	// Mime is found out from the content when it is empty.
 	Mime string `json:"mime"`
-	// Voice makes it a voice message, if it is of the voiceType.
+	// Voice makes it a voice message. It has to be of the voiceType then.
 	Voice bool `json:"voice"`
 	// Width and Height are those of a picture, 0 when they are not known.
 	Width  uint32 `json:"width"`
@@ -68,6 +68,8 @@ func (m *Manager) checkFiles(files []File) error {
 			return &BadRequest{"media_source_not_allowed", "the url of a file is not on one of the servers that are allowed"}
 		} else if len(f.Filename) > maxFilename {
 			return &BadRequest{"bad_files", "a filename is longer than 255 bytes"}
+		} else if f.Voice && f.Mime != voiceType {
+			return &BadRequest{"voice_format", "a voice message must be audio/aac, and say so in mime"}
 		} else if f.Mime == "" {
 			continue
 		}
@@ -127,7 +129,7 @@ func (m *Manager) attachOne(ctx context.Context, c signal.Client, f File) (*sign
 		return nil, fmt.Errorf("%w: %w", errUpload, err)
 	}
 	p.ContentType, p.FileName = &f.Mime, &f.Filename
-	if f.Voice && f.Mime == voiceType {
+	if f.Voice {
 		p.Flags = proto.Uint32(uint32(signalpb.AttachmentPointer_VOICE_MESSAGE))
 	}
 	if f.Width > 0 && f.Height > 0 {
