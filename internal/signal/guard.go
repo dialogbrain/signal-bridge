@@ -184,6 +184,13 @@ func (g *guard) write(ctx context.Context, device *signalstore.DeviceData, store
 		return g.db.Bind(ctx, store.Binding{AccountID: g.accountID, ACI: device.ACI, DeviceID: device.DeviceID})
 	})
 	g.written = err == nil
+	if g.written && replaced != nil && replaced.AccountID != g.accountID {
+		// The history of the other account's phone is not this account's. If this fails
+		// nobody builds it, and the sweep removes it.
+		if err := g.db.ClearArchive(ctx, device.ACI.String()); err != nil {
+			g.log.Warn().Err(logid.Error(err)).Msg("The archive of the account before is not removed yet")
+		}
+	}
 	return err
 }
 

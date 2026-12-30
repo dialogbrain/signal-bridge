@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +43,11 @@ type DeviceKeys struct {
 	OnFailure func(err error)
 
 	db *sql.DB
+	// queries is db for our own statements. They join the library's transactions.
+	queries *dbutil.Database
+	// historyKey is the one-time key there was when the device was read, if any.
+	historyKey []byte
+	hasFailed  atomic.Bool
 }
 
 // OpenDevice reads the device of a Signal account, or fails with ErrNoDevice.
@@ -51,6 +57,7 @@ func (d *DB) OpenDevice(ctx context.Context, aci uuid.UUID) (*DeviceKeys, error)
 	raw.SetMaxIdleConns(0) // a connection goes back to the pool after each use
 	k.db = raw
 	db, err := dbutil.NewWithDB(raw, "pgx")
+	k.queries = db
 	if err == nil {
 		k.Device, err = signalstore.NewStore(db, dbutil.NoopLogger).DeviceByACI(ctx, aci)
 	}
@@ -61,6 +68,7 @@ func (d *DB) OpenDevice(ctx context.Context, aci uuid.UUID) (*DeviceKeys, error)
 		k.Close()
 		return nil, fmt.Errorf("read the keys: %w", err)
 	}
+	k.historyKey = k.Device.EphemeralBackupKey.Slice()
 	return k, nil
 }
 
@@ -75,10 +83,24 @@ func (k *DeviceKeys) Close() {
 	}
 }
 
+// Failed says whether OnFailure was told of anything, or would have been.
+func (k *DeviceKeys) Failed() bool { return k.hasFailed.Load() }
+
 func (k *DeviceKeys) failed(ctx context.Context, err error) {
-	if k.OnFailure != nil && ctx.Err() == nil {
+	if ctx.Err() != nil {
+		return
+	}
+	k.hasFailed.Store(true)
+	if k.OnFailure != nil {
 		k.OnFailure(err)
 	}
+}
+
+// IsOutage says whether err is a failure of the database, or the end of a context: another
+// try may do better. Anything else would be the same every time.
+func IsOutage(err error) bool {
+	return !aboutTheValues(err, pgconn.SafeToRetry(err) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) ||
+		errors.Is(err, context.Canceled))
 }
 
 // aboutTheValues says whether a statement has failed because of the values it was

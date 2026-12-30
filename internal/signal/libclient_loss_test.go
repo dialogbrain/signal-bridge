@@ -227,7 +227,7 @@ func answerUploads(q request) (uint32, string) {
 func TestWaitHistory(t *testing.T) {
 	r := newClientRig(t)
 	c := r.client(t)
-	if err := c.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
+	if err := waitHistory(c); !errors.Is(err, ErrNoHistory) {
 		t.Errorf("without a key: %v, want ErrNoHistory", err)
 	}
 	stop(t, c)
@@ -244,7 +244,7 @@ func TestWaitHistory(t *testing.T) {
 	}
 	wait := func(c *libClient) <-chan error {
 		result := make(chan error, 1)
-		go func() { result <- c.WaitHistory(context.Background()) }()
+		go func() { result <- waitHistory(c) }()
 		r.server.waitRequest(t, "GET", "/v1/devices/transfer_archive")
 		return result
 	}
@@ -268,7 +268,7 @@ func TestWaitHistory(t *testing.T) {
 		t.Errorf("no upload: %v, want ErrNoHistory", err)
 	}
 	r.wantNoHistoryKey(t)
-	if err := c.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) { // asks nobody
+	if err := waitHistory(c); !errors.Is(err, ErrNoHistory) { // asks nobody
 		t.Errorf("again: %v, want ErrNoHistory", err)
 	}
 }
@@ -280,11 +280,27 @@ func (r *clientRig) wantNoHistoryKey(t *testing.T) {
 	}
 }
 
-// The library waits for an hour, which is too long for a test.
-func TestNoUploadWithinAnHour(t *testing.T) {
-	if !noneComes(signalmeow.ErrTransferTimedOut) || noneComes(errTransferRefused) || noneComes(context.DeadlineExceeded) {
-		t.Error("only a phone that has not uploaded in its hour sends none")
+func TestNoUploadInTime(t *testing.T) {
+	r := newClientRig(t)
+	r.withHistory(t)
+	asked, never := make(chan struct{}, 1), make(chan struct{})
+	defer close(never)
+	r.server.answer = func(q request) (uint32, string) {
+		if strings.HasPrefix(q.path, "/v1/devices/transfer_archive") {
+			asked <- struct{}{}
+			<-never
+		}
+		return answer(q)
 	}
+	c, _, _ := r.connect(t)
+	result := make(chan error, 1)
+	go func() { result <- c.WaitHistory(context.Background(), historyInTests) }()
+	waitFor(t, asked, "the request")
+	send(t, r.historyOver, time.Time{}, "the end of the time")
+	if err := waitFor(t, result, "the end of the wait"); !errors.Is(err, ErrNoHistory) {
+		t.Errorf("WaitHistory = %v, want ErrNoHistory", err)
+	}
+	r.wantNoHistoryKey(t)
 }
 
 func TestGiveUpHistory(t *testing.T) {
@@ -292,12 +308,12 @@ func TestGiveUpHistory(t *testing.T) {
 	r.withHistory(t)
 	r.server.file[len(r.server.file)-1]++
 	c, _, _ := r.connect(t)
-	if err := c.WaitHistory(t.Context()); !errors.Is(err, ErrHistoryFailed) {
+	if err := waitHistory(c); !errors.Is(err, ErrHistoryFailed) {
 		t.Errorf("a damaged archive: %v, want ErrHistoryFailed", err)
 	}
 	must(t, c.GiveUpHistory(t.Context()))
 	r.wantNoHistoryKey(t)
-	if err := c.WaitHistory(t.Context()); !errors.Is(err, ErrNoHistory) {
+	if err := waitHistory(c); !errors.Is(err, ErrNoHistory) {
 		t.Errorf("given up: %v, want ErrNoHistory", err)
 	}
 }
@@ -348,30 +364,31 @@ func (r *clientRig) withHistory(t *testing.T, frames ...*backuppb.Frame) {
 }
 
 func TestHistoryImportIsRepeatedAfterAFailure(t *testing.T) {
-	t.Run("of the database", func(t *testing.T) { // which ends the client
+	t.Run("of the database", func(t *testing.T) { // at the very end
 		r := newClientRig(t)
 		r.withHistory(t)
-		client, _, statuses := r.connect(t)
+		r.await(t)
+		client, conn, _ := r.connect(t)
 		repair := r.failOn(t, "INSERT OR UPDATE", "signalmeow_device", "")
-		if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrStopped) || errors.Is(err, ErrHistoryFailed) {
-			t.Errorf("WaitHistory = %v, want an ErrStopped, which says nothing of the history", err)
+		if err := waitHistory(client); err == nil || errors.Is(err, ErrNoHistory) || errors.Is(err, ErrHistoryFailed) || errors.Is(err, ErrStopped) {
+			t.Errorf("WaitHistory = %v, want an error that says nothing of the history", err)
 		}
-		r.wantEnded(t, client, statuses)
 		repair()
-		client, _, _ = r.connect(t)
-		must(t, client.WaitHistory(context.Background()))
-		if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
+		r.receive(t, conn, "hello")
+		must(t, waitHistory(client))
+		if err := waitHistory(client); !errors.Is(err, ErrNoHistory) {
 			t.Errorf("once it is there: %v, want ErrNoHistory", err)
 		}
 	})
 	t.Run("of the caller's context", func(t *testing.T) { // which does not
 		r := newClientRig(t)
 		r.withHistory(t)
+		r.await(t)
 		client, _, _ := r.connect(t)
 		unlock := store.TestLockTable(t, r.db, "signalmeow_device")
 		ctx, cancel := context.WithCancel(context.Background())
 		result := make(chan error, 1)
-		go func() { result <- client.WaitHistory(ctx) }()
+		go func() { result <- client.WaitHistory(ctx, time.Hour) }()
 		store.TestWaitForLockWaiter(t, r.db, "relation") // the key is gone from memory by now
 		cancel()
 		time.Sleep(20 * time.Millisecond)
@@ -379,40 +396,8 @@ func TestHistoryImportIsRepeatedAfterAFailure(t *testing.T) {
 		if err := waitFor(t, result, "the import to end"); err == nil || errors.Is(err, ErrNoHistory) {
 			t.Errorf("WaitHistory = %v, want an error that says nothing of the history", err)
 		}
-		must(t, client.WaitHistory(context.Background()))
+		must(t, waitHistory(client))
 	})
-}
-
-func TestHistoryThatCannotBeRead(t *testing.T) {
-	chat := func(c *backuppb.Chat) *backuppb.Frame { return &backuppb.Frame{Item: &backuppb.Frame_Chat{Chat: c}} }
-	for name, frame := range map[string]*backuppb.Frame{
-		"a chat with nobody": chat(&backuppb.Chat{Id: 1, RecipientId: 99}),
-		"an id out of range": chat(&backuppb.Chat{Id: math.MaxUint64, RecipientId: 99}),
-		"a name with NUL": {Item: &backuppb.Frame_Recipient{Recipient: &backuppb.Recipient{
-			Id: 1, Destination: &backuppb.Recipient_Contact{Contact: &backuppb.Contact{
-				Aci: bytes.Repeat([]byte{1}, 16), ProfileGivenName: proto.String("a\x00"),
-			}},
-		}}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newClientRig(t)
-			r.withHistory(t, frame)
-			client, conn, statuses := r.connect(t)
-			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrBadHistory) {
-				t.Errorf("WaitHistory = %v, want ErrBadHistory", err)
-			}
-			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
-				t.Errorf("again: %v, want ErrNoHistory", err)
-			}
-			r.receive(t, conn, "hello") // the account goes on
-			stop(t, client)
-			wantClosed(t, statuses)
-			client, _, _ = r.connect(t)
-			if err := client.WaitHistory(context.Background()); !errors.Is(err, ErrNoHistory) {
-				t.Errorf("another client: %v, want ErrNoHistory", err)
-			}
-		})
-	}
 }
 
 const keySevens = `WHEN (NEW.profile_key = decode(repeat('07', 32), 'hex'))`
@@ -708,16 +693,14 @@ func TestManyFailuresDoNotSpoilAHistory(t *testing.T) {
 	}
 	repair()
 	r.withHistory(t)
+	r.await(t)
 	repair = r.failWith(t, "XX000", "signalmeow_device", "")
-	client, _, statuses := r.connect(t)
-	if err := client.WaitHistory(context.Background()); err == nil || errors.Is(err, ErrBadHistory) || errors.Is(err, ErrNoHistory) {
+	client, _, _ := r.connect(t)
+	if err := waitHistory(client); err == nil || errors.Is(err, ErrHistoryFailed) || errors.Is(err, ErrNoHistory) {
 		t.Errorf("WaitHistory = %v, want an error that says nothing of the history", err)
 	}
-	wantStatus(t, statuses, NotStored)
-	stop(t, client)
 	repair()
-	client, _, _ = r.connect(t)
-	must(t, client.WaitHistory(context.Background()))
+	must(t, waitHistory(client))
 	r.noneLost(t)
 }
 
@@ -740,11 +723,10 @@ func TestArchiveOfThePhoneIsRead(t *testing.T) {
 	}
 	r.withHistory(t, frames...)
 	ctx := t.Context()
-	must(t, r.db.AwaitHistory(ctx, "a"))
+	r.await(t)
 	client, _, _ := r.connect(t)
-	must(t, client.WaitHistory(ctx))
+	must(t, waitHistory(client))
 	r.wantNoHistoryKey(t)
-	must(t, r.db.HistoryArrived(ctx, "a"))
 	b, err := r.db.OpenHistoryBuild(ctx, "a")
 	must(t, err)
 	chats, err := b.Chats(ctx)
@@ -783,7 +765,7 @@ func TestTwoImportsAtOnce(t *testing.T) {
 	c.imports <- struct{}{}
 	c.imports <- struct{}{} // two others
 	result := make(chan error, 1)
-	go func() { result <- c.WaitHistory(context.Background()) }()
+	go func() { result <- waitHistory(c) }()
 	r.server.waitRequest(t, "GET", "/v1/devices/transfer_archive")
 	select {
 	case err := <-result:
@@ -795,25 +777,4 @@ func TestTwoImportsAtOnce(t *testing.T) {
 	if len(c.imports) != 1 {
 		t.Errorf("%d imports are noted, want the other one", len(c.imports))
 	}
-}
-
-// While the library stores an archive, which can take a minute. Somebody it has not looked
-// up before in this connection does have to wait for that.
-func TestLiveMessageDuringAnImport(t *testing.T) {
-	r := newClientRig(t)
-	r.withHistory(t, &backuppb.Frame{Item: &backuppb.Frame_Recipient{Recipient: testRecipients()[idSelf]}})
-	first, second := r.fromPeer(t, "first"), r.fromPeer(t, "second")
-	client, conn, _ := r.connect(t)
-	conn.deliver(first)
-	waitFor(t, r.events, "the first message")
-	unlock := store.TestLockTable(t, r.db, "signalmeow_backup_recipient")
-	result := make(chan error, 1)
-	go func() { result <- client.WaitHistory(context.Background()) }()
-	store.TestWaitForLockWaiter(t, r.db, "relation")
-	conn.deliver(second)
-	if got := waitFor(t, r.events, "a message during the import"); got != "second" {
-		t.Errorf("event = %q, want second", got)
-	}
-	unlock()
-	must(t, waitFor(t, result, "the import"))
 }

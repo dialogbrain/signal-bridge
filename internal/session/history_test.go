@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
 	"github.com/dialogbrain/signal-bridge/internal/store"
@@ -52,9 +55,11 @@ func textItem(chat, author uint64, ms int64, text string) *backuppb.ChatItem {
 func (r *rig) archive(t *testing.T, account string) {
 	t.Helper()
 	ctx := context.Background()
-	device, err := r.db.Signal().DeviceByACI(ctx, r.boundTo(t, account).ACI)
+	keys, err := r.db.OpenDevice(ctx, r.boundTo(t, account).ACI)
 	must(t, err)
-	to := device.BackupStore
+	defer keys.Close()
+	keys.ImportHistory(ctx, func() {})
+	to := keys.Device.BackupStore
 	must(t, to.ClearBackup(ctx))
 	for id, recipient := range []*backuppb.Recipient{
 		{Id: inArchiveSelf, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}},
@@ -69,7 +74,11 @@ func (r *rig) archive(t *testing.T, account string) {
 	} {
 		must(t, to.AddBackupRecipient(ctx, recipient))
 		if id > 0 {
-			must(t, to.AddBackupChat(ctx, &backuppb.Chat{Id: recipient.Id, RecipientId: recipient.Id}))
+			chat := &backuppb.Chat{Id: recipient.Id, RecipientId: recipient.Id}
+			if recipient.Id == inArchivePeer || recipient.Id == inArchiveOther {
+				chat.ExpirationTimerMs, chat.ExpireTimerVersion = proto.Uint64(3600_000), 3
+			}
+			must(t, to.AddBackupChat(ctx, chat))
 		}
 	}
 	add := func(item *backuppb.ChatItem) { must(t, to.AddBackupChatItem(ctx, item)) }
@@ -87,7 +96,7 @@ func (r *rig) archive(t *testing.T, account string) {
 	}
 	add(textItem(inArchiveNotes, inArchiveNotes, sentAt, "news"))
 	must(t, to.RecalculateChatCounts(ctx))
-	r.forgetHistoryKey(t, account)
+	must(t, keys.Device.DeviceStore.PutDevice(ctx, nil))
 }
 
 func (r *rig) forgetHistoryKey(t *testing.T, account string) {
@@ -349,18 +358,6 @@ func TestDeclinedTransferIsNormal(t *testing.T) {
 	if calls := r.takeCalls(); slices.Contains(calls, "wait for the history") {
 		t.Errorf("calls = %q", calls)
 	}
-}
-
-func TestBadHistoryIsTold(t *testing.T) {
-	r := newRig(t)
-	r.set(func(h *hooks) {
-		h.history = func(context.Context, *fakeClient) error { return fmt.Errorf("%w: secret", signal.ErrBadHistory) }
-	})
-	r.offered(t, "a")
-	r.connect(t, "a")
-	waitUntil(t, "the error is told", func() bool { _, _, last := r.status("a"); return last != nil })
-	r.wantCode(t, "a", true, "history_unreadable")
-	r.wantNoBatch(t, "a")
 }
 
 // Only the archive's own failures count, also over a restart. A lost connection does not.
@@ -722,5 +719,169 @@ func TestBatchesOfOthers(t *testing.T) {
 	must(t, r.Shutdown(ctx))
 	if _, err := r.HistoryBatches(ctx, "a"); !errors.Is(err, ErrShutdown) {
 		t.Errorf("after the end: %v, want ErrShutdown", err)
+	}
+}
+
+func (r *rig) waited() []time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.withins)
+}
+
+// The hour of the phone goes on over errors and restarts.
+func TestPhoneHasOneHour(t *testing.T) {
+	r := newRig(t)
+	r.holdPauses = true
+	r.set(func(h *hooks) { h.history = func(context.Context, *fakeClient) error { return errNoAnswer } })
+	r.offered(t, "a")
+	r.connect(t, "a")
+	wait := func(n int, want time.Duration) {
+		t.Helper()
+		waitUntil(t, "it is waited for", func() bool { return len(r.waited()) == n })
+		if got := r.waited()[n-1]; got != want {
+			t.Errorf("wait %d is for %v, want %v", n, got, want)
+		}
+	}
+	wait(1, time.Hour)
+	r.pass(20 * time.Minute)
+	send(t, r.tryAgain, time.Time{}, "the pause")
+	wait(2, 40*time.Minute)
+	r.pass(30 * time.Minute)
+	r.restart(t)
+	r.connect(t, "a")
+	wait(3, 10*time.Minute)
+	must(t, r.Disconnect("a"))
+	r.wantNoBatch(t, "a")
+	r.pass(24 * time.Hour)
+	r.takeCalls()
+	r.connect(t, "a")
+	wait(4, time.Minute) // once more, because it may have come since
+	waitUntil(t, "it is given up", func() bool { return store.TestCount(t, r.db, `SELECT count(*) FROM history_batches`) == 0 })
+	r.wantCalls(t, "wait for the history", "give the history up")
+	r.wantCode(t, "a", true, "")
+}
+
+// Once the phone has sent an archive, fetching it again has all the time it needs.
+func TestFailedArchiveIsNotBoundByTheHour(t *testing.T) {
+	r := newRig(t)
+	r.set(func(h *hooks) {
+		h.history = func(_ context.Context, c *fakeClient) error {
+			if len(r.waited()) < maxHistoryTries {
+				return signal.ErrHistoryFailed
+			}
+			r.archive(t, c.account)
+			return nil
+		}
+	})
+	r.offered(t, "a")
+	r.connect(t, "a")
+	r.batch(t, "a")
+	r.wantCode(t, "a", true, "")
+}
+
+func TestBuildThatAlwaysFailsIsGivenUp(t *testing.T) {
+	for name, fail := range map[string]func([]*backuppb.Recipient) error{
+		"with an error": func([]*backuppb.Recipient) error { return errNoAnswer },
+		"with a panic":  func([]*backuppb.Recipient) error { panic("secret") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.sendsHistory(t)
+			var tries atomic.Int32
+			r.set(func(h *hooks) {
+				h.learn = func(list []*backuppb.Recipient) error { tries.Add(1); return fail(list) }
+			})
+			aci := r.offered(t, "a")
+			r.connect(t, "a")
+			waitUntil(t, "it is given up", func() bool { _, _, last := r.status("a"); return last != nil })
+			r.wantCode(t, "a", true, "history_unreadable")
+			if tries.Load() != maxHistoryTries {
+				t.Errorf("%d tries, want %d", tries.Load(), maxHistoryTries)
+			}
+			waitUntil(t, "nothing is left of it", func() bool {
+				return r.archiveIsGone(aci)() && store.TestCount(t, r.db, `SELECT count(*) FROM history_batches`) == 0
+			})
+			if strings.Contains(r.logs.String(), "secret") {
+				t.Errorf("log = %s", r.logs)
+			}
+		})
+	}
+}
+
+func TestOutageDuringTheBuildIsWaitedOut(t *testing.T) {
+	r := newRig(t)
+	r.sendsHistory(t)
+	repair := r.failAfter(t, 0)
+	r.offered(t, "a")
+	r.connect(t, "a")
+	waitUntil(t, "it has failed many times", func() bool { return strings.Count(r.logs.String(), "trying again") > 2*maxHistoryTries })
+	repair()
+	r.batch(t, "a")
+	r.wantCode(t, "a", true, "")
+}
+
+func TestLearnsFromTheArchive(t *testing.T) {
+	r := newRig(t)
+	r.historyPage = 2
+	r.sendsHistory(t)
+	learned := make(chan uint64, 10)
+	r.set(func(h *hooks) {
+		h.learn = func(list []*backuppb.Recipient) error {
+			for _, p := range list {
+				learned <- p.Id
+			}
+			return nil
+		}
+	})
+	r.offered(t, "a")
+	must(t, r.db.Note(context.Background(), "a", otherChat, 0, 60, 4)) // told by a message meanwhile
+	r.connect(t, "a")
+	r.batch(t, "a")
+	close(learned)
+	var got []uint64
+	for id := range learned {
+		got = append(got, id)
+	}
+	if want := []uint64{inArchiveSelf, inArchivePeer, inArchiveOther, inArchiveGroup, inArchiveNotes}; !slices.Equal(got, want) {
+		t.Errorf("learned of %v, want %v", got, want)
+	}
+	for chat, want := range map[string]store.Chat{peerChat: {Timer: 3600, TimerVersion: 3}, otherChat: {Timer: 60, TimerVersion: 4}} {
+		if got, err := r.db.Chat(context.Background(), "a", chat); err != nil || got != want {
+			t.Errorf("chat = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	// So the first message has it.
+	var sent *signalpb.Content
+	r.set(func(h *hooks) {
+		h.send = func(_ context.Context, _ string, c *signalpb.Content) (signal.Outcome, error) {
+			sent = c
+			return signal.Outcome{Delivered: 1}, nil
+		}
+	})
+	_, err := r.SendContent(context.Background(), "a", hello())
+	must(t, err)
+	if m := sent.GetDataMessage(); m.GetExpireTimer() != 3600 || m.GetExpireTimerVersion() != 3 {
+		t.Errorf("sent %v, want the timer of the archive", m)
+	}
+}
+
+// Who hangs up is no failure of the storage.
+func TestCallerWhoHangsUp(t *testing.T) {
+	r := newRig(t)
+	r.sendsHistory(t)
+	r.offered(t, "a")
+	r.connect(t, "a")
+	b := r.batch(t, "a")
+	unlock := store.TestLockTable(t, r.db, "history_batches")
+	defer unlock()
+	ctx, leave := context.WithCancel(context.Background())
+	result := inBackground(func() error {
+		_, err := r.HistoryEvents(ctx, "a", b.ID, 0, 10)
+		return err
+	})
+	store.TestWaitForLockWaiter(t, r.db, "relation")
+	leave()
+	if err := waitFor(t, result, "the end of the call"); !errors.Is(err, context.Canceled) || errors.Is(err, ErrStorage) {
+		t.Errorf("error = %v, want context.Canceled alone", err)
 	}
 }

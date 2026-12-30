@@ -23,6 +23,24 @@ const (
 // historyKept is how long a history waits for somebody to ask for it.
 const historyKept = 14 * 24 * time.Hour
 
+// Why no event is made of an item of an archive.
+const (
+	// SkippedNoChat: the chat is with nobody and no group, such as Signal's own notes, or
+	// the archive does not say with whom.
+	SkippedNoChat   = "no_chat"
+	SkippedNoAuthor = "no_author"
+	// SkippedNoDate: it has none, or an impossible one.
+	SkippedNoDate = "no_date"
+	// SkippedSystem: a change of the group, a call and the like.
+	SkippedSystem = "system"
+	SkippedEmpty  = "empty"
+	// SkippedReaction: a reaction without an author, a date or an emoji. Its message is
+	// there.
+	SkippedReaction = "reaction"
+	// SkippedDamaged: it cannot be read, or its event cannot be stored.
+	SkippedDamaged = "damaged"
+)
+
 var (
 	// ErrNoBatch: the account has no such batch, or it is not ready yet.
 	ErrNoBatch = errors.New("no such history batch")
@@ -234,7 +252,10 @@ func (d *DB) SweepHistory(ctx context.Context) error {
 		 WHERE b.batch_id = history_chats.batch_id AND b.status IN ('done', 'expired')`); err != nil {
 		return err
 	}
-	if _, err := h.affected(ctx, "remove the history of lost links", `DELETE FROM history_batches WHERE status = 'dropped'`); err != nil {
+	// One that was dropped just now still has its events, which the next sweep removes.
+	if _, err := h.affected(ctx, "remove the history of lost links", `
+		DELETE FROM history_batches b
+		 WHERE status = 'dropped' AND NOT EXISTS (SELECT 1 FROM history_events e WHERE e.batch_id = b.batch_id)`); err != nil {
 		return err
 	}
 	archives, err := dbutil.ConvertRowFn[string](dbutil.ScanSingleColumn[string]).NewRowIter(h.db.Query(ctx, `
@@ -291,6 +312,11 @@ func (d *DB) DropHistory(ctx context.Context, accountID, aci string) error {
 	if err := d.dropBatches(ctx, accountID); err != nil {
 		return err
 	}
+	return d.ClearArchive(ctx, aci)
+}
+
+// ClearArchive removes what the library has stored of the archive of a Signal account.
+func (d *DB) ClearArchive(ctx context.Context, aci string) error {
 	return d.history.clearArchive(ctx, aci, "")
 }
 

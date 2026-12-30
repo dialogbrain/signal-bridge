@@ -1,0 +1,255 @@
+package signal
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
+	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/util/ptr"
+
+	"github.com/dialogbrain/signal-bridge/internal/logid"
+	"github.com/dialogbrain/signal-bridge/internal/store"
+)
+
+// maxImports is how many archives are fetched and stored at once, for all clients. Each
+// takes two of their database connections for as long as that lasts.
+const maxImports = 2
+
+var (
+	errNoUpload        = errors.New("the user has chosen to send no history")
+	errNotInTime       = errors.New("the phone has sent no history in the time it had")
+	errTransferRefused = errors.New("the phone has not sent the history")
+)
+
+func (c *libClient) WaitHistory(ctx context.Context, within time.Duration) error {
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
+		archive, err := c.awaitArchive(ctx, within)
+		if err == nil {
+			err = transferError(archive.Error)
+		}
+		if err == nil {
+			err = c.importHistory(ctx, archive)
+		}
+		switch {
+		case err == nil:
+		case c.life.Err() != nil: // which can also be why it has failed
+			err = fmt.Errorf("%w: %v", ErrCutOff, err)
+		case errors.Is(err, signalmeow.ErrNoEphemeralBackupKey):
+			err = ErrNoHistory
+		case noneComes(err):
+			if err = c.forgetHistory(ctx); err == nil {
+				err = ErrNoHistory
+			}
+		}
+		return struct{}{}, err
+	})
+	return err
+}
+
+// awaitArchive waits for the phone's answer. The library's own wait does not end with its
+// context while a request is open, which Signal answers after 5 minutes at most.
+func (c *libClient) awaitArchive(ctx context.Context, within time.Duration) (*signalmeow.TransferArchiveMetadata, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type outcome struct {
+		archive *signalmeow.TransferArchiveMetadata
+		err     error
+	}
+	answer := make(chan outcome, 1)
+	go func() {
+		var o outcome
+		defer func() { answer <- o }()
+		defer recovered(&o.err)
+		o.archive, o.err = c.lib.WaitForTransfer(ctx)
+	}()
+	select {
+	case o := <-answer:
+		return o.archive, o.err
+	case <-c.after(within):
+		return nil, errNotInTime
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// importHistory has the library fetch the archive and store it, beside the connected
+// client and not on its Device: the library holds a lock of the Device for the whole
+// import, without which it neither sends a message nor takes one from somebody it has not
+// looked up yet. The other Device is made of the same rows and has no connection. What
+// the two could get into each other's way with is in store.HistoryImport and deviceStore.
+func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.TransferArchiveMetadata) error {
+	select {
+	case c.imports <- struct{}{}:
+		defer func() { <-c.imports }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	keys, err := c.openImport(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.closeImport(keys)
+	keys.ImportHistory(ctx, func() { c.keyUsed.Store(true) })
+	lib := signalmeow.NewClient(keys.Device, c.log, func(events.SignalEvent) bool { return true })
+	err = func() (err error) {
+		defer recovered(&err)
+		return lib.FetchAndProcessTransfer(ctx, archive)
+	}()
+	if err != nil && c.keyUsed.Load() {
+		// It has failed at the very end.
+		failed, undoErr := keys.UndoForgetHistoryKey(ctx)
+		if failed || undoErr != nil {
+			c.keyUsed.Store(false)
+		} else {
+			err = nil
+		}
+	}
+	switch {
+	case err == nil:
+		c.keys.Device.EphemeralBackupKey = nil
+		return nil
+	case ctx.Err() != nil || keys.Failed():
+		return err // which says nothing of the archive
+	}
+	return fmt.Errorf("%w: %w", ErrHistoryFailed, err)
+}
+
+// openImport opens the keys for an import. A stop closes them.
+func (c *libClient) openImport(ctx context.Context) (*store.DeviceKeys, error) {
+	keys, err := c.db.OpenDevice(ctx, c.aci)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		go keys.Close()
+		return nil, ErrStopped
+	}
+	c.importKeys = keys
+	return keys, nil
+}
+
+func (c *libClient) closeImport(keys *store.DeviceKeys) {
+	keys.Close()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.importKeys = nil
+}
+
+func (c *libClient) GiveUpHistory(ctx context.Context) error {
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) { return struct{}{}, c.forgetHistory(ctx) })
+	return err
+}
+
+// forgetHistory removes the one-time key, without which there is nothing to wait for.
+func (c *libClient) forgetHistory(ctx context.Context) error {
+	c.keyUsed.Store(true)
+	if err := c.keys.ForgetHistoryKey(ctx); err != nil {
+		c.keyUsed.Store(false)
+		return err
+	}
+	c.keys.Device.EphemeralBackupKey = nil
+	return nil
+}
+
+// deviceStore keeps the one-time key from coming back: the library stores the whole
+// device whenever something of it changes, from a copy that may be older than the end of an
+// import. The key is removed in the library's transaction, if there is one.
+type deviceStore struct {
+	signalstore.DeviceStore
+	c *libClient
+}
+
+func (s deviceStore) PutDevice(ctx context.Context, device *signalstore.DeviceData) error {
+	if err := s.DeviceStore.PutDevice(ctx, device); err != nil || !s.c.keyUsed.Load() {
+		return err
+	}
+	return s.c.keys.ForgetHistoryKey(ctx)
+}
+
+// noneComes says whether an error of the wait means that the phone sends no history: the
+// user did not want it to, or it has not in time.
+func noneComes(err error) bool {
+	return errors.Is(err, errNoUpload) || errors.Is(err, errNotInTime) || errors.Is(err, signalmeow.ErrTransferTimedOut)
+}
+
+// transferError is what the phone's answer means when it has sent no history.
+func transferError(answer string) error {
+	switch answer {
+	case "":
+		return nil
+	case signalmeow.TransferErrorContinueWithoutUpload:
+		return errNoUpload
+	}
+	return fmt.Errorf("%w: %w", ErrHistoryFailed, errTransferRefused)
+}
+
+// LearnContacts goes through the stores of the connected client, one person at a time: so
+// it waits for nothing long, nobody waits long for it, and the client's own memory of who
+// is blocked stays true.
+func (c *libClient) LearnContacts(ctx context.Context, list []*backuppb.Recipient) error {
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
+		for _, r := range list {
+			err := c.learn(ctx, r)
+			if errors.Is(err, store.ErrBadValue) {
+				c.ownLog.Warn().Err(logid.Error(err)).Msg("Somebody in the archive cannot be stored, going on without")
+			} else if err != nil {
+				return struct{}{}, err
+			}
+		}
+		return struct{}{}, nil
+	})
+	return err
+}
+
+func (c *libClient) learn(ctx context.Context, r *backuppb.Recipient) error {
+	if m := groupOfArchive(r.GetGroup()); m.Group != "" {
+		key := r.GetGroup().GetMasterKey()
+		return c.keys.Device.GroupStore.StoreMasterKey(ctx, m.Group, types.SerializedGroupMasterKey(base64.StdEncoding.EncodeToString(key)))
+	}
+	contact := r.GetContact()
+	aci, pni := aciOf("", contact.GetAci()), aciOf("", contact.GetPni())
+	if aci == uuid.Nil && pni == uuid.Nil || aci == c.aci {
+		return nil
+	}
+	_, err := c.keys.Device.RecipientStore.LoadAndUpdateRecipient(ctx, aci, pni, func(known *types.Recipient) (bool, error) {
+		return complete(known, contact), nil
+	})
+	return err
+}
+
+// complete adds to what is known of somebody what an archive has. What is known already is
+// newer, so none of it is changed. Whether they are blocked is taken only for somebody
+// nothing is known of.
+func complete(known *types.Recipient, from *backuppb.Contact) (changed bool) {
+	stranger := known.E164 == "" && known.ContactName == "" && known.Nickname == "" && known.Profile.Name == "" &&
+		known.Profile.Key.IsEmpty() && known.Whitelisted == nil
+	if stranger && from.GetBlocked() && !known.Blocked {
+		known.Blocked, changed = true, true
+	}
+	if known.E164 == "" && from.GetE164() != 0 {
+		known.E164, changed = fmt.Sprintf("+%d", from.GetE164()), true
+	}
+	if key := from.GetProfileKey(); known.Profile.Key.IsEmpty() && len(key) == libsignalgo.ProfileKeyLength {
+		known.Profile.Key, changed = libsignalgo.ProfileKey(key), true
+	}
+	name := strings.TrimSpace(from.GetProfileGivenName() + " " + from.GetProfileFamilyName())
+	if name = strings.ReplaceAll(name, "\x00", "\ufffd"); known.Profile.Name == "" && name != "" {
+		known.Profile.Name, changed = name, true
+	}
+	if known.Whitelisted == nil && from.GetProfileSharing() {
+		known.Whitelisted, changed = ptr.Ptr(true), true
+	}
+	return changed
+}

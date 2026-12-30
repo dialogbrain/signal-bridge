@@ -15,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 
@@ -146,8 +147,11 @@ func (c *fakeClient) Upload(ctx context.Context, r io.Reader, size int64) (*sign
 	return c.rig.hooks().upload(ctx, content)
 }
 
-func (c *fakeClient) WaitHistory(ctx context.Context) error {
+func (c *fakeClient) WaitHistory(ctx context.Context, within time.Duration) error {
 	c.rig.called("wait for the history")
+	c.rig.mu.Lock()
+	c.rig.withins = append(c.rig.withins, within)
+	c.rig.mu.Unlock()
 	return c.rig.hooks().history(ctx, c)
 }
 
@@ -155,6 +159,10 @@ func (c *fakeClient) GiveUpHistory(context.Context) error {
 	c.rig.called("give the history up")
 	c.rig.forgetHistoryKey(c.rig.t, c.account)
 	return nil
+}
+
+func (c *fakeClient) LearnContacts(_ context.Context, list []*backuppb.Recipient) error {
+	return c.rig.hooks().learn(list)
 }
 
 // up is a connect hook, the usual one: the connection is there at once.
@@ -179,6 +187,7 @@ type hooks struct {
 	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
 	upload   func(ctx context.Context, content []byte) (*signalpb.AttachmentPointer, error)
 	history  func(ctx context.Context, c *fakeClient) error
+	learn    func(list []*backuppb.Recipient) error
 }
 
 // rig is a Manager over a real database with everything around it played.
@@ -203,6 +212,7 @@ type rig struct {
 	live       map[string]int
 	calls      []string // of the sender, of clean and of what sends
 	unlinked   []signal.Creds
+	withins    []time.Duration // how long the history was waited for each time
 }
 
 func newRig(t *testing.T) *rig {
@@ -231,6 +241,7 @@ func newRig(t *testing.T) *rig {
 		send: func(context.Context, string, *signalpb.Content) (signal.Outcome, error) {
 			return signal.Outcome{Delivered: 1}, nil
 		},
+		learn:   func([]*backuppb.Recipient) error { return nil },
 		history: func(context.Context, *fakeClient) error { return errNoAnswer },
 		upload: func(context.Context, []byte) (*signalpb.AttachmentPointer, error) {
 			return &signalpb.AttachmentPointer{}, nil

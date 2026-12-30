@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 )
@@ -23,11 +24,8 @@ var (
 	// ErrNoHistory: the phone sends no history, now or later.
 	ErrNoHistory = errors.New("the phone sends no history")
 	// ErrHistoryFailed: the phone has answered, but its archive could not be fetched or
-	// stored. Another try may do better.
+	// read. Another try may do better.
 	ErrHistoryFailed = errors.New("the history of the phone was not received")
-	// ErrBadHistory: the history the phone has sent cannot be read. It is given up,
-	// and there is none from now on.
-	ErrBadHistory = errors.New("the history of the phone cannot be read")
 	// ErrStopped: the client is stopping, or has stopped or ended, and the call was not
 	// begun.
 	ErrStopped = errors.New("the Signal client has stopped")
@@ -109,13 +107,15 @@ type Client interface {
 	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
 	// WaitHistory returns once the history the phone has offered is stored, or with
-	// ErrNoHistory or ErrBadHistory. The phone has an hour. After any other error it can
-	// be called again, on another client too: after an ErrStopped, which it also is when
-	// the client has ended by itself meanwhile, an ErrHistoryFailed, or one about the way
-	// to Signal.
-	WaitHistory(ctx context.Context) error
+	// ErrNoHistory, also when the phone has not sent it within the given time. After any
+	// other error it can be called again, on another client too: after an ErrStopped, which
+	// it also is when the client has ended by itself meanwhile, an ErrHistoryFailed, or one
+	// of the database or of the way to Signal.
+	WaitHistory(ctx context.Context, within time.Duration) error
 	// GiveUpHistory makes every WaitHistory from now on end with ErrNoHistory.
 	GiveUpHistory(ctx context.Context) error
+	// LearnContacts takes from an archive what is not known yet of people and groups.
+	LearnContacts(ctx context.Context, list []*backuppb.Recipient) error
 }
 
 // Factory makes the client of a device, not connected yet. handler gets every

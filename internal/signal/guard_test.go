@@ -83,12 +83,20 @@ func TestTakeOverFromAnAccountThatIsGone(t *testing.T) {
 		r.wantReady(t, "b", old)
 		return nil
 	}
+	r.exec(t, `INSERT INTO history_batches (account_id, status) VALUES ('b', 'building')`)
+	r.exec(t, `INSERT INTO signalmeow_backup_recipient (account_id, recipient_id, data) VALUES ($1, 1, '')`, old.ACI.String())
 	d := device(t, old.ACI, 3, "new")
 	r.wantState(t, r.pair(t, "a", d), StatePaired, "")
 	r.wantReady(t, "a", d)
 	r.wantNoBinding(t, "b")
 	r.wantStopped(t, "b")
 	r.wantUnlinked(t, old)
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM history_batches WHERE status <> 'dropped'`); n != 0 {
+		t.Error("the history of the account before is still there")
+	}
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM signalmeow_backup_recipient`); n != 0 {
+		t.Error("the archive of the account before is still there")
+	}
 }
 
 func TestAlreadyConnected(t *testing.T) {

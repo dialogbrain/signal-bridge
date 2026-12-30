@@ -70,9 +70,10 @@ Received files are never in memory as a whole. The spool holds at most the two f
 are uploaded and four received ones, one of them larger than 25 MB: 400 MB by default.
 Its files are freed by the system when the process ends, in whatever way.
 
-The archive of a [history](#history) is stored in the system's directory for temporary
-files while it is read, at most two at a time, and has no limit of its own. It has the texts
-but not the files of the phone.
+The archive of a [history](#history) is a file in the system's directory for temporary files
+(`TMPDIR`) while it is read, at most two at a time. That has to be on a disk with room, not a
+small `tmpfs`: the library sets no limit. An archive has the texts but not the files of the
+phone.
 
 ## Events
 
@@ -227,14 +228,15 @@ take a while; a caller who takes nothing for 60 seconds is cut off.
 ## History
 
 Whoever links an account can choose on the phone to transfer the message history. The phone
-then uploads an archive, for which it has an hour, and the bridge makes events of it. When
-all are there it posts the event `history_available` with `{"batch_id","total"}`. If the
-user has chosen not to transfer it, nothing is posted. If the archive cannot be read, the
-`last_error` of the account is `history_unreadable`, and the account works all the same.
+then uploads an archive, for which it has an hour from the pairing on, and the bridge makes
+events of it. When all are there it posts the event `history_available` with
+`{"batch_id","total"}`. If the user has chosen not to transfer it, or the hour is over,
+nothing is posted. If the archive as a whole cannot be read, which is tried 5 times within
+two hours, the `last_error` of the account is `history_unreadable`, and the account works all
+the same. One message or chat that cannot be read is left out and counted.
 
-New messages are delivered meanwhile. Only while the archive itself is being stored, which
-takes some seconds for each 100000 messages, one from somebody who has not written since
-the account was connected waits for the end of that, and those after it too.
+Messages are received and sent meanwhile. The bridge also takes from the archive what it does
+not know yet of people, of groups and of the timers of the chats.
 
 | `/accounts/{id}/history/batches...` | |
 |---|---|
@@ -269,9 +271,11 @@ An event is what it would have been when it was new, with these differences:
 
 In `chats`, `kind` is `person`, `group` or `self`, `count` is the number of messages, and
 `oldest` and `newest` are times in Unix milliseconds. `skipped` counts what no event was made
-of: `no_chat` (Signal's own notes, for one), `no_author`, `no_date`, `system` (changes of a
-group, calls), `empty`, `reaction` and `damaged`. Of calls, changes of a group and answers to
-stories most are left out before anything is counted.
+of: `no_chat` (Signal's own notes, for one, or a chat the archive does not name),
+`no_author`, `no_date`, `system` (changes of a group, calls), `empty`, `reaction` and
+`damaged`. Of calls, changes of a group and answers to stories most are left out before
+anything is counted. So is one of two messages that somebody has written to different chats in
+the same millisecond, as when forwarding to several: the library keeps only the first.
 
 ## Test
 

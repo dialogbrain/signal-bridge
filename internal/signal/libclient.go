@@ -46,10 +46,6 @@ const (
 
 	keysTimeout = 10 * time.Second
 	letGoWithin = 5 * time.Second
-
-	// maxImports is how many archives are fetched and stored at once, for all clients.
-	// Each takes one of their database connections for as long as that lasts.
-	maxImports = 2
 )
 
 // closedForRate is the code with which Signal's contact discovery ends a
@@ -73,12 +69,10 @@ var (
 	// this error, so that it does not match.
 	keysAnswer = regexp.MustCompile(`^error decoding response body: unexpected response status (\d{3})`)
 
-	errStillStopping   = errors.New("the Signal library still uses the keys")
-	errNobodyReached   = errors.New("Signal has taken the message for nobody")
-	errSignInRefused   = errors.New("Signal refuses connections without a sign-in")
-	errEventRefused    = errors.New("an event was not stored")
-	errNoUpload        = errors.New("the user has chosen to send no history")
-	errTransferRefused = errors.New("the phone has not sent the history")
+	errStillStopping = errors.New("the Signal library still uses the keys")
+	errNobodyReached = errors.New("Signal has taken the message for nobody")
+	errSignInRefused = errors.New("Signal refuses connections without a sign-in")
+	errEventRefused  = errors.New("an event was not stored")
 )
 
 // libClient is the Client over the Signal library.
@@ -141,6 +135,10 @@ type libClient struct {
 
 	// imports has an element for each archive that is being stored, of any client.
 	imports chan struct{}
+	// importKeys, guarded by mu, are those of a running import of this one.
+	importKeys *store.DeviceKeys
+	// keyUsed: the one-time key of the history is gone, and must not be stored again.
+	keyUsed atomic.Bool
 
 	// Set by Connect. The library's own fields can become nil at any time.
 	authed, unauthed *web.SignalWebsocket
@@ -184,6 +182,7 @@ func NewFactory(
 		keys.OnFailure = c.giveUp
 		keys.Device.RecipientStore = recipientStore{keys.Device.RecipientStore, c}
 		keys.Device.EventBuffer = eventBuffer{keys.Device.EventBuffer, c}
+		keys.Device.DeviceStore = deviceStore{keys.Device.DeviceStore, c}
 		c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
 		c.lib.SyncContactsOnConnect = true
 		return c, nil
@@ -391,6 +390,12 @@ func (c *libClient) shutDown() {
 	closing.Go(func() { _ = c.unauthed.Close() })
 	closing.Go(func() { _ = c.grpc.Close() })
 	c.keys.Close()
+	c.mu.Lock()
+	importKeys := c.importKeys // none is opened any more
+	c.mu.Unlock()
+	if importKeys != nil {
+		importKeys.Close()
+	}
 	closing.Wait()
 	// A call that still runs has no keys, no connection and no context any more. It
 	// is not waited for beyond the grace: the library can lose the answer to a
@@ -661,88 +666,4 @@ func (c *libClient) Upload(ctx context.Context, r io.Reader, size int64) (*signa
 	return call(ctx, c, func(ctx context.Context) (*signalpb.AttachmentPointer, error) {
 		return c.lib.UploadAttachment(ctx, content)
 	})
-}
-
-func (c *libClient) WaitHistory(ctx context.Context) error {
-	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
-		archive, err := c.lib.WaitForTransfer(ctx)
-		if err == nil {
-			err = transferError(archive.Error)
-		}
-		if err == nil {
-			err = c.importHistory(ctx, archive)
-		}
-		switch {
-		case err == nil:
-		case c.life.Err() != nil: // which can also be why it has failed
-			err = fmt.Errorf("%w: %v", ErrCutOff, err)
-		case errors.Is(err, signalmeow.ErrNoEphemeralBackupKey):
-			err = ErrNoHistory
-		case noneComes(err):
-			if err = c.forgetHistory(ctx); err == nil {
-				err = ErrNoHistory
-			}
-		}
-		return struct{}{}, err
-	})
-	return err
-}
-
-func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.TransferArchiveMetadata) error {
-	select {
-	case c.imports <- struct{}{}:
-		defer func() { <-c.imports }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	device := c.keys.Device
-	// The library forgets the key before the import is committed.
-	key := device.EphemeralBackupKey
-	err := c.lib.FetchAndProcessTransfer(ctx, archive)
-	if err == nil {
-		return nil
-	}
-	device.EphemeralBackupKey = key
-	if !errors.Is(err, store.ErrBadValue) || c.life.Err() != nil {
-		return fmt.Errorf("%w: %w", ErrHistoryFailed, err)
-	}
-	// It would be the same every time.
-	if err := c.forgetHistory(ctx); err != nil {
-		return err
-	}
-	return fmt.Errorf("%w: %w", ErrBadHistory, err)
-}
-
-func (c *libClient) GiveUpHistory(ctx context.Context) error {
-	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) { return struct{}{}, c.forgetHistory(ctx) })
-	return err
-}
-
-// forgetHistory removes the one-time key, without which there is nothing to wait for.
-func (c *libClient) forgetHistory(ctx context.Context) error {
-	device := c.keys.Device
-	key := device.EphemeralBackupKey
-	device.EphemeralBackupKey = nil
-	if err := device.DeviceStore.PutDevice(ctx, &device.DeviceData); err != nil {
-		device.EphemeralBackupKey = key
-		return fmt.Errorf("give the history up: %w", err)
-	}
-	return nil
-}
-
-// noneComes says whether an error of the wait means that the phone sends no history: the
-// user did not want it to, or it has not within the hour it has.
-func noneComes(err error) bool {
-	return errors.Is(err, errNoUpload) || errors.Is(err, signalmeow.ErrTransferTimedOut)
-}
-
-// transferError is what the phone's answer means when it has sent no history.
-func transferError(answer string) error {
-	switch answer {
-	case "":
-		return nil
-	case signalmeow.TransferErrorContinueWithoutUpload:
-		return errNoUpload
-	}
-	return fmt.Errorf("%w: %w", ErrHistoryFailed, errTransferRefused)
 }

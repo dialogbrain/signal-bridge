@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
@@ -18,25 +19,44 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// The way of an archive: AwaitHistory before the phone is asked for it, HistoryArrived
-// when the library may have stored it, and then a HistoryBuild makes events of it. The
-// library removes the phone's one-time key in the transaction in which it stores the
-// archive. So after a crash a waiting batch without a key means that it has arrived.
+// The way of an archive: AwaitHistory before the phone is asked for it, a HistoryImport
+// that ends with a batch to build, and then a HistoryBuild makes events of it.
 
-// AwaitHistory notes that the account's phone has offered its history. It must come before
-// the library may store an archive, which SweepHistory would take for a left over one.
-func (d *DB) AwaitHistory(ctx context.Context, accountID string) error {
-	_, err := d.history.affected(ctx, "wait for the history", `
-		INSERT INTO history_batches (account_id, status) SELECT $1, 'waiting'
-		 WHERE NOT EXISTS (SELECT 1 FROM history_batches WHERE account_id = $1 AND status = 'waiting')`, accountID)
-	return err
+// AwaitHistory notes, at the time now, that the account's phone has offered its history. If
+// that is noted already it returns since when, and how many tries have failed. It must come
+// before an import, whose archive SweepHistory would take for a left over one.
+func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) (began time.Time, tries int, err error) {
+	h := d.history
+	err = h.Txn(ctx, func(ctx context.Context) error {
+		if _, err := h.affected(ctx, "wait for the history", `
+			INSERT INTO history_batches (account_id, status, began_at) SELECT $1, 'waiting', $2
+			 WHERE NOT EXISTS (SELECT 1 FROM history_batches WHERE account_id = $1 AND status = 'waiting')`, accountID, now); err != nil {
+			return err
+		}
+		err := h.db.QueryRow(ctx, `
+			SELECT began_at, tries FROM history_batches WHERE account_id = $1 AND status = 'waiting'`, accountID).Scan(&began, &tries)
+		if err != nil {
+			return fmt.Errorf("read since when the history is waited for: %w", err)
+		}
+		return nil
+	})
+	return began, tries, err
 }
 
-// HistoryFailed counts a try to fetch or read the archive that has failed, and returns how
-// many that makes.
+// HistoryFailed counts a try to receive the archive that has failed, and returns how many
+// that makes.
 func (d *DB) HistoryFailed(ctx context.Context, accountID string) (tries int, err error) {
+	return d.countTry(ctx, accountID, "waiting")
+}
+
+// BuildFailed is HistoryFailed for making the events.
+func (d *DB) BuildFailed(ctx context.Context, accountID string) (tries int, err error) {
+	return d.countTry(ctx, accountID, "building")
+}
+
+func (d *DB) countTry(ctx context.Context, accountID, status string) (tries int, err error) {
 	err = d.history.db.QueryRow(ctx, `
-		UPDATE history_batches SET tries = tries + 1 WHERE account_id = $1 AND status = 'waiting' RETURNING tries`, accountID).Scan(&tries)
+		UPDATE history_batches SET tries = tries + 1 WHERE account_id = $1 AND status = $2 RETURNING tries`, accountID, status).Scan(&tries)
 	if err != nil {
 		return 0, fmt.Errorf("count the failed history: %w", err)
 	}
@@ -50,28 +70,11 @@ func (d *DB) NoHistory(ctx context.Context, accountID string) error {
 	return err
 }
 
-// HistoryArrived lets a waiting batch be built if the library has stored the archive, and
-// removes it otherwise. The phone's one-time key must be gone. A batch that is being built
-// already is of the archive before, which the library has replaced: it is dropped.
-func (d *DB) HistoryArrived(ctx context.Context, accountID string) error {
-	h := d.history
-	return h.Txn(ctx, func(ctx context.Context) error {
-		// Nobody ever sees 'arrived': it only keeps the new batch apart from the old one.
-		arrived, err := h.affected(ctx, "look for the history", `
-			UPDATE history_batches h SET status = 'arrived'
-			  FROM bindings b
-			 WHERE h.account_id = $1 AND h.status = 'waiting' AND b.account_id = $1
-			   AND EXISTS (SELECT 1 FROM signalmeow_backup_recipient WHERE account_id = b.aci::text)`, accountID)
-		if err != nil {
-			return err
-		} else if arrived == 0 {
-			return h.NoHistory(ctx, accountID)
-		}
-		_, err = h.affected(ctx, "begin with the history", `
-			UPDATE history_batches SET status = CASE status WHEN 'arrived' THEN 'building' ELSE 'dropped' END
-			 WHERE account_id = $1 AND status IN ('arrived', 'building')`, accountID)
-		return err
-	})
+// DropBuild gives up a history that is being built.
+func (d *DB) DropBuild(ctx context.Context, accountID string) error {
+	_, err := d.history.affected(ctx, "give the history up",
+		`UPDATE history_batches SET status = 'dropped' WHERE account_id = $1 AND status = 'building'`, accountID)
+	return err
 }
 
 // ArchiveChat is a chat of the archive the library has stored.
@@ -148,6 +151,32 @@ func (b *HistoryBuild) Recipient(ctx context.Context, id uint64) (*backuppb.Reci
 	return r, nil
 }
 
+// Begun says whether some of the chats were worked on.
+func (b *HistoryBuild) Begun() bool { return b.chat != nil }
+
+// Recipients returns at most limit of those the archive names, after the id after.
+func (b *HistoryBuild) Recipients(ctx context.Context, after int64, limit int) (list []*backuppb.Recipient, last int64, err error) {
+	last = after
+	scan := func(row dbutil.Scannable) (*backuppb.Recipient, error) {
+		var data []byte
+		if err := row.Scan(&last, &data); err != nil {
+			return nil, err
+		}
+		r := &backuppb.Recipient{}
+		if proto.Unmarshal(data, r) != nil {
+			r = &backuppb.Recipient{} // nobody
+		}
+		return r, nil
+	}
+	list, err = dbutil.ConvertRowFn[*backuppb.Recipient](scan).NewRowIter(b.db.db.Query(ctx, `
+		SELECT recipient_id, data FROM signalmeow_backup_recipient WHERE account_id = $1 AND recipient_id > $2 ORDER BY recipient_id LIMIT $3`,
+		b.aci, after, limit)).AsList()
+	if err != nil {
+		return nil, after, fmt.Errorf("read the recipients of the archive: %w", err)
+	}
+	return list, last, nil
+}
+
 // Chats returns the chats that are left to work on, those with the newest messages first.
 // The first may be done in part.
 func (b *HistoryBuild) Chats(ctx context.Context) ([]*ArchiveChat, error) {
@@ -197,10 +226,6 @@ func (b *HistoryBuild) Items(ctx context.Context, chat *ArchiveChat, limit int) 
 	}
 	return items, nil
 }
-
-// SkippedDamaged is why no event is made of an item that cannot be read, or whose event
-// cannot be stored.
-const SkippedDamaged = "damaged"
 
 // Store adds the events made of items, which are the next ones of the chat, and notes that
 // these are done. info names the chat; its numbers are counted here. skipped counts what

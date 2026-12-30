@@ -20,22 +20,6 @@ import (
 // HistorySource is the Source of every event of a history.
 const HistorySource = "history"
 
-// Why no event is made of an item of an archive, besides store.SkippedDamaged.
-const (
-	// SkippedNoChat: the chat is with nobody and no group, such as Signal's own notes, or
-	// the archive tells no id of the person.
-	SkippedNoChat   = "no_chat"
-	SkippedNoAuthor = "no_author"
-	// SkippedNoDate: it has none, or one in the future.
-	SkippedNoDate = "no_date"
-	// SkippedSystem: a change of the group, a call and the like.
-	SkippedSystem = "system"
-	SkippedEmpty  = "empty"
-	// SkippedReaction: a reaction without an author, a date or an emoji. Its message is
-	// there.
-	SkippedReaction = "reaction"
-)
-
 // The kinds of the chats of a history.
 const (
 	chatPerson = "person"
@@ -105,15 +89,25 @@ func (h *HistoryReader) member(ctx context.Context, id uint64) (*member, error) 
 			m.chat, m.kind = userChat(m.ACI, m.PNI), chatPerson
 		}
 	case r.GetGroup() != nil:
-		if key := r.GetGroup().GetMasterKey(); len(key) == libsignalgo.GroupMasterKeyLength {
-			if id, err := libsignalgo.GroupMasterKey(key).GroupIdentifier(); err == nil {
-				m.chat, m.kind = Chat{Group: types.BytesToGroupIdentifier(id)}, chatGroup
-				m.name = r.GetGroup().GetSnapshot().GetTitle().GetTitle()
-			}
+		if group := groupOfArchive(r.GetGroup()); group.Group != "" {
+			m.chat, m.kind = group, chatGroup
+			m.name = r.GetGroup().GetSnapshot().GetTitle().GetTitle()
 		}
 	}
 	h.known[id] = m
 	return m, nil
+}
+
+// groupOfArchive returns the zero Chat when the group's key is none.
+func groupOfArchive(g *backuppb.Group) Chat {
+	if len(g.GetMasterKey()) != libsignalgo.GroupMasterKeyLength {
+		return Chat{}
+	}
+	id, err := libsignalgo.GroupMasterKey(g.GetMasterKey()).GroupIdentifier()
+	if err != nil {
+		return Chat{}
+	}
+	return Chat{Group: types.BytesToGroupIdentifier(id)}
 }
 
 func (h *HistoryReader) selfMember() *member {
@@ -131,7 +125,7 @@ func archivedName(c *backuppb.Contact) string {
 }
 
 // Chat names the chat with a recipient of the archive. ok is false when it is to be left
-// out, for SkippedNoChat.
+// out, for store.SkippedNoChat.
 func (h *HistoryReader) Chat(ctx context.Context, recipientID uint64) (info store.HistoryChat, ok bool, err error) {
 	m, err := h.member(ctx, recipientID)
 	if err != nil || m.chat == (Chat{}) {
@@ -175,19 +169,19 @@ func (h *HistoryReader) item(ctx context.Context, chat Chat, item *backuppb.Chat
 	}
 	times := timesOf(item)
 	if len(times) == 0 || !h.usable(times[0]) {
-		return nil, []string{SkippedNoDate}, nil
+		return nil, []string{store.SkippedNoDate}, nil
 	}
 	author, err := h.member(ctx, item.GetAuthorId())
 	if err != nil {
 		return nil, nil, err
 	} else if !author.isPerson() {
-		return nil, []string{SkippedNoAuthor}, nil
+		return nil, []string{store.SkippedNoAuthor}, nil
 	}
 	m, err := h.message(ctx, item)
 	if err != nil {
 		return nil, nil, err
 	} else if m == nil {
-		return nil, []string{SkippedSystem}, nil
+		return nil, []string{store.SkippedSystem}, nil
 	}
 	first := times[0]
 	m.Timestamp = &first
@@ -198,7 +192,7 @@ func (h *HistoryReader) item(ctx context.Context, chat Chat, item *backuppb.Chat
 	} else if made, ok := w.content(m.DataMessage); ok {
 		e = made
 	} else {
-		return nil, []string{SkippedEmpty}, nil
+		return nil, []string{store.SkippedEmpty}, nil
 	}
 	if len(item.GetRevisions()) > 0 {
 		all := make([]any, len(times))
@@ -216,7 +210,7 @@ func (h *HistoryReader) item(ctx context.Context, chat Chat, item *backuppb.Chat
 			return nil, nil, err
 		}
 		if !by.isPerson() || !h.usable(r.GetSentTimestamp()) || r.GetEmoji() == "" {
-			skipped = append(skipped, SkippedReaction)
+			skipped = append(skipped, store.SkippedReaction)
 			continue
 		}
 		e := h.written(chat, by, nil).reaction(authorName(author.chat.User), first, r.GetEmoji(), false, r.GetSentTimestamp())

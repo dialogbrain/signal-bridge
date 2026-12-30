@@ -23,7 +23,7 @@ type archivedMessage struct {
 // message returns nil for what is no message.
 func (h *HistoryReader) message(ctx context.Context, item *backuppb.ChatItem) (*archivedMessage, error) {
 	m := &archivedMessage{
-		DataMessage: &signalpb.DataMessage{ExpireTimer: proto.Uint32(uint32(min(item.GetExpiresInMs()/1000, math.MaxUint32)))},
+		DataMessage: &signalpb.DataMessage{ExpireTimer: proto.Uint32(archivedSeconds(item.GetExpiresInMs()))},
 		plainHashes: make(map[*signalpb.AttachmentPointer][]byte),
 	}
 	switch content := item.Item.(type) {
@@ -123,4 +123,12 @@ func archivedContact(from *backuppb.ContactAttachment) *signalpb.DataMessage_Con
 		c.Email = append(c.Email, &signalpb.DataMessage_Contact_Email{Value: proto.String(email.GetValue())})
 	}
 	return c
+}
+
+func archivedSeconds(ms uint64) uint32 { return uint32(min(ms/1000, math.MaxUint32)) }
+
+// ArchivedTimer returns after how many seconds the messages of a chat disappear, 0 for
+// never, and the version of that.
+func ArchivedTimer(chat *backuppb.Chat) (timer, version uint32) {
+	return archivedSeconds(chat.GetExpirationTimerMs()), chat.GetExpireTimerVersion()
 }

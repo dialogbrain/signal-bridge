@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS suspended (
 -- from the first page on and 'done' after the last. 'expired': nobody has asked for it
 -- for 14 days. 'dropped': the account has lost its link, and the rows are to be removed.
 --
--- tries counts how often the archive could not be fetched or read. chat_id, message_id
+-- began_at is since when the phone is waited for, by the bridge's clock. tries counts how
+-- often the archive could not be received and, later, not be built. chat_id, message_id
 -- and sender_id are the last item of the library's archive that was worked on. total
 -- counts the events, acked those that were acknowledged, up to the id ack_through, and
 -- skipped the items that were left out, by reason. used_at is when it became ready, or
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS history_batches (
     batch_id    BIGSERIAL PRIMARY KEY,
     account_id  TEXT NOT NULL,
     status      TEXT NOT NULL,
+    began_at    TIMESTAMPTZ,
     tries       INT NOT NULL DEFAULT 0,
     chat_id     BIGINT,
     message_id  BIGINT,

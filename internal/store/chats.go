@@ -44,6 +44,15 @@ func (d *DB) NoteRevision(ctx context.Context, accountID, chat string, revision 
 		accountID, chat, revision)
 }
 
+// NoteArchivedTimer records the timer a chat has in an archive, unless one is known: what
+// messages have told is newer, but for a timer of a lower version.
+func (d *DB) NoteArchivedTimer(ctx context.Context, accountID, chat string, timer, timerVersion uint32) error {
+	return d.history.note(ctx, `
+		INSERT INTO chats AS c (account_id, chat, expire_timer, expire_version) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (account_id, chat) DO UPDATE SET expire_timer = excluded.expire_timer, expire_version = excluded.expire_version
+		 WHERE excluded.expire_version > c.expire_version`, accountID, chat, timer, timerVersion)
+}
+
 // LowerRevision is for a revision, noted as Chat has told, that the group turned out not
 // to have. It changes nothing, and answers false, when anything was noted since: that can
 // be a real revision which the false one, being higher, hides.

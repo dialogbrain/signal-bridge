@@ -38,8 +38,11 @@ type clientRig struct {
 	// recordLost, if set, is asked instead.
 	recordLost func(e LostEnvelope) bool
 	// Sending on these ends a wait of a client.
-	stopOver, sendsOver, answersOver, refusalOver, endOver chan time.Time
+	stopOver, sendsOver, answersOver, refusalOver, endOver, historyOver chan time.Time
 }
+
+// historyInTests is a time for the history that historyOver ends.
+const historyInTests = 42 * time.Second
 
 func newClientRig(t *testing.T) *clientRig {
 	t.Helper()
@@ -48,7 +51,7 @@ func newClientRig(t *testing.T) *clientRig {
 		store: func(events.SignalEvent) bool { return true },
 		lost:  make(chan LostEnvelope, 100), storeLost: true,
 		stopOver: make(chan time.Time), sendsOver: make(chan time.Time), answersOver: make(chan time.Time),
-		refusalOver: make(chan time.Time), endOver: make(chan time.Time),
+		refusalOver: make(chan time.Time), endOver: make(chan time.Time), historyOver: make(chan time.Time),
 	}
 	r.device = r.stored(t, "a")
 	r.peer = r.stored(t, "b")
@@ -99,7 +102,7 @@ func (r *clientRig) client(t *testing.T) *libClient {
 	c.after = func(d time.Duration) <-chan time.Time {
 		return map[time.Duration]chan time.Time{
 			clientStopWithin: r.stopOver, sendGrace: r.sendsOver, answerGrace: r.answersOver,
-			refusalSettles: r.refusalOver, endSettles: r.endOver,
+			refusalSettles: r.refusalOver, endSettles: r.endOver, historyInTests: r.historyOver,
 		}[d]
 	}
 	return c

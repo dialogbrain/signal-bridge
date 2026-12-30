@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
@@ -32,11 +33,23 @@ func mustLink(t *testing.T, d *DB, account string) *signalstore.Device {
 	return device
 }
 
-// mustArchive stores an archive with one chat, whose items are of the senders and times
-// given.
-func mustArchive(t *testing.T, device *signalstore.Device, items ...itemPlace) {
+// mustAwait lets the account wait for a history.
+func mustAwait(t *testing.T, d *DB, account string) {
 	t.Helper()
-	ctx, to := context.Background(), device.BackupStore
+	_, _, err := d.AwaitHistory(context.Background(), account, time.Now())
+	must(t, err)
+}
+
+// mustArchive imports an archive with one chat, whose items are of the senders and times
+// given. Only finish ends the import.
+func mustArchive(t *testing.T, d *DB, device *signalstore.Device, finish bool, items ...itemPlace) {
+	t.Helper()
+	ctx := context.Background()
+	keys, err := d.OpenDevice(ctx, device.ACI)
+	must(t, err)
+	defer keys.Close()
+	keys.ImportHistory(ctx, func() {})
+	to := keys.Device.BackupStore
 	must(t, to.ClearBackup(ctx))
 	must(t, to.AddBackupRecipient(ctx, &backuppb.Recipient{Id: 1, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}}))
 	must(t, to.AddBackupRecipient(ctx, &backuppb.Recipient{Id: 2, Destination: &backuppb.Recipient_Self{Self: &backuppb.Self{}}}))
@@ -47,6 +60,9 @@ func mustArchive(t *testing.T, device *signalstore.Device, items ...itemPlace) {
 		}))
 	}
 	must(t, to.RecalculateChatCounts(ctx))
+	if finish {
+		must(t, keys.Device.DeviceStore.PutDevice(ctx, nil))
+	}
 }
 
 func mustOpenBuild(t *testing.T, d *DB, account string) (*HistoryBuild, []*ArchiveChat) {
@@ -81,10 +97,9 @@ func TestItemsOfOneTime(t *testing.T) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			d := TestDB(t)
 			device := mustLink(t, d, "a")
-			must(t, d.AwaitHistory(ctx, "a"))
+			mustAwait(t, d, "a")
 			all := []itemPlace{{0, 1}, {5, 1}, {5, 2}, {6, 2}, {1 << 62, 1}}
-			mustArchive(t, device, all[3], all[1], all[4], all[0], all[2])
-			must(t, d.HistoryArrived(ctx, "a"))
+			mustArchive(t, d, device, true, all[3], all[1], all[4], all[0], all[2])
 			var got []itemPlace
 			for {
 				b, chats := mustOpenBuild(t, d, "a")
@@ -114,32 +129,37 @@ func TestWayOfABatch(t *testing.T) {
 	ctx := context.Background()
 	d := TestDB(t)
 	device := mustLink(t, d, "a")
-	must(t, d.HistoryArrived(ctx, "a")) // nothing is waited for
-	wantStates(t, d)
-
-	must(t, d.AwaitHistory(ctx, "a"))
-	must(t, d.AwaitHistory(ctx, "a"))
+	began := time.UnixMilli(1735689600000)
+	for _, now := range []time.Time{began, began.Add(time.Hour)} {
+		since, tries, err := d.AwaitHistory(ctx, "a", now)
+		if err != nil || !since.Equal(began) || tries != 0 {
+			t.Errorf("waited for since %v, %d tries, %v", since, tries, err)
+		}
+	}
+	mustArchive(t, d, device, false, itemPlace{5, 1}) // which has not ended
 	wantStates(t, d, "a waiting")
-	must(t, d.HistoryArrived(ctx, "a")) // but the library has stored none
+	must(t, d.NoHistory(ctx, "a"))
 	wantStates(t, d)
+	must(t, d.SweepHistory(ctx))
+	if n := TestCount(t, d, `SELECT count(*) FROM signalmeow_backup_recipient`); n != 0 {
+		t.Errorf("%d rows of an archive that has not ended are left", n)
+	}
 
-	must(t, d.AwaitHistory(ctx, "a"))
+	mustAwait(t, d, "a")
 	for want := range 3 {
 		if tries, err := d.HistoryFailed(ctx, "a"); err != nil || tries != want+1 {
 			t.Errorf("tries = %d, %v, want %d", tries, err, want+1)
 		}
 	}
-	mustArchive(t, device, itemPlace{5, 1})
-	must(t, d.HistoryArrived(ctx, "a"))
+	mustArchive(t, d, device, true, itemPlace{5, 1})
 	wantStates(t, d, "a building")
 	if list, err := d.HistoryBatches(ctx, "a"); err != nil || len(list) != 0 {
 		t.Errorf("batches = %+v, %v, want none before it is ready", list, err)
 	}
 
 	old, chats := mustOpenBuild(t, d, "a")
-	must(t, d.AwaitHistory(ctx, "a")) // another pairing
-	mustArchive(t, device, itemPlace{6, 1})
-	must(t, d.HistoryArrived(ctx, "a"))
+	mustAwait(t, d, "a") // another pairing
+	mustArchive(t, d, device, true, itemPlace{6, 1})
 	wantStates(t, d, "a dropped", "a building")
 	items, err := old.Items(ctx, chats[0], 10)
 	must(t, err)
@@ -169,9 +189,8 @@ func TestStoredHistory(t *testing.T) {
 	ctx := context.Background()
 	d := TestDB(t)
 	device := mustLink(t, d, "a")
-	must(t, d.AwaitHistory(ctx, "a"))
-	mustArchive(t, device, itemPlace{5, 1}, itemPlace{6, 1})
-	must(t, d.HistoryArrived(ctx, "a"))
+	mustAwait(t, d, "a")
+	mustArchive(t, d, device, true, itemPlace{5, 1}, itemPlace{6, 1})
 	b, chats := mustOpenBuild(t, d, "a")
 	message := func(text any) Event {
 		return Event{Kind: "message", Source: "history", Data: map[string]any{"text": text}}
@@ -210,9 +229,8 @@ func TestLostBindingDropsTheHistory(t *testing.T) {
 	d := TestDB(t)
 	a, b := mustLink(t, d, "a"), mustLink(t, d, "b")
 	for account, device := range map[string]*signalstore.Device{"a": a, "b": b} {
-		must(t, d.AwaitHistory(ctx, account))
-		mustArchive(t, device, itemPlace{5, 1})
-		must(t, d.HistoryArrived(ctx, account))
+		mustAwait(t, d, account)
+		mustArchive(t, d, device, true, itemPlace{5, 1})
 	}
 	archives := func() []string {
 		return queryStrings(t, d, `SELECT DISTINCT account_id FROM signalmeow_backup_message ORDER BY 1`)
@@ -230,7 +248,7 @@ func TestLostBindingDropsTheHistory(t *testing.T) {
 		t.Errorf("archives = %q, want b's only", got)
 	}
 	// Paired again: what has arrived stays, what was waited for has another key.
-	must(t, d.AwaitHistory(ctx, "b"))
+	mustAwait(t, d, "b")
 	must(t, d.Bind(ctx, Binding{AccountID: "b", ACI: b.ACI, DeviceID: 4}))
 	wantStates(t, d, "b building")
 }
@@ -240,7 +258,7 @@ func TestSweepTakesManyRows(t *testing.T) {
 	ctx := context.Background()
 	d := TestDB(t)
 	device := mustLink(t, d, "a")
-	mustArchive(t, device, itemPlace{1 << 40, 1})
+	mustArchive(t, d, device, false, itemPlace{1 << 40, 1})
 	const many = 2*historyChunk + 1
 	TestExec(t, d, `INSERT INTO signalmeow_backup_message (account_id, chat_id, sender_id, message_id, data)
 		SELECT $1, 1, 1, n, '' FROM generate_series(1, $2) n`, device.ACI.String(), many)
@@ -259,4 +277,59 @@ func TestSweepTakesManyRows(t *testing.T) {
 		+ (SELECT count(*) FROM signalmeow_backup_recipient)`); n != 0 {
 		t.Errorf("%d rows are left", n)
 	}
+}
+
+// Each part of an archive the database refuses costs only itself.
+func TestRefusedPartOfAnArchive(t *testing.T) {
+	d := TestDB(t)
+	device := mustLink(t, d, "a")
+	mustAwait(t, d, "a")
+	TestExec(t, d, `ALTER TABLE signalmeow_backup_message ADD CHECK (message_id <> 7)`)
+	mustArchive(t, d, device, true, itemPlace{6, 1}, itemPlace{7, 1}, itemPlace{8, 1})
+	b, chats := mustOpenBuild(t, d, "a")
+	if len(chats) != 1 || chats[0].TotalMessages != 2 || b.Skipped["damaged"] != 1 {
+		t.Errorf("chats = %+v, skipped = %v", chats, b.Skipped)
+	}
+}
+
+func TestIsOutage(t *testing.T) {
+	d := TestDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, canceled := d.db.Exec(ctx, `SELECT 1`)
+	_, refused := d.db.Exec(context.Background(), `SELECT 1 / 0`)
+	_, missing := d.db.Exec(context.Background(), `SELECT 1 FROM nothing`)
+	conn, err := d.db.RawDB.Conn(context.Background())
+	must(t, err)
+	must(t, conn.Close())
+	_, closed := conn.ExecContext(context.Background(), `SELECT 1`)
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"canceled": {canceled, true}, "a missing table": {missing, true}, "a value": {refused, false},
+		"anything else": {errors.New("decode"), false}, "a panic": {fmt.Errorf("panicked: %T", ""), false}, "closed": {closed, true},
+	} {
+		if got := IsOutage(c.err); got != c.want {
+			t.Errorf("%s: IsOutage(%v) = %v, want %v", name, c.err, got, c.want)
+		}
+	}
+}
+
+// A batch that is dropped just before the sweep removes the dropped ones keeps its events
+// until the next sweep, instead of losing them all at once.
+func TestDroppedBatchGoesAfterItsEvents(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	TestExec(t, d, `INSERT INTO history_batches (account_id, status) VALUES ('done', 'done'), ('late', 'ready')`)
+	TestExec(t, d, `INSERT INTO history_events (batch_id, payload) SELECT batch_id, '{}' FROM history_batches`)
+	// The chats go between the events and the batches.
+	TestExec(t, d, `INSERT INTO history_chats SELECT batch_id, 'c', '', '', 1, 1, 1 FROM history_batches WHERE status = 'done'`)
+	TestExec(t, d, `CREATE FUNCTION drop_late() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE history_batches SET status = 'dropped' WHERE account_id = 'late'; RETURN OLD; END $$`)
+	TestExec(t, d, `CREATE TRIGGER late BEFORE DELETE ON history_chats FOR EACH ROW EXECUTE FUNCTION drop_late()`)
+	must(t, d.SweepHistory(ctx))
+	wantStates(t, d, "done done", "late dropped")
+	must(t, d.SweepHistory(ctx))
+	wantStates(t, d, "done done")
 }
