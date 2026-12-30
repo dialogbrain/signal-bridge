@@ -54,7 +54,8 @@ func NewIntake(out Appender, wake, onStuck func(accountID string), log zerolog.L
 // An event that can never be stored as it is does not count as a failed write:
 // it would come again after every reconnect and stop its account for good. It is
 // stored without the values that cannot be encoded or, when Postgres refuses it,
-// without its data; "data_incomplete" in the data says so.
+// without its data; "data_incomplete" in the data says so. When that fails too,
+// the next attempt after the pause starts again from the event as it came.
 //
 // It must not be called inside a store.DB.Txn: a failed write ends the
 // transaction, and the sender would be woken before the event can be seen.
@@ -68,6 +69,7 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 	}
 	deadline := in.clock.now().Add(writeFor)
 	pause := firstWritePause
+	original := e.Data
 	cleaned, emptied := false, false
 	for {
 		err := in.write(ctx, e, deadline.Sub(in.clock.now()))
@@ -104,6 +106,7 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 			return false
 		}
 		pause = min(2*pause, maxWritePause)
+		e.Data, cleaned, emptied = original, false, false
 	}
 }
 

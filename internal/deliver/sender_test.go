@@ -78,12 +78,17 @@ func TestNothingIsPostedBeforeItIsDue(t *testing.T) {
 	r.confirmed(t, "a")
 	ids := r.add(t, "a", "1")
 	r.db.dueIn = []time.Duration{5 * time.Second, 2 * time.Minute}
+	pending := 2 // pauses before the event is due
 	pause := r.Sender.clock.after
 	r.Sender.clock.after = func(d time.Duration) <-chan time.Time {
-		if len(r.db.dueIn) == 0 && d != lookAgain {
-			t.Errorf("a pause of %v, want at most a minute", d)
+		// Later pauses come after the request, which the test may not have read yet.
+		if pending > 0 {
+			pending--
+			if pending == 0 && d != lookAgain {
+				t.Errorf("a pause of %v, want at most a minute", d)
+			}
+			r.receiver.nothingMore(t)
 		}
-		r.receiver.nothingMore(t)
 		return pause(d)
 	}
 	r.Start("a")

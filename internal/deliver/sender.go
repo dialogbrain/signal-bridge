@@ -122,6 +122,8 @@ func New(out Outbox, control Control, url, secret string, log zerolog.Logger) *S
 }
 
 // Start begins posting the account's events, unless that is running already.
+// Call it only once the control server has the account, and before the account's
+// new events are accepted: its word that the account is gone gives them up.
 // While an earlier goroutine of the account is ending, the new one waits for it.
 func (s *Sender) Start(accountID string) {
 	s.mu.Lock()

@@ -110,11 +110,13 @@ func appendLockKey(accountID string) int64 {
 }
 
 // refusesTheRow says whether Postgres failed because of the values it was given:
-// SQLSTATE class 22 (data exception) or 54 (program limit exceeded).
+// SQLSTATE class 22 (data exception), or 54001, nested too deep. The rest of class
+// 54 is not about the values: 54000 is also the answer to every write when the
+// database has run out of transaction ids.
 func refusesTheRow(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) &&
-		(strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "54"))
+		(strings.HasPrefix(pgErr.Code, "22") || pgErr.Code == "54001")
 }
 
 // storedKey returns the key as it is stored. One that Postgres or the index

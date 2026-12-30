@@ -217,6 +217,58 @@ func TestAcceptStoresWhatCannotBeStored(t *testing.T) {
 	}
 }
 
+// Losing the data is for an event that is refused, not for one that meets an
+// outage on the way: after a pause everything is tried again as it came.
+func TestAcceptStartsAgainFromTheOriginal(t *testing.T) {
+	original := map[string]any{"text": "private words", "n": math.NaN()}
+	const whole, cleaned, emptied = "whole", "cleaned", "emptied"
+	for name, c := range map[string]struct {
+		fails []error
+		want  []string
+	}{
+		"emptied, then an outage":        {[]error{store.ErrRefused, errDatabase}, []string{whole, emptied, whole}},
+		"emptied and refused too":        {[]error{store.ErrRefused, store.ErrRefused}, []string{whole, emptied, whole}},
+		"cleaned, then an outage":        {[]error{store.ErrNotEncodable, errDatabase}, []string{whole, cleaned, whole}},
+		"cleaned, emptied, then refused": {[]error{store.ErrNotEncodable, store.ErrRefused, store.ErrRefused}, []string{whole, cleaned, emptied, whole}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newIntakeRig(t)
+			var got []string
+			r.Intake.out = appendEvent(func(e store.Event) error {
+				_, text := e.Data["text"]
+				_, flagged := e.Data["data_incomplete"]
+				switch {
+				case text && !flagged:
+					got = append(got, whole)
+				case text:
+					got = append(got, cleaned)
+				default:
+					got = append(got, emptied)
+				}
+				if len(got) <= len(c.fails) {
+					return c.fails[len(got)-1]
+				}
+				return nil
+			})
+			e := incoming
+			e.Data = original
+			if !r.Accept(context.Background(), e) {
+				t.Fatal("Accept = false")
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("tried %v, want %v", got, c.want)
+			}
+			if pauses := r.clock.recorded(); len(pauses) != 1 {
+				t.Errorf("pauses = %v, want one", pauses)
+			}
+		})
+	}
+}
+
+type appendEvent func(e store.Event) error
+
+func (f appendEvent) Append(_ context.Context, e store.Event) (int64, error) { return 0, f(e) }
+
 func TestAcceptEndsWithItsContext(t *testing.T) {
 	r := newIntakeRig(t)
 	r.db.failures["Append"] = 1000

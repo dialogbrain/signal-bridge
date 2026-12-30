@@ -213,7 +213,8 @@ func TestAppendNamesPermanentFailures(t *testing.T) {
 
 func TestRefusesTheRow(t *testing.T) {
 	for code, want := range map[string]bool{
-		"22003": true, "22021": true, "22P02": true, "22P05": true, "54000": true, "54001": true,
+		"22003": true, "22021": true, "22P02": true, "22P05": true, "54001": true,
+		"54000": false, "54011": false, "54023": false,
 		"08006": false, "25006": false, "40P01": false, "53100": false, "53200": false,
 		"55P03": false, "57014": false, "57P01": false, "58030": false, "42P01": false,
 	} {
