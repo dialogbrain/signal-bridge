@@ -23,6 +23,8 @@ type config struct {
 	DatabaseURL string
 	Token       string
 	Listen      string
+	// DeviceName is what the phone's list of linked devices shows.
+	DeviceName string
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -30,6 +32,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		DatabaseURL: getenv("DATABASE_URL"),
 		Token:       getenv("BRIDGE_TOKEN"),
 		Listen:      getenv("LISTEN"),
+		DeviceName:  getenv("DEVICE_NAME"),
 	}
 	if cfg.DatabaseURL == "" {
 		return cfg, errors.New("DATABASE_URL is not set")
@@ -39,6 +42,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = ":8096"
+	}
+	if cfg.DeviceName == "" {
+		cfg.DeviceName = "signal-bridge"
 	}
 	return cfg, nil
 }

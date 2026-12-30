@@ -9,31 +9,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// waitForLockWaiter returns once some session of the test database waits for a
-// lock of this type: "advisory" (LockACI, Append), "relation" (a table) or
-// "transactionid" (a row another transaction has written).
-func waitForLockWaiter(t *testing.T, d *DB, lockType string) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var waiting bool
-		err := d.db.QueryRow(context.Background(), `
-			SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-			  WHERE NOT l.granted AND l.locktype = $1 AND a.datname = current_database())`,
-			lockType).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("nothing waits for a %s lock", lockType)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // mustLock takes the lock within a few seconds.
 func mustLock(t *testing.T, d *DB, aci uuid.UUID) func() {
 	t.Helper()
@@ -59,7 +34,7 @@ func TestLockACISerialises(t *testing.T) {
 		}
 		second <- err
 	}()
-	waitForLockWaiter(t, d, "advisory")
+	TestWaitForLockWaiter(t, d, "advisory")
 	select {
 	case err := <-second:
 		t.Fatalf("second LockACI returned while the first holds the lock: %v", err)
@@ -94,7 +69,7 @@ func TestLockACIStopsWaitingWithItsContext(t *testing.T) {
 		_, err := d.LockACI(ctx, aci)
 		waited <- err
 	}()
-	waitForLockWaiter(t, d, "advisory")
+	TestWaitForLockWaiter(t, d, "advisory")
 	cancel()
 	select {
 	case err := <-waited:

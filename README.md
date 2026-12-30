@@ -24,7 +24,8 @@ role needs rights on that schema only, provided the schema already exists.
     docker run --rm -e DATABASE_URL=postgres://... signal-bridge signal-bridge-migrate
     docker run -e DATABASE_URL=postgres://... -e BRIDGE_TOKEN=... -p 8096:8096 signal-bridge
 
-`LISTEN` changes the listen address (default `:8096`).
+`LISTEN` changes the listen address (default `:8096`), `DEVICE_NAME` the name in
+the phone's list of linked devices (default `signal-bridge`).
 
 ## Test
 

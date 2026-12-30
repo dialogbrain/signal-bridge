@@ -387,7 +387,7 @@ func TestRebindWaitsForRunningWriters(t *testing.T) {
 			<-written
 			rebound := make(chan error, 1)
 			go func() { rebound <- d.Rebind(ctx, "from", "to") }()
-			waitForLockWaiter(t, d, "relation")
+			TestWaitForLockWaiter(t, d, "relation")
 			close(commit)
 
 			if err := <-writer; err != nil {

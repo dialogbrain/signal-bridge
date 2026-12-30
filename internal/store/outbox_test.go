@@ -307,7 +307,7 @@ func TestAppendWaitsForTheSameKey(t *testing.T) {
 				}
 				second <- id
 			}()
-			waitForLockWaiter(t, d, "advisory")
+			TestWaitForLockWaiter(t, d, "advisory")
 			close(end)
 
 			if err := <-first; err != nil && !errors.Is(err, undo) {
@@ -350,7 +350,7 @@ func TestAppendIsInCommitOrderPerAccount(t *testing.T) {
 		}
 		second <- id
 	}()
-	waitForLockWaiter(t, d, "advisory")
+	TestWaitForLockWaiter(t, d, "advisory")
 	if _, err := d.Append(ctx, Event{AccountID: "b", DedupKey: "k3"}); err != nil {
 		t.Errorf("another account's Append: %v", err)
 	}

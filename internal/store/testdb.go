@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestDB gives a test a migrated database of its own, dropped when it ends.
@@ -26,6 +27,39 @@ func TestDB(t *testing.T) *DB {
 		t.Fatalf("migrate the test database: %v", err)
 	}
 	return d
+}
+
+// TestExec runs one statement on a test database, for what DB has no method for.
+func TestExec(t *testing.T, d *DB, statement string, args ...any) {
+	t.Helper()
+	if _, err := d.db.Exec(context.Background(), statement, args...); err != nil {
+		t.Fatalf("%s: %v", statement, err)
+	}
+}
+
+// TestWaitForLockWaiter returns once some session of the test database waits for a
+// lock of this type: "advisory" (LockACI, Append), "relation" (a table) or
+// "transactionid" (a row another transaction has written).
+func TestWaitForLockWaiter(t *testing.T, d *DB, lockType string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting bool
+		err := d.db.QueryRow(context.Background(), `
+			SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+			  WHERE NOT l.granted AND l.locktype = $1 AND a.datname = current_database())`,
+			lockType).Scan(&waiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing waits for a %s lock", lockType)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // testDatabase creates an empty database and returns its address.

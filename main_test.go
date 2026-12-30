@@ -33,16 +33,16 @@ func TestConfigNamesTheMissingVariable(t *testing.T) {
 	}
 }
 
-func TestConfigListenDefault(t *testing.T) {
+func TestConfigDefaults(t *testing.T) {
 	values := map[string]string{"DATABASE_URL": "postgres://db", "BRIDGE_TOKEN": "t"}
 	cfg, err := loadConfig(env(values))
-	if err != nil || cfg.Listen != ":8096" {
-		t.Fatalf("Listen = %q, err = %v, want :8096", cfg.Listen, err)
+	if err != nil || cfg.Listen != ":8096" || cfg.DeviceName != "signal-bridge" {
+		t.Fatalf("config = %+v, err = %v, want :8096 and signal-bridge", cfg, err)
 	}
-	values["LISTEN"] = "127.0.0.1:9000"
+	values["LISTEN"], values["DEVICE_NAME"] = "127.0.0.1:9000", "My bridge"
 	cfg, err = loadConfig(env(values))
-	if err != nil || cfg.Listen != "127.0.0.1:9000" {
-		t.Fatalf("Listen = %q, err = %v, want the one given", cfg.Listen, err)
+	if err != nil || cfg.Listen != "127.0.0.1:9000" || cfg.DeviceName != "My bridge" {
+		t.Fatalf("config = %+v, err = %v, want the values given", cfg, err)
 	}
 }
 
