@@ -180,8 +180,8 @@ func (e LostEnvelope) Event() store.Event {
 }
 
 // safetyNumberChanged tells that somebody has new keys, usually a new phone. Signal
-// gives no time for it, and the library can tell of it several times: one a day is
-// enough.
+// gives no time for it, and the library can tell of it several times, also once for
+// each id of the person: one a day is enough. So id is the ACI if that is known.
 func safetyNumberChanged(self Identity, id libsignalgo.ServiceID, now time.Time) store.Event {
 	aci, pni := id.ToACIAndPNI()
 	chat := userChat(aci, pni)

@@ -165,6 +165,22 @@ var conversions = map[string]conversion{
 		one("message", "message:"+groupChat+":"+peerACI+":1735689600123", sentAt,
 			message(object{"chat": groupChat, "text": "hello"})),
 	},
+	"own message to a group": {
+		func() *events.ChatEvent {
+			e := inGroup(data(&signalpb.DataMessage{Body: proto.String("hello")}))
+			e.Info.Sender = uuid.MustParse(selfACI)
+			return e
+		}(),
+		one("message", "message:"+groupChat+":"+selfACI+":1735689600123", sentAt, message(with(author(selfACI, selfPNI), object{
+			"chat": groupChat, "from_me": true, "message_ref": "signal:" + selfACI + ":1735689600123", "text": "hello",
+		}))),
+	},
+	"message to oneself": {
+		saidBy(selfACI, selfACI, data(&signalpb.DataMessage{Body: proto.String("hello")})),
+		one("message", "message:signal:u:"+selfACI+":"+selfACI+":1735689600123", sentAt, message(with(author(selfACI, selfPNI), object{
+			"chat": "signal:u:" + selfACI, "from_me": true, "message_ref": "signal:" + selfACI + ":1735689600123", "text": "hello",
+		}))),
+	},
 	"author known by PNI only": {
 		saidBy(peerPNI, "PNI:"+peerPNI, data(&signalpb.DataMessage{Body: proto.String("hello")})),
 		one("message", "message:signal:u:PNI:"+peerPNI+":PNI:"+peerPNI+":1735689600123", sentAt,
@@ -230,9 +246,28 @@ var conversions = map[string]conversion{
 			attachment(object{"ref": "ref-1", "mime": "image/webp", "width": 512, "height": 512, "available": true}),
 		}}),
 	},
-	"contact": {
-		said(data(&signalpb.DataMessage{Contact: []*signalpb.DataMessage_Contact{{}}})),
-		aMessage(object{"kind": "contact"}),
+	"contacts": {
+		said(data(&signalpb.DataMessage{Contact: []*signalpb.DataMessage_Contact{
+			{
+				Name: &signalpb.DataMessage_Contact_Name{
+					Prefix: proto.String("Dr."), GivenName: proto.String("Ada"), MiddleName: proto.String("B."),
+					FamilyName: proto.String("Example"), Suffix: proto.String("Jr."), Nickname: proto.String("Addy"),
+				},
+				Organization: proto.String("Example Ltd"),
+				Number:       []*signalpb.DataMessage_Contact_Phone{{Value: proto.String("+1 000 000-0003")}, {Value: proto.String("12")}},
+				Email:        []*signalpb.DataMessage_Contact_Email{{Value: proto.String("ada@example.com")}},
+				Avatar:       &signalpb.DataMessage_Contact_Avatar{Avatar: file("1", "image/jpeg", nil)},
+			},
+			{Name: &signalpb.DataMessage_Contact_Name{Nickname: proto.String("Addy")}, Organization: proto.String("Example Ltd")},
+			{Name: &signalpb.DataMessage_Contact_Name{GivenName: proto.String(" ")}, Organization: proto.String("Example Ltd")},
+			{},
+		}})),
+		aMessage(object{"kind": "contact", "contacts": []any{
+			object{"name": "Dr. Ada B. Example Jr.", "numbers": []any{"+1 000 000-0003", "12"}, "emails": []any{"ada@example.com"}},
+			object{"name": "Addy", "numbers": []any{}, "emails": []any{}},
+			object{"name": "Example Ltd", "numbers": []any{}, "emails": []any{}},
+			object{"name": "", "numbers": []any{}, "emails": []any{}},
+		}}),
 	},
 	"view-once": {
 		said(data(&signalpb.DataMessage{IsViewOnce: proto.Bool(true), Attachments: []*signalpb.AttachmentPointer{file("1", "image/jpeg", nil)}})),
@@ -249,7 +284,23 @@ var conversions = map[string]conversion{
 	"reaction to a story":   unsupported(&signalpb.DataMessage{StoryContext: &signalpb.DataMessage_StoryContext{}, Reaction: &signalpb.DataMessage_Reaction{}}, "storyContext"),
 	"story reply with a text": {
 		said(data(&signalpb.DataMessage{Body: proto.String("nice"), StoryContext: &signalpb.DataMessage_StoryContext{}})),
-		aMessage(object{"text": "nice"}),
+		aMessage(object{"text": "nice", "story_reply": true}),
+	},
+	"text with a payment": {
+		said(data(&signalpb.DataMessage{Body: proto.String("hello"), Payment: &signalpb.DataMessage_Payment{}})),
+		aMessage(object{"text": "hello", "unsupported_type": "payment"}),
+	},
+	"text with a poll": {
+		said(data(&signalpb.DataMessage{Body: proto.String("hello"), PollCreate: &signalpb.DataMessage_PollCreate{}})),
+		aMessage(object{"text": "hello", "unsupported_type": "pollCreate"}),
+	},
+	"text with a pin": {
+		said(data(&signalpb.DataMessage{Body: proto.String("hello"), PinMessage: &signalpb.DataMessage_PinMessage{}})),
+		aMessage(object{"text": "hello", "unsupported_type": "pinMessage"}),
+	},
+	"text with a link preview": { // which every client adds to a link
+		said(data(&signalpb.DataMessage{Body: proto.String("hello"), Preview: []*signalpb.Preview{{}}})),
+		aMessage(object{"text": "hello"}),
 	},
 	"reaction added": {
 		said(data(&signalpb.DataMessage{Reaction: &signalpb.DataMessage_Reaction{
@@ -359,12 +410,18 @@ var conversions = map[string]conversion{
 	},
 	"group change": {
 		inGroup(data(&signalpb.DataMessage{GroupV2: &signalpb.GroupContextV2{Revision: proto.Uint32(7), GroupChange: []byte("change")}})),
-		one("group_changed", "group_changed:"+groupChat+":"+peerACI+":1735689600123", sentAt, object{"chat": groupChat, "revision": 7}),
+		one("group_changed", "group_changed:"+groupChat+":7", sentAt, object{"chat": groupChat, "revision": 7}),
+	},
+	"group change too large to be sent": {
+		inGroup(data(&signalpb.DataMessage{
+			ProfileKey: bytes.Repeat([]byte{1}, 32), GroupV2: &signalpb.GroupContextV2{Revision: proto.Uint32(7)},
+		})),
+		one("group_changed", "group_changed:"+groupChat+":7", sentAt, object{"chat": groupChat, "revision": 7}),
 	},
 	"group change with a text": {
 		inGroup(data(&signalpb.DataMessage{Body: proto.String("hello"), GroupV2: &signalpb.GroupContextV2{GroupChange: []byte("change")}})),
 		[]wantEvent{
-			{"group_changed", "group_changed:" + groupChat + ":" + peerACI + ":1735689600123", sentAt, object{"chat": groupChat, "revision": 7}},
+			{"group_changed", "group_changed:" + groupChat + ":7", sentAt, object{"chat": groupChat, "revision": 7}},
 			{"message", "message:" + groupChat + ":" + peerACI + ":1735689600123", sentAt, message(object{"chat": groupChat, "text": "hello"})},
 		},
 	},
@@ -392,6 +449,9 @@ var conversions = map[string]conversion{
 	},
 	"profile key update": {event: said(data(&signalpb.DataMessage{
 		Flags: proto.Uint32(uint32(signalpb.DataMessage_PROFILE_KEY_UPDATE)), ProfileKey: bytes.Repeat([]byte{1}, 32),
+	}))},
+	"profile key update in a group": {event: inGroup(data(&signalpb.DataMessage{
+		Flags: proto.Uint32(uint32(signalpb.DataMessage_PROFILE_KEY_UPDATE)), GroupV2: &signalpb.GroupContextV2{Revision: proto.Uint32(7)},
 	}))},
 	"end of the session":      {event: said(data(&signalpb.DataMessage{Flags: proto.Uint32(1), Body: proto.String("TERMINATE")}))},
 	"nothing in it":           {event: said(data(&signalpb.DataMessage{Body: proto.String("")}))},
@@ -480,6 +540,61 @@ func TestKeysTellEventsApart(t *testing.T) {
 			t.Errorf("events %d and %d have the key %s", other, i, key)
 		}
 		seen[key] = i
+	}
+}
+
+func TestManyContactsAreCut(t *testing.T) {
+	list := func(contacts, values int) *events.ChatEvent {
+		m := &signalpb.DataMessage{}
+		for range contacts {
+			c := &signalpb.DataMessage_Contact{}
+			for range values {
+				c.Number = append(c.Number, &signalpb.DataMessage_Contact_Phone{Value: proto.String("1")})
+				c.Email = append(c.Email, &signalpb.DataMessage_Contact_Email{Value: proto.String("a@b")})
+			}
+			m.Contact = append(m.Contact, c)
+		}
+		return said(data(m))
+	}
+	for name, c := range map[string]struct {
+		contacts, values         int
+		wantContacts, wantValues int
+		cut                      bool
+	}{
+		"as many as fit": {20, 20, 20, 20, false}, "contacts": {21, 1, 20, 1, true}, "values": {1, 21, 1, 20, true},
+	} {
+		data := Convert(testSelf, list(c.contacts, c.values), testRef)[0].Data
+		contacts, _ := data["contacts"].([]any)
+		if len(contacts) != c.wantContacts {
+			t.Errorf("%s: %d contacts, want %d", name, len(contacts), c.wantContacts)
+			continue
+		}
+		first := contacts[0].(object)
+		if n, m := len(first["numbers"].([]any)), len(first["emails"].([]any)); n != c.wantValues || m != c.wantValues {
+			t.Errorf("%s: %d numbers and %d mails, want %d", name, n, m, c.wantValues)
+		}
+		if _, cut := data["contacts_cut"]; cut != c.cut || cut && data["contacts_cut"] != true {
+			t.Errorf("%s: contacts_cut = %v, want it: %v", name, data["contacts_cut"], c.cut)
+		}
+	}
+}
+
+// One revision of a group is told once, whoever's messages have it.
+func TestKeyOfAGroupChange(t *testing.T) {
+	change := func(sender string, ms uint64, revision uint32) string {
+		e := saidBy(sender, testGroupID, &signalpb.DataMessage{Timestamp: &ms, GroupV2: &signalpb.GroupContextV2{Revision: &revision}})
+		e.Info.GroupRevision = revision
+		list := Convert(testSelf, e, testRef)
+		if len(list) != 1 {
+			t.Fatalf("%d events, want 1", len(list))
+		}
+		return list[0].DedupKey
+	}
+	if a, b := change(peerACI, 1, 7), change(thirdACI, 2, 7); a != b {
+		t.Errorf("keys = %s and %s, want one", a, b)
+	}
+	if a, b := change(peerACI, 1, 7), change(peerACI, 1, 8); a == b {
+		t.Errorf("two revisions have the key %s", a)
 	}
 }
 

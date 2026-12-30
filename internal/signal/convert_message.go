@@ -35,6 +35,13 @@ var noContent = map[protoreflect.Name]bool{
 	"profileKey": true, "timestamp": true, "requiredProtocolVersion": true, "isViewOnce": true,
 }
 
+// besideContent are the fields that are known, or usual, in a message of a kind we
+// know. Any other says something the receiver would miss.
+var besideContent = map[protoreflect.Name]bool{
+	"attachments": true, "quote": true, "contact": true, "preview": true, "sticker": true, "reaction": true,
+	"delete": true, "bodyRanges": true, "storyContext": true, "adminDelete": true,
+}
+
 // written is something somebody has written to a chat.
 type written struct {
 	self   Identity
@@ -58,10 +65,11 @@ func (w written) event(kind string, ms uint64, more map[string]any) store.Event 
 func (w written) dataMessage(m *signalpb.DataMessage, revision uint32) []store.Event {
 	ms := m.GetTimestamp()
 	var list []store.Event
-	if len(m.GetGroupV2().GetGroupChange()) > 0 {
-		// What has changed is not told: the receiver asks for the group.
+	if w.chat.Group != "" && isGroupChange(m) {
+		// What has changed is not told: the receiver asks for the group. So one event
+		// for each revision is enough, whoever's messages tell of it.
 		list = append(list, store.Event{
-			Kind: kindGroupChanged, DedupKey: w.key(kindGroupChanged, ms), TS: timeOf(ms),
+			Kind: kindGroupChanged, DedupKey: fmt.Sprintf("%s:%s:%d", kindGroupChanged, w.chat, revision), TS: timeOf(ms),
 			Data: map[string]any{"chat": w.chat.String(), "revision": revision},
 		})
 	}
@@ -92,7 +100,14 @@ func (w written) dataMessage(m *signalpb.DataMessage, revision uint32) []store.E
 		}))
 	default:
 		if kind := contentKind(m); kind != "" {
-			list = append(list, w.message(m, kind))
+			e := w.message(m, kind)
+			if m.GetStoryContext() != nil {
+				e.Data["story_reply"] = true
+			}
+			if field := firstField(m, besideContent); field != "" {
+				e.Data["unsupported_type"] = field
+			}
+			list = append(list, e)
 		} else if field := unknownContent(m); field != "" {
 			e := w.message(m, "unsupported")
 			e.Data["unsupported_type"] = field
@@ -101,6 +116,14 @@ func (w written) dataMessage(m *signalpb.DataMessage, revision uint32) []store.E
 		// Otherwise it is empty: an update of the profile key, for one.
 	}
 	return list
+}
+
+// isGroupChange says whether a message tells that its group has changed. A change too
+// large to travel inside the message leaves it empty but for the group. An update of
+// the profile key is as empty, but has its flag.
+func isGroupChange(m *signalpb.DataMessage) bool {
+	return len(m.GetGroupV2().GetGroupChange()) > 0 ||
+		m.GetGroupV2() != nil && m.GetFlags() == 0 && contentKind(m) == "" && unknownContent(m) == ""
 }
 
 // contentKind is the kind of a message we know, or "".
@@ -126,18 +149,10 @@ func unknownContent(m *signalpb.DataMessage) string {
 	if m.GetStoryContext() != nil {
 		return "storyContext" // whatever else there is belongs to the story
 	}
-	var first protoreflect.FieldDescriptor
-	message := m.ProtoReflect()
-	message.Range(func(field protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
-		if !noContent[field.Name()] && (first == nil || field.Number() < first.Number()) {
-			first = field
-		}
-		return true
-	})
-	if first != nil {
-		return string(first.Name())
+	if field := firstField(m, nil); field != "" {
+		return field
 	}
-	if unknown := message.GetUnknown(); len(unknown) > 0 {
+	if unknown := m.ProtoReflect().GetUnknown(); len(unknown) > 0 {
 		number, _, _ := protowire.ConsumeTag(unknown)
 		return fmt.Sprintf("field_%d", number)
 	}
@@ -150,6 +165,22 @@ func unknownContent(m *signalpb.DataMessage) string {
 	return ""
 }
 
+// firstField names the first field that is set, or returns "". It leaves out those in
+// noContent and in except.
+func firstField(m *signalpb.DataMessage, except map[protoreflect.Name]bool) string {
+	var first protoreflect.FieldDescriptor
+	m.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if !noContent[field.Name()] && !except[field.Name()] && (first == nil || field.Number() < first.Number()) {
+			first = field
+		}
+		return true
+	})
+	if first == nil {
+		return ""
+	}
+	return string(first.Name())
+}
+
 // message is an event of the kind "message" with everything in m that we know.
 func (w written) message(m *signalpb.DataMessage, kind string) store.Event {
 	ms := m.GetTimestamp()
@@ -160,6 +191,13 @@ func (w written) message(m *signalpb.DataMessage, kind string) store.Event {
 	if q := m.GetQuote(); q != nil {
 		e.Data["quote"] = map[string]any{
 			"author": idText(aciOf(q.GetAuthorAci(), q.GetAuthorAciBinary())), "timestamp": q.GetId(), "text": q.GetText(),
+		}
+	}
+	if kind == "contact" {
+		list, cut := contacts(m.GetContact())
+		e.Data["contacts"] = list
+		if cut {
+			e.Data["contacts_cut"] = true
 		}
 	}
 	switch kind {

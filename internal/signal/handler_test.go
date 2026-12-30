@@ -24,7 +24,10 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
-const peerNumber = "+10000000001"
+const (
+	selfNumber = "+10000000009"
+	peerNumber = "+10000000001"
+)
 
 // handlerRig is a Handler of the account "a" of testSelf, which knows the peer's ids
 // and number.
@@ -60,7 +63,7 @@ func newHandlerRig(t *testing.T) *handlerRig {
 		accept: func(store.Event) bool { return true },
 	}
 	self := device(t, testSelf.ACI, 2, "password")
-	self.PNI = testSelf.PNI
+	self.PNI, self.Number = testSelf.PNI, selfNumber
 	must(t, r.db.Signal().PutDevice(ctx, self))
 	must(t, r.db.Bind(ctx, store.Binding{AccountID: "a", ACI: testSelf.ACI, DeviceID: 2}))
 	keys, err := r.db.Signal().DeviceByACI(ctx, testSelf.ACI)
@@ -109,6 +112,12 @@ func TestHandlerStoresWhatItKnows(t *testing.T) {
 			},
 			object{"pni": peerPNI, "aci": peerACI},
 		},
+		"the account's own": { // whose number only the device has
+			saidBy(selfACI, peerACI, hello()),
+			message(with(author(selfACI, selfPNI), object{
+				"author_number": selfNumber, "from_me": true, "text": "hello", "message_ref": "signal:" + selfACI + ":1735689600123",
+			})),
+		},
 		"a new safety number": {
 			&events.IdentityChange{ServiceID: libsignalgo.NewACIServiceID(uuid.MustParse(peerACI))},
 			message(with(peer, object{"kind": "system", "system": object{"type": "safety_number_changed"}})),
@@ -128,6 +137,24 @@ func TestHandlerStoresWhatItKnows(t *testing.T) {
 				t.Errorf("data = %s\nwant %s", data, want)
 			}
 		})
+	}
+}
+
+// Both ids of a person have keys of their own, which change together.
+func TestSafetyNumberOfAPersonIsOne(t *testing.T) {
+	r := newHandlerRig(t)
+	r.handle(t, &events.IdentityChange{ServiceID: libsignalgo.NewPNIServiceID(uuid.MustParse(peerPNI))}, true)
+	r.handle(t, &events.IdentityChange{ServiceID: libsignalgo.NewACIServiceID(uuid.MustParse(peerACI))}, true)
+	if len(r.accepted) != 2 {
+		t.Fatalf("%d events, want 2", len(r.accepted))
+	}
+	want := message(object{
+		"author_pni": peerPNI, "author_number": peerNumber, "kind": "system", "system": object{"type": "safety_number_changed"},
+	})
+	for _, e := range r.accepted {
+		if e.DedupKey != "safety_number_changed:"+peerACI+":2025-01-01" || canonical(t, e.Data) != canonical(t, want) {
+			t.Errorf("event = %+v, want %v", e, want)
+		}
 	}
 }
 
@@ -225,6 +252,32 @@ func TestTypingSkipsTheOutbox(t *testing.T) {
 	}
 }
 
+// The handler takes one event at a time: typing must not hold up the messages.
+func TestTypingDoesNotWaitForTheDatabase(t *testing.T) {
+	r := newHandlerRig(t)
+	unlock := store.TestLockReads(t, r.db, "bindings")
+	typing := conversions["typing"].event
+	answered := make(chan bool, 1)
+	go func() { answered <- r.Handle(context.Background(), "a", typing) }()
+	select {
+	case ok := <-answered:
+		if !ok {
+			t.Error("Handle = false, want true")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Handle waits for the database")
+	}
+	unlock()
+	waitFor(t, r.posted, "the typing notice, once the database answers")
+
+	store.TestLockReads(t, r.db, "bindings")
+	r.typingWithin = 20 * time.Millisecond
+	r.typing(context.Background(), "a", typing)
+	if len(r.posted) != 0 {
+		t.Errorf("posted %+v, want it dropped", <-r.posted)
+	}
+}
+
 func TestIgnoredEvents(t *testing.T) {
 	r := newHandlerRig(t)
 	must(t, r.db.Close()) // they do not need it
@@ -258,28 +311,61 @@ func TestUnknownEventDoesNotStopTheQueue(t *testing.T) {
 	}
 }
 
-// A new version of the library that adds an event fails here: somebody has to say
-// what becomes of it.
-func TestEveryLibraryEventIsNamed(t *testing.T) {
-	pkg, err := build.Import("go.mau.fi/mautrix-signal/pkg/signalmeow/events", ".", build.FindOnly)
+// futureContent is something to say that only a later version of the library has.
+type futureContent struct{ signalpb.ChatEventContent }
+
+func TestUnknownPartOfAKnownEvent(t *testing.T) {
+	r := newHandlerRig(t)
+	r.handle(t, said(futureContent{}), true)
+	r.handle(t, &events.Receipt{Content: &signalpb.ReceiptMessage{
+		Type: signalpb.ReceiptMessage_Type(9).Enum(), Timestamp: []uint64{1},
+	}}, true)
+	if n := r.unknown.Load(); n != 2 {
+		t.Errorf("%d counted, want 2", n)
+	}
+	for _, name := range []string{`"type":"signal.futureContent"`, `"type":"signalpb.ReceiptMessage_Type(9)"`} {
+		if !strings.Contains(r.logs.String(), name) {
+			t.Errorf("log = %s, want %s in it", r.logs, name)
+		}
+	}
+	if len(r.accepted) != 0 {
+		t.Errorf("stored %+v, want nothing", r.accepted)
+	}
+}
+
+// receivers names the types of a package of the library that have this method.
+func receivers(t *testing.T, path, method string) []string {
+	t.Helper()
+	pkg, err := build.Import("go.mau.fi/mautrix-signal/pkg/signalmeow/"+path, ".", build.FindOnly)
 	must(t, err)
 	files, err := filepath.Glob(filepath.Join(pkg.Dir, "*.go"))
 	must(t, err)
-	var library []string
+	var names []string
 	for _, name := range files {
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 		must(t, err)
 		for _, decl := range file.Decls {
-			if f, ok := decl.(*ast.FuncDecl); ok && f.Name.Name == "isSignalEvent" && f.Recv != nil {
-				library = append(library, "*events."+f.Recv.List[0].Type.(*ast.StarExpr).X.(*ast.Ident).Name)
+			if f, ok := decl.(*ast.FuncDecl); ok && f.Name.Name == method && f.Recv != nil {
+				names = append(names, "*"+file.Name.Name+"."+f.Recv.List[0].Type.(*ast.StarExpr).X.(*ast.Ident).Name)
 			}
 		}
 	}
-	slices.Sort(library)
+	slices.Sort(names)
+	return names
+}
+
+// A new version of the library that adds an event, or something to say in a chat,
+// fails here: somebody has to say what becomes of it.
+func TestEveryLibraryEventIsNamed(t *testing.T) {
+	library := receivers(t, "events", "isSignalEvent")
 	named := slices.Sorted(maps.Keys(convertedEvents))
 	named = slices.Sorted(slices.Values(append(named, slices.Collect(maps.Keys(ignoredEvents))...)))
 	if len(library) == 0 || !slices.Equal(library, named) {
 		t.Errorf("the library has %v\nnamed are %v", library, named)
+	}
+	contents := receivers(t, "protobuf/signalpb", "isChatEventContent")
+	if named := slices.Sorted(maps.Keys(convertedContents)); len(contents) == 0 || !slices.Equal(contents, named) {
+		t.Errorf("the library has %v to say in a chat\nnamed are %v", contents, named)
 	}
 	made := map[string]bool{"*events.IdentityChange": true} // see TestHandlerStoresWhatItKnows
 	for _, c := range conversions {
@@ -295,7 +381,7 @@ func TestEveryLibraryEventIsNamed(t *testing.T) {
 func TestNoTextInLogs(t *testing.T) {
 	r := newHandlerRig(t)
 	list := slices.Collect(maps.Values(conversions))
-	list = append(list, conversion{event: futureEvent{said(hello())}},
+	list = append(list, conversion{event: futureEvent{said(hello())}}, conversion{event: said(futureContent{hello()})},
 		conversion{event: &events.IdentityChange{ServiceID: libsignalgo.NewACIServiceID(uuid.MustParse(peerACI))}})
 	every := func() {
 		t.Helper()
@@ -319,7 +405,7 @@ func TestNoTextInLogs(t *testing.T) {
 	}
 	for _, secret := range []string{
 		"hello", "coming?", "yes", "see these", "offer.pdf", "the beginning", "where to?", "a title", "nice", "better", "best",
-		"TERMINATE", "👍", "😀", "ref-", peerNumber, "+1000", selfACI, selfPNI, peerACI, peerPNI, thirdACI, testGroupID, "an-account-id",
+		"TERMINATE", "Ada", "Addy", "Example", "000-0003", "ada@", "👍", "😀", "ref-", selfNumber, peerNumber, "+1000", selfACI, selfPNI, peerACI, peerPNI, thirdACI, testGroupID, "an-account-id",
 	} {
 		if strings.Contains(log, secret) {
 			t.Errorf("the log has %q in it", secret)

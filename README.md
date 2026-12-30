@@ -82,9 +82,20 @@ posted once, has no `id` and may be missed. What to know about `data`:
   character U+FFFC there, for the receiver to replace with a name.
 - An attachment with `"long_text": true` is the whole of a long text, of which
   `text` is only the beginning.
-- `kind` of a `message` is `text`, `media`, `sticker`, `contact`, `view_once`
-  (without the file, which only the phone may show), `system` (see `system`),
-  `unsupported` (`unsupported_type` says what it is) or `undecryptable`.
+- `kind` of a `message` is `text`, `media`, `sticker`, `contact` (see `contacts`),
+  `view_once` (without the file, which only the phone may show), `system` (see
+  `system`), `unsupported` or `undecryptable`.
+- `unsupported_type` names what a message has in it that is not passed on. A message
+  of another kind can have it too: a text with a poll, for one.
+- `contacts` has the `name`, `numbers` and `emails` of each contact, as the sender
+  wrote them: at most 20 contacts with 20 of each. `"contacts_cut": true` says that
+  there were more.
+- `"story_reply": true` marks an answer to a story. The story itself is not passed on.
+- `chat` is empty in an `undecryptable` message. When not even its sender is known,
+  `message_ref` and all the fields of the author are empty too.
+- `group_changed` has the new `revision` of a group but not what has changed: ask for
+  the group. That includes its expiration timer: the one the bridge has noted can be
+  old until the next message in the group.
 - After an `undecryptable` message the message itself may still come, with the same
   `message_ref`, because the sender is asked for it again: replace the first with it.
 - `"data_incomplete": true` marks an event that could not be stored whole.

@@ -39,12 +39,23 @@ func TestDBAddress(t *testing.T) (*DB, string) {
 // TestLockTable lets nobody write to a table until unlock is called.
 func TestLockTable(t *testing.T, d *DB, table string) (unlock func()) {
 	t.Helper()
+	return testLock(t, d, table, "SHARE")
+}
+
+// TestLockReads lets nobody read or write a table until unlock is called.
+func TestLockReads(t *testing.T, d *DB, table string) (unlock func()) {
+	t.Helper()
+	return testLock(t, d, table, "ACCESS EXCLUSIVE")
+}
+
+func testLock(t *testing.T, d *DB, table, mode string) (unlock func()) {
+	t.Helper()
 	tx, err := d.db.RawDB.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tx.Rollback() })
-	if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN SHARE MODE`); err != nil {
+	if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN ` + mode + ` MODE`); err != nil {
 		t.Fatal(err)
 	}
 	return func() { _ = tx.Rollback() }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
@@ -15,15 +16,23 @@ import (
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
-// handlerDatabaseWithin is how long the handler waits for the database each time,
-// besides what the Intake waits.
-const handlerDatabaseWithin = 10 * time.Second
+const (
+	// handlerDatabaseWithin is how long the handler waits for the database each time,
+	// besides what the Intake waits.
+	handlerDatabaseWithin = 10 * time.Second
+	// typingWithin is the same for a typing notice, which is dropped after that.
+	typingWithin = time.Second
+)
 
 // Every event of the library is in one of these two lists, by the name %T gives it.
 var (
 	convertedEvents = map[string]bool{
 		"*events.ChatEvent": true, "*events.DecryptionError": true, "*events.Receipt": true, "*events.ReadSelf": true,
 		"*events.ACIFound": true, "*events.IdentityChange": true,
+	}
+	// convertedContents are what a ChatEvent can have in it.
+	convertedContents = map[string]bool{
+		"*signalpb.DataMessage": true, "*signalpb.EditMessage": true, "*signalpb.TypingMessage": true,
 	}
 	// ignoredEvents say nothing the receiver is told of. LoggedOut never gets here:
 	// the client makes it a status.
@@ -51,9 +60,11 @@ type Handler struct {
 	poster Poster
 	ref    func(*signalpb.AttachmentPointer) string
 	log    zerolog.Logger
-	now    func() time.Time // replaced by tests
+	// Replaced by tests.
+	now          func() time.Time
+	typingWithin time.Duration
 
-	// unknown counts the events of types that are in neither list.
+	// unknown counts the events left out because this version does not know their type.
 	unknown atomic.Int64
 }
 
@@ -61,13 +72,14 @@ type Handler struct {
 func NewHandler(
 	db *store.DB, intake Intake, poster Poster, ref func(*signalpb.AttachmentPointer) string, log zerolog.Logger,
 ) *Handler {
-	return &Handler{db: db, intake: intake, poster: poster, ref: ref, log: log, now: time.Now}
+	return &Handler{db: db, intake: intake, poster: poster, ref: ref, log: log, now: time.Now, typingWithin: typingWithin}
 }
 
 // Handle stores an event of an account's client, and says whether Signal may be told
-// that it has arrived. False ends the client, and the event comes again, without
-// limit: so it is only for what may go better then. Whatever was stored already is
-// not stored twice, because of its dedup key.
+// that it has arrived. False ends the client, and Signal sends the event again,
+// without limit: so it is only for what may go better then. Whatever was stored
+// already is not stored twice, because of its dedup key. Only an IdentityChange that
+// is refused does not come again: it is the library's own, not sent by Signal.
 //
 // A panic here ends the client too. The library sends QueueEmpty, IdentityChange,
 // ProfileKeyChanged and the ContactList of a storage sync outside of any envelope,
@@ -78,20 +90,18 @@ func (h *Handler) Handle(ctx context.Context, accountID string, evt events.Signa
 	if ignoredEvents[name] {
 		return true
 	}
-	if !convertedEvents[name] {
-		log.Warn().Str("type", name).Int64("count", h.unknown.Add(1)).Msg("Event of an unknown type, going on without it")
+	if unknown := unknownType(evt); unknown != "" {
+		log.Warn().Str("type", unknown).Int64("count", h.unknown.Add(1)).Msg("Event of an unknown type, going on without it")
 		return true
 	}
-	list, err := h.convert(ctx, accountID, evt)
 	chat, isChat := evt.(*events.ChatEvent)
 	if isChat && chat != nil {
 		if _, typing := chat.Event.(*signalpb.TypingMessage); typing {
-			for _, e := range list {
-				go h.poster.PostNow(ctx, e)
-			}
-			return true // it is worth nothing later
+			go h.typing(ctx, accountID, evt) // the messages after it do not wait
+			return true
 		}
 	}
+	list, err := h.convert(ctx, accountID, evt, handlerDatabaseWithin)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Warn().Err(logid.Error(err)).Str("type", name).Msg("Event not handled")
@@ -115,9 +125,44 @@ func (h *Handler) Handle(ctx context.Context, accountID string, evt events.Signa
 	return true
 }
 
-// convert is Convert, and adds what the database and the clock know.
-func (h *Handler) convert(ctx context.Context, accountID string, evt events.SignalEvent) ([]store.Event, error) {
-	ctx, cancel := context.WithTimeout(ctx, handlerDatabaseWithin)
+// unknownType names the type of an event, or of what decides about it, that this
+// version does not know. It returns "" when it knows them all.
+func unknownType(evt events.SignalEvent) string {
+	if name := fmt.Sprintf("%T", evt); !convertedEvents[name] {
+		return name
+	}
+	switch e := evt.(type) {
+	case *events.ChatEvent:
+		if e != nil {
+			if name := fmt.Sprintf("%T", e.Event); !convertedContents[name] {
+				return name
+			}
+		}
+	case *events.Receipt:
+		if e != nil && receiptTypes[e.Content.GetType()] == "" {
+			return fmt.Sprintf("signalpb.ReceiptMessage_Type(%d)", e.Content.GetType())
+		}
+	}
+	return ""
+}
+
+// typing posts a typing notice past the outbox, or drops it: it is worth nothing later.
+func (h *Handler) typing(ctx context.Context, accountID string, evt events.SignalEvent) {
+	list, err := h.convert(ctx, accountID, evt, h.typingWithin)
+	if err != nil {
+		return
+	}
+	for _, e := range list {
+		h.poster.PostNow(ctx, e)
+	}
+}
+
+// convert is Convert, and adds what the database and the clock know. The database
+// has to answer within the given time.
+func (h *Handler) convert(
+	ctx context.Context, accountID string, evt events.SignalEvent, within time.Duration,
+) ([]store.Event, error) {
+	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 	account, err := h.db.Self(ctx, accountID)
 	if err != nil {
@@ -126,14 +171,24 @@ func (h *Handler) convert(ctx context.Context, accountID string, evt events.Sign
 	self := Identity{ACI: account.ACI, PNI: account.PNI}
 	list := Convert(self, evt, h.ref)
 	if change, ok := evt.(*events.IdentityChange); ok && change != nil && !change.ServiceID.IsEmpty() {
-		list = append(list, safetyNumberChanged(self, change.ServiceID, h.now()))
+		id := change.ServiceID
+		if aci, pni := id.ToACIAndPNI(); aci == uuid.Nil {
+			person, err := h.db.Person(ctx, self.ACI, uuid.Nil, pni)
+			if err != nil {
+				return nil, err
+			}
+			if person.ACI != uuid.Nil {
+				id = libsignalgo.NewACIServiceID(person.ACI)
+			}
+		}
+		list = append(list, safetyNumberChanged(self, id, h.now()))
 	}
 	for i := range list {
 		list[i].AccountID = accountID
 		if list[i].TS.IsZero() {
 			list[i].TS = h.now()
 		}
-		if err := h.completeAuthor(ctx, self, list[i].Data); err != nil {
+		if err := h.completeAuthor(ctx, account, list[i].Data); err != nil {
 			return nil, err
 		}
 	}
@@ -141,17 +196,20 @@ func (h *Handler) convert(ctx context.Context, accountID string, evt events.Sign
 }
 
 // completeAuthor adds the ids and the number the library has stored of the person an
-// event is about, if it is about one.
-func (h *Handler) completeAuthor(ctx context.Context, self Identity, data map[string]any) error {
+// event is about, if it is about one. account is who the account itself is.
+func (h *Handler) completeAuthor(ctx context.Context, account store.Person, data map[string]any) error {
 	aciText, _ := data["author_aci"].(string)
 	pniText, _ := data["author_pni"].(string)
 	aci, pni := aciOf(aciText, nil), aciOf(pniText, nil)
 	if aci == uuid.Nil && pni == uuid.Nil {
 		return nil
 	}
-	person, err := h.db.Person(ctx, self.ACI, aci, pni)
-	if err != nil {
-		return err
+	person := account
+	if aci != account.ACI {
+		var err error
+		if person, err = h.db.Person(ctx, account.ACI, aci, pni); err != nil {
+			return err
+		}
 	}
 	if aci == uuid.Nil {
 		data["author_aci"] = idText(person.ACI)

@@ -60,6 +60,7 @@ func TestStrangeEvents(t *testing.T) {
 		"no attachment in the list":   said(&signalpb.DataMessage{Attachments: []*signalpb.AttachmentPointer{nil, {}}}),
 		"no range in the list":        said(&signalpb.DataMessage{Body: proto.String("a"), BodyRanges: []*signalpb.BodyRange{nil, {}}}),
 		"no contact in the list":      said(&signalpb.DataMessage{Contact: []*signalpb.DataMessage_Contact{nil}}),
+		"nothing in a contact":        said(&signalpb.DataMessage{Contact: []*signalpb.DataMessage_Contact{{Number: []*signalpb.DataMessage_Contact_Phone{nil}, Email: []*signalpb.DataMessage_Contact_Email{nil}}}}),
 		"empty sticker":               said(&signalpb.DataMessage{Sticker: &signalpb.DataMessage_Sticker{}}),
 		"empty reaction":              said(&signalpb.DataMessage{Reaction: &signalpb.DataMessage_Reaction{}}),
 		"empty deletion":              said(&signalpb.DataMessage{Delete: &signalpb.DataMessage_Delete{}}),
