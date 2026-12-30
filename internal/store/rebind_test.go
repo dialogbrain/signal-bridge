@@ -5,8 +5,10 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func mustExec(t *testing.T, ctx context.Context, d *DB, query string, args ...any) {
@@ -292,6 +294,70 @@ func TestRebindFailsWhole(t *testing.T) {
 	}
 }
 
+// Both accounts hold the same waiting event: the earlier row stays, or the
+// event would be delivered after one that came later.
+func TestRebindKeepsTheEarlierWaitingRow(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	mustBind(t, d, "from", uuid.New())
+	mustExec(t, ctx, d, `
+		INSERT INTO outbox (id, account_id, dedup_key, payload)
+		VALUES (5, 'from', 'x', '{}'), (6, 'from', 'y', '{}'), (7, 'to', 'x', '{}')`)
+
+	if err := d.Rebind(ctx, "from", "to"); err != nil {
+		t.Fatalf("Rebind: %v", err)
+	}
+	got := queryStrings(t, d,
+		`SELECT id || ' ' || account_id || ' ' || dedup_key FROM outbox ORDER BY id`)
+	if want := []string{"5 to x", "6 to y"}; !slices.Equal(got, want) {
+		t.Errorf("outbox = %v, want %v", got, want)
+	}
+}
+
+// A writer that does not end must not hold Rebind, and behind it the writes of
+// every account, for ever.
+func TestRebindGivesUpWaitingForALock(t *testing.T) {
+	ctx := context.Background()
+	d := TestDB(t)
+	mustBind(t, d, "from", uuid.New())
+	addData(t, ctx, d, "from", "k")
+	before := snapshot(t, d)
+
+	written, commit := make(chan struct{}), make(chan struct{})
+	writer := make(chan error, 1)
+	go func() {
+		writer <- d.Txn(ctx, func(ctx context.Context) error {
+			_, err := d.db.Exec(ctx, `INSERT INTO chats (account_id, chat) VALUES ('other', 'c')`)
+			close(written)
+			<-commit
+			return err
+		})
+	}()
+	<-written
+	defer func() {
+		close(commit)
+		if err := <-writer; err != nil {
+			t.Errorf("writer: %v", err)
+		}
+	}()
+
+	bounded, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	start := time.Now()
+	err := d.Rebind(bounded, "from", "to")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "55P03" { // lock_not_available
+		t.Fatalf("Rebind = %v, want a lock timeout", err)
+	}
+	if waited := time.Since(start); waited < 4*time.Second || waited > 15*time.Second {
+		t.Errorf("waited %v, want about 5s", waited)
+	}
+	after := snapshot(t, d)
+	if !slices.Equal(after, before) {
+		t.Errorf("rows changed: %v\nwere %v", after, before)
+	}
+}
+
 // A transaction that is writing for `from` when Rebind starts must not leave
 // its rows behind.
 func TestRebindWaitsForRunningWriters(t *testing.T) {
@@ -300,6 +366,8 @@ func TestRebindWaitsForRunningWriters(t *testing.T) {
 		"outbox": `INSERT INTO outbox (account_id, dedup_key) VALUES ('from', 'late')`,
 		"sends":  `INSERT INTO sends (account_id, chat, ts, state) VALUES ('from', 'late', 1, 'sent')`,
 		"chats":  `INSERT INTO chats (account_id, chat) VALUES ('from', 'late')`,
+		"history_batches": `INSERT INTO history_batches (account_id, sync_type)
+			VALUES ('from', 'late')`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := TestDB(t)
@@ -329,7 +397,8 @@ func TestRebindWaitsForRunningWriters(t *testing.T) {
 			}
 			got := queryStrings(t, d, `
 				SELECT account_id FROM outbox UNION ALL SELECT account_id FROM sends
-				UNION ALL SELECT account_id FROM chats`)
+				UNION ALL SELECT account_id FROM chats
+				UNION ALL SELECT account_id FROM history_batches`)
 			if !slices.Equal(got, []string{"to"}) {
 				t.Errorf("accounts of the late row = %v, want [to]", got)
 			}

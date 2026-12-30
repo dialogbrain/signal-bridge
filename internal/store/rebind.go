@@ -18,13 +18,23 @@ var (
 // become one; outbox ids are not renumbered. from == to only confirms.
 //
 // The table locks make Rebind wait for transactions already writing, and their
-// rows move too. They do nothing about later writes: the caller must have
+// rows move too. It waits at most 5 seconds for a lock: past that it fails,
+// having changed nothing, and can be tried again.
+//
+// Lock order: bindings, suspended, outbox, history_batches, sends, chats. Every
+// other transaction that writes more than one of these tables must write them in
+// this order, or it can deadlock with Rebind.
+//
+// The locks do nothing about later writes: the caller must have
 // stopped everything that writes for from or to (their Signal clients, senders
 // and imports) before calling, and must not start it again for from.
 func (d *DB) Rebind(ctx context.Context, from, to string) error {
 	return d.Txn(ctx, func(ctx context.Context) error {
 		// Writers wait, readers do not. This comes first, so that every
 		// statement after it sees what those it waited for have committed.
+		if _, err := d.db.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+			return fmt.Errorf("limit the wait for the locks: %w", err)
+		}
 		if _, err := d.db.Exec(ctx, `
 			LOCK TABLE bindings, suspended, outbox, history_batches, sends, chats
 			  IN EXCLUSIVE MODE`); err != nil {
@@ -77,12 +87,14 @@ func (d *DB) checkRebind(ctx context.Context, from, to string) error {
 var rebindStatements = []string{
 	`UPDATE bindings SET account_id = $2 WHERE account_id = $1`,
 
-	// One event on both sides: a delivered row beats an undelivered one, a
-	// waiting one beats a parked one, otherwise to's stays.
+	// One event on both sides: a delivered row beats an undelivered one and a
+	// waiting one beats a parked one. Of two waiting rows the one with the lower
+	// id stays, so that the event is not delivered after later ones. Otherwise
+	// to's stays.
 	`DELETE FROM outbox t USING outbox f
 	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.dedup_key = t.dedup_key
 	    AND t.payload IS NOT NULL
-	    AND (f.payload IS NULL OR (f.parked_at IS NULL AND t.parked_at IS NOT NULL))`,
+	    AND (f.payload IS NULL OR (f.parked_at IS NULL AND (t.parked_at IS NOT NULL OR f.id < t.id)))`,
 	`DELETE FROM outbox f USING outbox t
 	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.dedup_key = t.dedup_key`,
 	`UPDATE outbox SET account_id = $2 WHERE account_id = $1`,
