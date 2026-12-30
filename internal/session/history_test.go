@@ -808,7 +808,9 @@ func TestRestartAfterThePhoneHasAnswered(t *testing.T) {
 	})
 	r.offered(t, "a")
 	r.connect(t, "a")
-	waitUntil(t, "it is waited for", func() bool { return len(r.waited()) == 1 })
+	waitUntil(t, "the answer is noted", func() bool {
+		return store.TestCount(t, r.db, `SELECT count(*) FROM history_batches WHERE answered`) == 1
+	})
 	r.restart(t)
 	r.pass(3 * time.Hour)
 	r.set(func(h *hooks) {
