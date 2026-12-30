@@ -36,8 +36,8 @@ const (
 	codeUnprocessable = "unprocessable_event"
 	codeAccountGone   = "account_gone"
 
-	// reasonGone is the park reason of the events of an account that is gone.
-	reasonGone = "account_gone"
+	// ReasonGone is the park reason of the events of an account that is gone.
+	ReasonGone = "account_gone"
 	goneKept   = 7 * 24 * time.Hour
 )
 
@@ -60,7 +60,8 @@ type Control interface {
 
 // Sender posts the events of the outbox, one goroutine per started account. An
 // event is posted until it is answered with 2xx, and the ones after it wait. An
-// account whose binding is not confirmed is held: nothing of it is posted.
+// account whose binding is not confirmed is held: nothing of it is posted. So is
+// one without a binding, until it is released.
 //
 // Delivery is at least once. When an answer is lost, or cannot be recorded, the
 // event is posted again although the receiver may have processed it: receivers
@@ -94,6 +95,8 @@ type worker struct {
 	// needs a new worker.
 	ending bool
 	done   chan struct{}
+	// released, guarded by Sender.mu: post although there is no binding.
+	released bool
 	// previous, guarded by Sender.mu, is the ending worker this one replaces and
 	// waits for, or nil.
 	previous *worker
@@ -128,9 +131,15 @@ func New(out Outbox, control Control, url, secret string, log zerolog.Logger) *S
 func (s *Sender) Start(accountID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.start(accountID)
+}
+
+// start returns the account's worker, a new one unless one is running. It needs
+// Sender.mu.
+func (s *Sender) start(accountID string) *worker {
 	old := s.workers[accountID]
 	if old != nil && !old.ending {
-		return
+		return old
 	}
 	w := &worker{accountID: accountID, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
@@ -141,6 +150,19 @@ func (s *Sender) Start(accountID string) {
 	}
 	s.workers[accountID] = w
 	go s.run(w)
+	return w
+}
+
+// Release starts the account and lets its events go although it has no binding:
+// they came before it lost its link. The control server must have said that the
+// account exists. It holds until the account is stopped; one that has a binding
+// is still held until that is confirmed.
+func (s *Sender) Release(accountID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.start(accountID)
+	w.released = true
+	w.notify()
 }
 
 // Wake makes a started account look for events now: after a new event, and after
@@ -149,10 +171,14 @@ func (s *Sender) Wake(accountID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if w := s.workers[accountID]; w != nil {
-		select {
-		case w.wake <- struct{}{}:
-		default: // it has yet to notice the last one
-		}
+		w.notify()
+	}
+}
+
+func (w *worker) notify() {
+	select {
+	case w.wake <- struct{}{}:
+	default: // it has yet to notice the last one
 	}
 }
 
@@ -204,7 +230,7 @@ func (w *worker) stop() {
 // hours ago, and those of accounts gone for 7 days.
 func (s *Sender) Prune(ctx context.Context) error {
 	_, delivered := s.out.PruneDelivered(ctx)
-	_, gone := s.out.PruneParked(ctx, reasonGone, goneKept)
+	_, gone := s.out.PruneParked(ctx, ReasonGone, goneKept)
 	return errors.Join(delivered, gone)
 }
 
@@ -307,7 +333,7 @@ func (s *Sender) postNext(w *worker) (posted *result, wait time.Duration, err er
 func (s *Sender) next(w *worker) (*store.Event, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(w.ctx, databaseTimeout)
 	defer cancel()
-	if confirmed, err := s.confirmed(ctx, w.accountID); err != nil || !confirmed {
+	if allowed, err := s.allowed(ctx, w); err != nil || !allowed {
 		return nil, lookAgain, err
 	}
 	e, dueIn, err := s.out.Next(ctx, w.accountID)
@@ -323,11 +349,21 @@ func (s *Sender) next(w *worker) (*store.Event, time.Duration, error) {
 	}
 }
 
+// allowed says whether the account's events may be posted now.
+func (s *Sender) allowed(ctx context.Context, w *worker) (bool, error) {
+	confirmed, err := s.confirmed(ctx, w.accountID)
+	if errors.Is(err, store.ErrNoBinding) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return w.released, nil
+	}
+	return confirmed, err
+}
+
+// confirmed says whether the account's binding is, or store.ErrNoBinding.
 func (s *Sender) confirmed(ctx context.Context, accountID string) (bool, error) {
 	b, err := s.out.ByAccount(ctx, accountID)
-	if errors.Is(err, store.ErrNoBinding) {
-		return false, nil
-	} else if err != nil {
+	if err != nil {
 		return false, err
 	}
 	return b.ConfirmedAt != nil, nil
@@ -356,7 +392,7 @@ func (s *Sender) record(w *worker, r *result) bool {
 		w.ending = true
 		s.mu.Unlock()
 		s.write(w.ctx, w, func(ctx context.Context) error {
-			n, err := s.out.ParkAll(ctx, w.accountID, reasonGone)
+			n, err := s.out.ParkAll(ctx, w.accountID, ReasonGone)
 			if err == nil {
 				s.log.Warn().Str("account", logid.Short(w.accountID)).Int64("events", n).
 					Msg("Account is gone, its events are parked")

@@ -1,0 +1,446 @@
+// Package session keeps the Signal clients of all accounts: which of them run,
+// when they start again, and how an account ends.
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+
+	"github.com/dialogbrain/signal-bridge/internal/logid"
+	"github.com/dialogbrain/signal-bridge/internal/signal"
+	"github.com/dialogbrain/signal-bridge/internal/store"
+)
+
+var (
+	// ErrUnknownAccount: the account is not linked to a Signal account.
+	ErrUnknownAccount = store.ErrNoBinding
+	// ErrNotReady: the account's pairing has not ended well, or not yet.
+	ErrNotReady = errors.New("the account's pairing is not finished")
+	// ErrLoggedOut: the link is gone, the account needs a new pairing.
+	ErrLoggedOut = errors.New("the account is logged out")
+	// ErrSuspended: the account is suspended.
+	ErrSuspended = store.ErrSuspended
+	// ErrPairing: a pairing of the account is running.
+	ErrPairing = errors.New("a pairing of the account is running")
+	// ErrNotStopped: the client still runs. No other one is started for the account
+	// until it has ended, which it does by itself as soon as it can.
+	ErrNotStopped = errors.New("the Signal client does not stop")
+	// ErrShutdown: the process is ending.
+	ErrShutdown = errors.New("the bridge is shutting down")
+)
+
+const (
+	// stopWithin is less than the 30 seconds a pairing waits for Stop.
+	stopWithin      = 25 * time.Second
+	databaseTimeout = 10 * time.Second
+	// lockTimeout is how long the lock of a Signal account is waited for. A pairing
+	// can hold it for minutes.
+	lockTimeout   = 10 * time.Second
+	unlinkTimeout = 10 * time.Second
+
+	restoreAtOnce = 5
+	// settleWithin is how long the restoring of an account may keep others waiting.
+	settleWithin = 30 * time.Second
+)
+
+// Sender delivers the stored events. A *deliver.Sender is one.
+type Sender interface {
+	Start(accountID string)
+	Stop(accountID string)
+	Wake(accountID string)
+	Release(accountID string)
+	StopAll(ctx context.Context) error
+	Prune(ctx context.Context) error
+}
+
+// Intake stores events for delivery. A *deliver.Intake is one.
+type Intake interface {
+	Accept(ctx context.Context, e store.Event) bool
+}
+
+// Control knows which accounts still exist. A *control.Client is one.
+type Control interface {
+	Exists(ctx context.Context, accountID string) (exists, known bool)
+}
+
+// Deps is what a Manager works with.
+type Deps struct {
+	DB      *store.DB
+	Sender  Sender
+	Intake  Intake
+	Control Control
+	// Factory makes the clients.
+	Factory signal.Factory
+	// Handle takes an event of an account's client and says whether it is stored.
+	// ctx ends when the client is being stopped, which waits for Handle to return.
+	Handle func(ctx context.Context, accountID string, e events.SignalEvent) bool
+	// PairState and CleanIncomplete are those of the signal.Pairer, which needs the
+	// Manager to be made and so comes after it.
+	PairState       func(accountID string) signal.PairState
+	CleanIncomplete func(ctx context.Context) error
+	// Unlink removes a device from its Signal account.
+	Unlink func(ctx context.Context, creds signal.Creds) error
+	// Now and After are the clock; nil means the real one.
+	Now   func() time.Time
+	After func(time.Duration) <-chan time.Time
+	Log   zerolog.Logger
+}
+
+// Manager runs at most one Signal client per account.
+//
+// Every client belongs to a run, a goroutine that connects it, watches it and
+// stops it. A run that replaces another first waits until that one's client has
+// stopped, however long it takes: that is what keeps two clients from ever using
+// the same keys.
+//
+// Locks, in the order they are taken:
+//
+//  1. the operation lock of an account (account.op; of two accounts, the lower
+//     id first). It makes operations of several steps, such as a logout, one
+//     after the other.
+//  2. the lock of the Signal account (store.DB.LockACI). Whoever starts a client
+//     or changes its keys holds it. A pairing holds it too, for minutes.
+//  3. Manager.mu, only for moments, and the Sender's own.
+//
+// A pairing calls Stop with 2 held, so Stop takes no operation lock. A run takes
+// 2 but never 1, and gives up waiting for it when it is stopped: an operation
+// that holds both can wait for a run to end.
+type Manager struct {
+	Deps
+
+	mu       sync.Mutex
+	accounts map[string]*account
+	closed   bool
+
+	// unlinkFailedSince is used by the reaper's goroutine only.
+	unlinkFailedSince map[string]time.Time
+}
+
+// account is what is remembered of an account while the process lives. All but
+// op is guarded by Manager.mu.
+type account struct {
+	op sync.Mutex
+	// wanted: the account should be connected. It stays true when only a pairing
+	// has stopped the client.
+	wanted    bool
+	run       *run // the last one, nil when it has ended
+	lastError *LastError
+}
+
+// New returns a Manager with no account connected: see RestoreAll.
+func New(deps Deps) *Manager {
+	if deps.Now == nil {
+		deps.Now = time.Now
+	}
+	if deps.After == nil {
+		deps.After = time.After
+	}
+	return &Manager{
+		Deps:              deps,
+		accounts:          make(map[string]*account),
+		unlinkFailedSince: make(map[string]time.Time),
+	}
+}
+
+// account returns the account's record. It needs Manager.mu.
+func (m *Manager) account(accountID string) *account {
+	a := m.accounts[accountID]
+	if a == nil {
+		a = &account{}
+		m.accounts[accountID] = a
+	}
+	return a
+}
+
+// lockOperations takes the operation lock of each account.
+func (m *Manager) lockOperations(accountIDs ...string) (unlock func()) {
+	slices.Sort(accountIDs)
+	accountIDs = slices.Compact(accountIDs)
+	var locked []*account
+	for _, id := range accountIDs {
+		m.mu.Lock()
+		a := m.account(id)
+		m.mu.Unlock()
+		a.op.Lock()
+		locked = append(locked, a)
+	}
+	return func() {
+		for _, a := range locked {
+			a.op.Unlock()
+		}
+	}
+}
+
+// lockACI takes the lock of a Signal account, or fails when that takes too long.
+func (m *Manager) lockACI(ctx context.Context, aci uuid.UUID) (unlock func(), err error) {
+	ctx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	return m.DB.LockACI(ctx, aci)
+}
+
+func (m *Manager) binding(ctx context.Context, accountID string) (*store.Binding, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
+	defer cancel()
+	return m.DB.ByAccount(ctx, accountID)
+}
+
+// readyBinding returns the account's binding, ErrUnknownAccount or ErrNotReady.
+func (m *Manager) readyBinding(accountID string) (*store.Binding, error) {
+	b, err := m.binding(context.Background(), accountID)
+	if err != nil {
+		return nil, err
+	} else if b.ReadyAt == nil {
+		return nil, ErrNotReady
+	}
+	return b, nil
+}
+
+// connectable returns the account's binding, or why it cannot be connected.
+func (m *Manager) connectable(ctx context.Context, accountID string) (*store.Binding, error) {
+	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
+	defer cancel()
+	b, err := m.DB.ByAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	suspended, err := m.DB.Suspended(ctx, accountID)
+	switch {
+	case err != nil:
+		return nil, err
+	case suspended:
+		return nil, ErrSuspended
+	case b.LoggedOutAt != nil:
+		return nil, ErrLoggedOut
+	case b.ReadyAt == nil:
+		return nil, ErrNotReady
+	}
+	return b, nil
+}
+
+// refused says whether err is an answer of connectable, and not a failure to
+// find out.
+func refused(err error) bool {
+	return errors.Is(err, ErrUnknownAccount) || errors.Is(err, ErrSuspended) ||
+		errors.Is(err, ErrLoggedOut) || errors.Is(err, ErrNotReady)
+}
+
+// RestoreAll makes the state of the database true again when the process starts:
+// it removes what unfinished pairings left, starts delivering what waits, and
+// connects every account that was linked, a few at a time. It returns when each
+// has been tried once; those that failed are tried again in the background. An
+// error means that not all accounts could be found or tried.
+func (m *Manager) RestoreAll(ctx context.Context) error {
+	if err := m.CleanIncomplete(ctx); err != nil {
+		m.Log.Error().Err(logid.Error(err)).Msg("Unfinished pairings are not all removed")
+	}
+	bindings, waiting, err := m.listAll(ctx)
+	if err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		m.startSender(b.AccountID)
+	}
+	for _, id := range waiting {
+		m.startSender(id)
+	}
+
+	var restoring sync.WaitGroup
+	defer restoring.Wait()
+	slots := make(chan struct{}, restoreAtOnce)
+	for _, b := range bindings {
+		if b.ReadyAt == nil || b.LoggedOutAt != nil {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		restoring.Go(func() {
+			defer func() { <-slots }()
+			m.restore(ctx, b.AccountID)
+		})
+	}
+	return nil
+}
+
+// restore starts the account's client and waits until its first try is over. A
+// suspended account's run ends by itself.
+func (m *Manager) restore(ctx context.Context, accountID string) {
+	unlock := m.lockOperations(accountID)
+	r, err := m.startRun(accountID)
+	unlock()
+	if err != nil {
+		return
+	}
+	select {
+	case <-r.settled:
+	case <-m.After(settleWithin):
+	case <-ctx.Done():
+	}
+}
+
+// Connect connects the account and keeps it connected. It does not wait for the
+// connection. It returns nil when the account is connected, or being connected,
+// already, and otherwise may refuse with ErrUnknownAccount, ErrNotReady,
+// ErrLoggedOut or ErrSuspended.
+func (m *Manager) Connect(accountID string) error {
+	defer m.lockOperations(accountID)()
+	return m.connect(accountID)
+}
+
+// connect is Connect for a caller that holds the operation lock.
+func (m *Manager) connect(accountID string) error {
+	if _, err := m.connectable(context.Background(), accountID); err != nil {
+		return err
+	}
+	_, err := m.startRun(accountID)
+	return err
+}
+
+// Disconnect closes the account's connection and keeps its link. That holds
+// until the next Connect, or until the process starts again: RestoreAll connects
+// the account like any other. What has to last is a Suspend.
+func (m *Manager) Disconnect(accountID string) error {
+	defer m.lockOperations(accountID)()
+	return m.disconnect(accountID)
+}
+
+// disconnect is Disconnect for a caller that holds the operation lock.
+func (m *Manager) disconnect(accountID string) error {
+	m.mu.Lock()
+	m.account(accountID).wanted = false
+	m.mu.Unlock()
+	return m.Stop(accountID)
+}
+
+// Stop stops the account's client for a pairing that is about to replace its
+// keys; PairingEnded starts it again. It returns nil when the client no longer
+// uses its keys, or none was running, and ErrNotStopped after 25 seconds.
+//
+// It concerns only the runs there are when it is called: one that starts later,
+// even while Stop still waits, is not touched.
+func (m *Manager) Stop(accountID string) error {
+	m.mu.Lock()
+	r := m.account(accountID).run
+	if r != nil {
+		r.cancel()
+	}
+	m.mu.Unlock()
+	if r == nil {
+		return nil
+	}
+	select {
+	case <-r.done:
+		return nil
+	case <-m.After(stopWithin):
+		return ErrNotStopped
+	}
+}
+
+// PairingEnded is the hook of the signal.Pairer for the end of a pairing. A
+// paired account is connected; after a failure the client that ran before the
+// pairing is started again, if the pairing had stopped it.
+func (m *Manager) PairingEnded(accountID string, state signal.PairState) {
+	defer m.lockOperations(accountID)()
+	m.mu.Lock()
+	a := m.account(accountID)
+	paired := state.State == signal.StatePaired
+	if paired {
+		a.lastError = nil // of the old link
+	}
+	connect := paired || a.wanted
+	m.mu.Unlock()
+	if paired {
+		m.startSender(accountID)
+	}
+	if connect {
+		_, _ = m.startRun(accountID) // which fails only at shutdown
+	}
+}
+
+// Reconnect stops the account's client and connects it anew, in the background.
+// It is for an Intake that has given an event up: Signal sends unconfirmed events
+// again on a new connection only. Calls that come before the new connection is
+// begun count as one, and an account that is not connected stays so.
+func (m *Manager) Reconnect(accountID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.account(accountID).run; r != nil {
+		select {
+		case r.restart <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Get returns the account's client, if one runs. It may be without a connection
+// for the moment: see State. It must be asked for anew for every use.
+func (m *Manager) Get(accountID string) (signal.Client, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a := m.accounts[accountID]; a != nil && a.run != nil && a.run.client != nil {
+		return a.run.client, true
+	}
+	return nil, false
+}
+
+// Confirm records that the control server keeps the account. From then on its
+// events are delivered.
+func (m *Manager) Confirm(accountID string) error {
+	defer m.lockOperations(accountID)()
+	return m.confirm(accountID)
+}
+
+func (m *Manager) confirm(accountID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+	defer cancel()
+	if err := m.DB.Confirm(ctx, accountID); err != nil {
+		return err
+	}
+	m.Sender.Wake(accountID)
+	return nil
+}
+
+// Shutdown stops every client, all at once, and then the sender. Nothing is
+// started any more. When ctx ends first, its error is returned and what still
+// runs goes on stopping.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	m.closed = true
+	running := make(map[string]*run)
+	for id, a := range m.accounts {
+		if a.run != nil {
+			a.run.cancel()
+			running[id] = a.run
+		}
+	}
+	m.mu.Unlock()
+	var failed error
+	for id, r := range running {
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			m.Log.Error().Str("account", logid.Short(id)).Msg("The Signal client did not stop before the end")
+			failed = fmt.Errorf("stop the Signal clients: %w", ctx.Err())
+		}
+	}
+	return errors.Join(failed, m.Sender.StopAll(ctx))
+}
+
+// startSender starts delivering the account's events, unless the process ends.
+func (m *Manager) startSender(accountID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed {
+		m.Sender.Start(accountID)
+	}
+}

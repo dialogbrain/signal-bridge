@@ -677,6 +677,21 @@ func TestCountsAndAccounts(t *testing.T) {
 	}
 }
 
+func TestLastEventAt(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	if last, err := d.LastEventAt(ctx, "a"); err != nil || last != nil {
+		t.Errorf("without events = %v, %v, want none", last, err)
+	}
+	id := mustAppend(t, d, "a", "1")
+	mustAppend(t, d, "b", "1")
+	must(t, d.Done(ctx, id))
+	mustExec(t, ctx, d, `UPDATE outbox SET created_at = '2025-01-01T00:00:00Z' WHERE account_id = 'a'`)
+	last, err := d.LastEventAt(ctx, "a")
+	if err != nil || last == nil || !last.Equal(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("last event = %v, %v", last, err)
+	}
+}
+
 func TestParkAllAndPruneParked(t *testing.T) {
 	ctx := context.Background()
 	d := TestDB(t)

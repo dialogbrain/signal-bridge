@@ -316,6 +316,17 @@ func (d *DB) Counts(ctx context.Context, accountID string) (pending, parked int6
 	return pending, parked, oldest, nil
 }
 
+// LastEventAt says when the account's newest event was stored, delivered or not.
+// It is nil when none is left (see PruneDelivered).
+func (d *DB) LastEventAt(ctx context.Context, accountID string) (*time.Time, error) {
+	var last *time.Time
+	err := d.db.QueryRow(ctx, `SELECT max(created_at) FROM outbox WHERE account_id = $1`, accountID).Scan(&last)
+	if err != nil {
+		return nil, fmt.Errorf("look for the account's last event: %w", err)
+	}
+	return last, nil
+}
+
 // Accounts returns, in order, the ids of the accounts that have a waiting event.
 func (d *DB) Accounts(ctx context.Context) ([]string, error) {
 	rows, err := d.db.Query(ctx, `

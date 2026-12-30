@@ -274,6 +274,44 @@ func TestUnconfirmedAccountIsHeld(t *testing.T) {
 	}
 }
 
+// What came before an account lost its link is still delivered.
+func TestReleasedAccountNeedsNoBinding(t *testing.T) {
+	for name, started := range map[string]bool{"started": true, "not started": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			ids := r.add(t, "a", "1", "2")
+			if started {
+				r.Start("a")
+				r.clock.look(t) // no binding
+			}
+			r.Release("a")
+			wantIDs(t, r.receiver.ids(t, 2), ids)
+
+			// One with a binding still has to be confirmed.
+			r.clock.look(t)
+			r.bind(t, "a")
+			ids = r.add(t, "a", "3")
+			r.clock.look(t)
+			r.clock.look(t)
+			r.receiver.nothingMore(t)
+			must(t, r.db.Confirm(context.Background(), "a"))
+			r.Wake("a")
+			wantIDs(t, r.receiver.ids(t, 1), ids)
+		})
+	}
+}
+
+func TestReleaseEndsWithStop(t *testing.T) {
+	r := newRig(t)
+	r.Release("a")
+	r.Stop("a")
+	r.add(t, "a", "1")
+	r.Start("a")
+	r.clock.look(t)
+	r.clock.look(t)
+	r.receiver.nothingMore(t)
+}
+
 func TestLooksAgainWithinAMinute(t *testing.T) {
 	if lookAgain > time.Minute {
 		t.Errorf("an idle account looks again after %v, want at most a minute", lookAgain)
