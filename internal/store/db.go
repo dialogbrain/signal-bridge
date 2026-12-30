@@ -3,7 +3,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -18,9 +20,18 @@ const Schema = "signal_bridge"
 //go:embed schema.sql
 var schemaSQL string
 
-// DB is the bridge's tables and the Signal library's, on one connection pool.
+const (
+	maxOpenConns = 30
+	maxIdleConns = 5
+	maxLocks     = 20
+)
+
+// DB is the bridge's tables and the Signal library's, on one connection pool,
+// and the advisory locks, on another: a lock is held for minutes and must not
+// take a connection from the queries.
 type DB struct {
 	db     *dbutil.Database
+	locks  *sql.DB
 	signal *signalstore.Container
 }
 
@@ -37,17 +48,22 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
+	sqlDB.SetMaxOpenConns(maxOpenConns)
+	sqlDB.SetMaxIdleConns(maxIdleConns)
 	db, err := dbutil.NewWithDB(sqlDB, "pgx")
 	if err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
-	return &DB{db: db, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
+	locks := stdlib.OpenDB(*cfg)
+	locks.SetMaxOpenConns(maxLocks)
+	return &DB{db: db, locks: locks, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
 }
 
-// Close closes the connection pool.
+// Close closes both connection pools. A lock still held stays until it is
+// unlocked or the process ends.
 func (d *DB) Close() error {
-	return d.db.Close()
+	return errors.Join(d.locks.Close(), d.db.Close())
 }
 
 // Signal is the library's store of device keys and sessions.
