@@ -1,0 +1,100 @@
+# Proposes each new release of the Signal library as a pull request, built and tested. An old
+# library stops working with Signal after some months. Nothing is merged here.
+name: library-update
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: library-update
+
+jobs:
+  # This job can write to the repository, so it runs nothing of the new library.
+  raise:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      branch: ${{ steps.check.outputs.branch }}
+      libsignal: ${{ steps.raise.outputs.libsignal }}
+      commit: ${{ steps.raise.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Look for a new release
+        id: check
+        run: go run ./cmd/libupdate check >> "$GITHUB_OUTPUT"
+      - name: Look for its pull request, open or closed
+        id: known
+        if: steps.check.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          count=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=all -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq length)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      # A branch without a pull request is left from a run that did not end. It is replaced.
+      - name: Raise the library
+        id: raise
+        if: steps.known.outputs.count == '0'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          libsignal=$(go run ./cmd/libupdate raise "$VERSION")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -m "Update mautrix-signal to $VERSION" -- go.mod go.sum Dockerfile internal/version/library.go
+          git push --force origin "$BRANCH"
+          echo "libsignal=$libsignal" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # The pull request starts no workflow, because a workflow opens it. So it is tested here.
+  test:
+    needs: raise
+    if: needs.raise.outputs.commit != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      ref: ${{ needs.raise.outputs.commit }}
+
+  propose:
+    needs: [raise, test]
+    # Also when the test has failed.
+    if: ${{ !cancelled() && needs.raise.outputs.commit != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.raise.outputs.version }}
+          BRANCH: ${{ needs.raise.outputs.branch }}
+          LIBSIGNAL: ${{ needs.raise.outputs.libsignal }}
+          RESULT: ${{ needs.test.result }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          text=$(go run ./cmd/libupdate text "$VERSION" "$LIBSIGNAL" "$RESULT" "$url")
+          gh pr create --base main --head "$BRANCH" \
+            --title "$(head -n 1 <<< "$text")" --body "$(tail -n +3 <<< "$text")"

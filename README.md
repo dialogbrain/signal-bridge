@@ -294,6 +294,21 @@ What is worth an alert, each when it lasts for 10 minutes:
     sum(signal_bridge_accounts{state="disconnected"})
       / sum(signal_bridge_accounts{state=~"connected|disconnected"}) > 0.2
 
+## Updates of the Signal library
+
+Signal changes its server often, and an old library stops working after some months. The
+workflow `library-update` looks for a new release of mautrix-signal every day. It raises the
+library, and libsignal to the version that release is built for, builds and tests the result, and
+opens one pull request per release, also when that has failed: then its title says `[failing]`.
+Nothing is merged by itself. The repository has to allow GitHub Actions to create pull requests.
+GitHub switches the schedule of a public repository off after 60 days without a commit: the
+alert on the age of the library covers that too.
+
+By hand, with the Go toolchain:
+
+    go run ./cmd/libupdate check
+    go run ./cmd/libupdate raise v0.2612.0
+
 ## Sending
 
 An error means that nothing was sent by this request.

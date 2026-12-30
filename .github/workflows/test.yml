@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # For library-update, which tests a commit of its own.
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to test
+        type: string
+        required: true
 
 permissions:
   contents: read
-
-env:
-  LIBSIGNAL_VERSION: v0.109.3
 
 jobs:
   test:
@@ -27,17 +31,29 @@ jobs:
           --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }} # empty for the other events, which is their own commit
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # Not written down here: the token of a workflow cannot push a change to a workflow, so
+      # library-update could not raise it.
+      - name: Read the version of libsignal from the Dockerfile
+        id: version
+        run: |
+          version=$(sed -nE 's/^ARG LIBSIGNAL_VERSION=(v[0-9]+\.[0-9]+\.[0-9]+)$/\1/p' Dockerfile)
+          if [ -z "$version" ]; then echo "the Dockerfile names no version of libsignal"; exit 1; fi
+          echo "libsignal=$version" >> "$GITHUB_OUTPUT"
       - name: Cache libsignal_ffi
         id: libsignal
         uses: actions/cache@v4
         with:
           path: ~/libsignal-ffi
-          key: libsignal-ffi-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBSIGNAL_VERSION }}
+          key: libsignal-ffi-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.libsignal }}
       - name: Build libsignal_ffi
         if: steps.libsignal.outputs.cache-hit != 'true'
+        env:
+          LIBSIGNAL_VERSION: ${{ steps.version.outputs.libsignal }}
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake clang libclang-dev protobuf-compiler libprotobuf-dev
