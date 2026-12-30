@@ -2,6 +2,7 @@ package signal
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -13,9 +14,10 @@ import (
 var ErrBadChat = errors.New("not a chat reference")
 
 const (
-	userPrefix  = "signal:u:"
-	groupPrefix = "signal:g:"
-	pniPrefix   = "PNI:"
+	userPrefix    = "signal:u:"
+	groupPrefix   = "signal:g:"
+	messagePrefix = "signal:"
+	pniPrefix     = "PNI:"
 )
 
 // Chat is a private chat or a group. Its text form is its reference:
@@ -28,7 +30,11 @@ type Chat struct {
 	Group types.GroupIdentifier
 }
 
+// String returns "" for no chat at all.
 func (c Chat) String() string {
+	if c == (Chat{}) {
+		return ""
+	}
 	if c.Group != "" {
 		return groupPrefix + string(c.Group)
 	}
@@ -73,4 +79,27 @@ func parseGroupID(id string) (types.GroupIdentifier, error) {
 		return "", ErrBadChat
 	}
 	return group, nil
+}
+
+// libraryChat reads what the library calls a chat: the id of a person or of a group.
+// It returns the zero Chat for anything else.
+func libraryChat(id string) Chat {
+	if user, err := libsignalgo.ServiceIDFromString(id); err == nil {
+		if user.IsEmpty() {
+			return Chat{}
+		}
+		return Chat{User: user}
+	}
+	group, _ := parseGroupID(id)
+	return Chat{Group: group}
+}
+
+// messageRef is the reference of a message, signal:<author aci>:<ms>, or
+// signal:PNI:<uuid>:<ms> when only the PNI of its author is known. It is "" for an
+// unknown author.
+func messageRef(author libsignalgo.ServiceID, ms uint64) string {
+	if author.IsEmpty() {
+		return ""
+	}
+	return messagePrefix + author.String() + ":" + strconv.FormatUint(ms, 10)
 }

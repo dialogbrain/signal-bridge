@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 
 	"github.com/dialogbrain/signal-bridge/internal/control"
 	"github.com/dialogbrain/signal-bridge/internal/deliver"
@@ -112,7 +112,9 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 	intake := deliver.NewIntake(db, sender.Wake, log)
 	lost := func(ctx context.Context, accountID string, e signal.LostEnvelope) bool {
 		// Not through the intake, which tries for a minute.
-		if _, err := db.Append(ctx, lostEvent(accountID, e)); err != nil {
+		event := e.Event()
+		event.AccountID = accountID
+		if _, err := db.Append(ctx, event); err != nil {
 			log.Warn().Err(logid.Error(err)).Str("account", logid.Short(accountID)).Msg("The loss of an envelope is not recorded")
 			return false
 		}
@@ -125,7 +127,7 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 		Intake:          intake,
 		Control:         server,
 		Factory:         signal.NewFactory(db, lost, log),
-		Handle:          refuseData,
+		Handle:          signal.NewHandler(db, intake, sender, noAttachments, log).Handle,
 		PairState:       func(accountID string) signal.PairState { return b.pairer.State(accountID) },
 		CleanIncomplete: func(ctx context.Context) error { return b.pairer.CleanIncomplete(ctx) },
 		StopPairings:    func(ctx context.Context) error { return b.pairer.Shutdown(ctx) },
@@ -136,25 +138,8 @@ func newBridge(db *store.DB, cfg config, log zerolog.Logger) *bridge {
 	return b
 }
 
-// refuseData stands in until events are converted and stored: it confirms none
-// that carries data, so Signal keeps them all. Each of them ends its client, which
-// is connected again after ever longer pauses.
-func refuseData(_ context.Context, _ string, e events.SignalEvent) bool {
-	switch e.(type) {
-	case *events.QueueEmpty, *events.PrimaryDeviceSeen:
-		return true
-	}
-	return false
-}
-
-// lostEvent tells the receiver that a message, or something else, has come that
-// could not be handled. Nothing is known of it but its time.
-func lostEvent(accountID string, e signal.LostEnvelope) store.Event {
-	return store.Event{
-		AccountID: accountID, Kind: "message", DedupKey: "lost:" + e.ID, TS: e.SentAt,
-		Data: map[string]any{"kind": "undecryptable", "timestamp": e.SentAt.UnixMilli()},
-	}
-}
+// noAttachments names no attachment: none can be fetched yet.
+func noAttachments(*signalpb.AttachmentPointer) string { return "" }
 
 // run works until asked ends, and then stops everything in order. It also ends, with
 // an error, when it can no longer be sure to be the only process on the database.

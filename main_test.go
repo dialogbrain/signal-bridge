@@ -16,9 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
-	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 
-	"github.com/dialogbrain/signal-bridge/internal/signal"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -57,25 +55,6 @@ func TestConfig(t *testing.T) {
 	want.Listen, want.DeviceName = "127.0.0.1:9000", "My bridge"
 	if cfg, err := loadConfig(env(values)); err != nil || cfg != want {
 		t.Errorf("config = %+v, %v, want %+v", cfg, err, want)
-	}
-}
-
-func TestRefuseData(t *testing.T) {
-	for _, c := range []struct {
-		event events.SignalEvent
-		want  bool
-	}{
-		{&events.QueueEmpty{}, true},
-		{&events.PrimaryDeviceSeen{}, true},
-		{&events.ChatEvent{}, false},
-		{&events.Receipt{}, false},
-		{&events.DecryptionError{}, false},
-		{&events.ContactList{}, false},
-		{&events.ReadSelf{}, false},
-	} {
-		if got := refuseData(context.Background(), "a", c.event); got != c.want {
-			t.Errorf("refuseData(%T) = %v, want %v", c.event, got, c.want)
-		}
 	}
 }
 
@@ -354,14 +333,6 @@ func TestTimes(t *testing.T) {
 		if !strings.Contains(string(readme), said) {
 			t.Errorf("the README does not name %s", said)
 		}
-	}
-}
-
-func TestLostEvent(t *testing.T) {
-	sent := time.UnixMilli(1735689600000)
-	e := lostEvent("a", signal.LostEnvelope{ID: "id", SentAt: sent})
-	if e.AccountID != "a" || e.Kind != "message" || !strings.Contains(e.DedupKey, "id") || !e.TS.Equal(sent) || e.Data["kind"] != "undecryptable" {
-		t.Errorf("event = %+v", e)
 	}
 }
 

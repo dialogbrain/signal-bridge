@@ -7,7 +7,7 @@ This is an unofficial project. It is not affiliated with, endorsed by or
 supported by Signal Messenger or the Signal Technology Foundation.
 
 It is in early development: so far it creates its database, keeps linked accounts
-connected and answers `GET /live`.
+connected, posts what they receive and answers `GET /live`.
 
 ## Build
 
@@ -57,6 +57,37 @@ the old process runs at all: one that is frozen for longer than that, with its
 machine, and then goes on, is not covered.
 
 The bridge opens up to 71 connections to Postgres.
+
+## Events
+
+Each event is posted to `EVENTS_URL` as JSON, in order for each account, and again
+until the answer is a 2xx:
+
+    {"id":17,"account_id":"...","provider":"signal-bridge","event":"message",
+     "ts":"2025-01-01T00:00:00.000Z","source":"","data":{...}}
+
+`event` is `message`, `reaction`, `edit`, `delete`, `receipt`, `read_self`,
+`group_changed`, `identity_merged`, `logged_out` or `typing`. A typing notice is
+posted once, has no `id` and may be missed. What to know about `data`:
+
+- Signal has no message ids: a message is its author and its time in Unix
+  milliseconds. `message_ref` is `signal:<author>:<ms>`, and `chat` is
+  `signal:u:<author>` or `signal:g:<group id>`. An author is an ACI, or
+  `PNI:<uuid>` for somebody known by phone number only.
+- A person can appear under both ids. Join them by `author_aci`, `author_pni` and
+  `author_number`, which are empty when they are not known. `identity_merged` tells
+  of the same sooner, but not reliably.
+- `text` is left as Signal has it. Each of the `mentions` has the `aci` of a person
+  and its place, `start` and `length`, in UTF-16 code units. The text has the
+  character U+FFFC there, for the receiver to replace with a name.
+- An attachment with `"long_text": true` is the whole of a long text, of which
+  `text` is only the beginning.
+- `kind` of a `message` is `text`, `media`, `sticker`, `contact`, `view_once`
+  (without the file, which only the phone may show), `system` (see `system`),
+  `unsupported` (`unsupported_type` says what it is) or `undecryptable`.
+- After an `undecryptable` message the message itself may still come, with the same
+  `message_ref`, because the sender is asked for it again: replace the first with it.
+- `"data_incomplete": true` marks an event that could not be stored whole.
 
 ## Test
 

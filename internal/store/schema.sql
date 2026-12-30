@@ -83,13 +83,14 @@ CREATE TABLE IF NOT EXISTS sends (
     PRIMARY KEY (account_id, chat, ts)
 );
 
--- What a message sent to a chat has to carry.
+-- What a message sent to a chat has to carry. Senders choose these numbers, up to
+-- 2^32-1.
 CREATE TABLE IF NOT EXISTS chats (
     account_id     TEXT NOT NULL,
     chat           TEXT NOT NULL,
-    revision       INT NOT NULL DEFAULT 0,
-    expire_timer   INT NOT NULL DEFAULT 0,
-    expire_version INT NOT NULL DEFAULT 0,
+    revision       BIGINT NOT NULL DEFAULT 0,
+    expire_timer   BIGINT NOT NULL DEFAULT 0,
+    expire_version BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, chat)
 );
 
