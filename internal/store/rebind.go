@@ -19,22 +19,23 @@ var (
 //
 // The table locks make Rebind wait for transactions already writing, and their
 // rows move too. It waits at most 5 seconds for a lock: past that it fails,
-// having changed nothing, and can be tried again.
+// having changed nothing, and can be tried again. Inside a surrounding Txn that
+// limit stays in force until the Txn ends.
 //
 // Lock order: bindings, suspended, outbox, history_batches, sends, chats. Every
 // other transaction that writes more than one of these tables must write them in
 // this order, or it can deadlock with Rebind.
 //
-// The locks do nothing about later writes: the caller must have
-// stopped everything that writes for from or to (their Signal clients, senders
-// and imports) before calling, and must not start it again for from.
+// The locks do nothing about later writes: the caller must have stopped
+// everything that writes for from or to (their Signal clients, senders and
+// imports) before calling, and must not start it again for from.
 func (d *DB) Rebind(ctx context.Context, from, to string) error {
 	return d.Txn(ctx, func(ctx context.Context) error {
-		// Writers wait, readers do not. This comes first, so that every
-		// statement after it sees what those it waited for have committed.
 		if _, err := d.db.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
 			return fmt.Errorf("limit the wait for the locks: %w", err)
 		}
+		// Writers wait, readers do not. This comes before anything is read, so
+		// that every statement after it sees what those writers have committed.
 		if _, err := d.db.Exec(ctx, `
 			LOCK TABLE bindings, suspended, outbox, history_batches, sends, chats
 			  IN EXCLUSIVE MODE`); err != nil {

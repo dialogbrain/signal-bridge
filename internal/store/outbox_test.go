@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -77,11 +78,15 @@ func TestAppendChangesNothingOfAnExistingRow(t *testing.T) {
 	must(t, d.Retry(ctx, id, "down"))
 	row := func() []string {
 		return queryStrings(t, d,
-			`SELECT concat_ws(' ', id, payload, attempts, next_at, last_error, parked_at, created_at) FROM outbox`)
+			`SELECT concat_ws(' ', id, payload, attempts, next_at, last_error,
+			parked_at, delivered_at, created_at) FROM outbox`)
 	}
-	for _, state := range []string{"waiting", "parked"} {
-		if state == "parked" {
+	for _, state := range []string{"waiting", "parked", "delivered"} {
+		switch state {
+		case "parked":
 			must(t, d.Park(ctx, id, "refused"))
+		case "delivered":
+			must(t, d.Done(ctx, id))
 		}
 		before := row()
 		again, err := d.Append(ctx, Event{AccountID: "a", DedupKey: "k", Kind: "edit"})
@@ -162,7 +167,7 @@ func TestAppendWaitsForTheSameKey(t *testing.T) {
 				}
 				second <- id
 			}()
-			waitForLockWaiter(t, d, "transactionid")
+			waitForLockWaiter(t, d, "advisory")
 			close(end)
 
 			if err := <-first; err != nil && !errors.Is(err, undo) {
@@ -176,6 +181,74 @@ func TestAppendWaitsForTheSameKey(t *testing.T) {
 				t.Errorf("Next = %d, want %d", got, id)
 			}
 		})
+	}
+}
+
+// Ids of one account must become visible in order: were a later id committed
+// first, it would be delivered before the earlier one. Accounts do not wait for
+// each other.
+func TestAppendIsInCommitOrderPerAccount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	d := TestDB(t)
+	written, end := make(chan int64, 1), make(chan struct{})
+	first := make(chan error, 1)
+	go func() {
+		first <- d.Txn(ctx, func(ctx context.Context) error {
+			id, err := d.Append(ctx, Event{AccountID: "a", DedupKey: "k1"})
+			written <- id
+			<-end
+			return err
+		})
+	}()
+	firstID := <-written
+	second := make(chan int64, 1)
+	go func() {
+		id, err := d.Append(ctx, Event{AccountID: "a", DedupKey: "k2"})
+		if err != nil {
+			t.Errorf("Append: %v", err)
+		}
+		second <- id
+	}()
+	waitForLockWaiter(t, d, "advisory")
+	if _, err := d.Append(ctx, Event{AccountID: "b", DedupKey: "k3"}); err != nil {
+		t.Errorf("another account's Append: %v", err)
+	}
+	select {
+	case id := <-second:
+		t.Errorf("Append = %d while an earlier one of the account is not committed", id)
+	default:
+	}
+
+	close(end)
+	must(t, <-first)
+	if id := <-second; id <= firstID {
+		t.Errorf("second id = %d, first = %d", id, firstID)
+	}
+}
+
+// The time comes from the sender's phone, so it can be anything.
+func TestAppendTakesAnyTime(t *testing.T) {
+	d := TestDB(t)
+	for name, ts := range map[string]time.Time{
+		"zero":       {},
+		"year 1":     time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		"year 60000": time.Date(60000, 1, 1, 0, 0, 0, 0, time.UTC),
+		"earliest":   time.UnixMilli(math.MinInt64),
+		"latest":     time.UnixMilli(math.MaxInt64),
+	} {
+		_, err := d.Append(context.Background(), Event{AccountID: name, DedupKey: "k", TS: ts})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if e, _ := mustNext(t, d, name); !e.TS.Equal(ts) {
+			t.Errorf("%s: ts = %v, want %v", name, e.TS, ts)
+		}
+	}
+	kinds := queryStrings(t, d, `SELECT DISTINCT jsonb_typeof(payload->'ts') FROM outbox`)
+	if !slices.Equal(kinds, []string{"number"}) {
+		t.Errorf("stored ts is a %v, want a number", kinds)
 	}
 }
 

@@ -10,7 +10,8 @@ import (
 )
 
 // waitForLockWaiter returns once some session of the test database waits for a
-// lock of this type ("advisory", "relation").
+// lock of this type: "advisory" (LockACI, Append), "relation" (a table) or
+// "transactionid" (a row another transaction has written).
 func waitForLockWaiter(t *testing.T, d *DB, lockType string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

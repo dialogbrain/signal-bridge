@@ -3,7 +3,9 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,10 +39,12 @@ const (
 	deliveredKept = "24 hours"
 )
 
-// payload is what a row stores of an Event. The rest is in its columns.
+// payload is what a row stores of an Event. The rest is in its columns. TS is in
+// Unix milliseconds: time.Time has no JSON for a year past 9999, and the time
+// comes from the sender's phone.
 type payload struct {
 	Kind   string         `json:"kind"`
-	TS     time.Time      `json:"ts"`
+	TS     int64          `json:"ts"`
 	Source string         `json:"source"`
 	Data   map[string]any `json:"data"`
 }
@@ -48,25 +52,42 @@ type payload struct {
 // Append stores an event and returns its row's id. If the account has a row
 // with the same key, waiting, parked or delivered, that row's id is returned
 // and nothing changes.
+//
+// Appends for one account wait for each other until their transactions end, so
+// that its ids are committed in order: Next never meets an id lower than one it
+// has already passed. A transaction that appends for more than one account can
+// therefore deadlock with another that does.
 func (d *DB) Append(ctx context.Context, e Event) (int64, error) {
 	if e.DedupKey == "" {
 		return 0, ErrNoDedupKey
 	}
-	stored, err := encodePayload(payload{Kind: e.Kind, TS: e.TS.UTC(), Source: e.Source, Data: e.Data})
+	stored, err := encodePayload(payload{Kind: e.Kind, TS: e.TS.UnixMilli(), Source: e.Source, Data: e.Data})
 	if err != nil {
 		return 0, fmt.Errorf("encode the event: %w", err)
 	}
-	// The update changes nothing. It is there to return the existing row's id:
-	// DO NOTHING returns none, and a second statement could find it pruned.
 	var id int64
-	err = d.db.QueryRow(ctx, `
-		INSERT INTO outbox (account_id, dedup_key, payload) VALUES ($1, $2, $3)
-		ON CONFLICT (account_id, dedup_key) DO UPDATE SET dedup_key = excluded.dedup_key
-		RETURNING id`, e.AccountID, e.DedupKey, stored).Scan(&id)
+	err = d.Txn(ctx, func(ctx context.Context) error {
+		if _, err := d.db.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, appendLockKey(e.AccountID)); err != nil {
+			return err
+		}
+		// The update changes nothing. It is there to return the existing row's id:
+		// DO NOTHING returns none, and a second statement could find it pruned.
+		return d.db.QueryRow(ctx, `
+			INSERT INTO outbox (account_id, dedup_key, payload) VALUES ($1, $2, $3)
+			ON CONFLICT (account_id, dedup_key) DO UPDATE SET dedup_key = excluded.dedup_key
+			RETURNING id`, e.AccountID, e.DedupKey, stored).Scan(&id)
+	})
 	if err != nil {
 		return 0, fmt.Errorf("store the event: %w", err)
 	}
 	return id, nil
+}
+
+// appendLockKey is the key of the account's advisory lock in Append. The prefix
+// keeps it apart from the keys of LockACI, which hashes 16 bare bytes.
+func appendLockKey(accountID string) int64 {
+	sum := sha256.Sum256([]byte("outbox append:" + accountID))
+	return int64(binary.BigEndian.Uint64(sum[:8]))
 }
 
 func encodePayload(p payload) (string, error) {
@@ -103,7 +124,7 @@ func (d *DB) Next(ctx context.Context, accountID string) (*Event, time.Duration,
 	if err := dec.Decode(&p); err != nil {
 		return nil, 0, fmt.Errorf("decode event %d: %w", e.ID, err)
 	}
-	e.Kind, e.TS, e.Source, e.Data = p.Kind, p.TS, p.Source, p.Data
+	e.Kind, e.TS, e.Source, e.Data = p.Kind, time.UnixMilli(p.TS).UTC(), p.Source, p.Data
 	return &e, time.Duration(seconds * float64(time.Second)), nil
 }
 
