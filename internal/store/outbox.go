@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Event is one incoming event on its way to the control server.
@@ -21,7 +23,8 @@ type Event struct {
 	AccountID string
 	Kind      string
 	// DedupKey names the event within its account: the same event, received
-	// again, has the same key.
+	// again, has the same key. One that cannot be stored as it is, or is longer
+	// than 512 bytes, is stored as its hash, which is what Next answers.
 	DedupKey string
 	TS       time.Time
 	Source   string
@@ -30,11 +33,22 @@ type Event struct {
 	Data map[string]any
 }
 
-// ErrNoDedupKey: every event needs a dedup key.
-var ErrNoDedupKey = errors.New("the event has no dedup key")
+var (
+	// ErrNoDedupKey: every event needs a dedup key.
+	ErrNoDedupKey = errors.New("the event has no dedup key")
+	// ErrNotEncodable: Data has a value without a JSON form. See Encodable.
+	ErrNotEncodable = errors.New("the event's data cannot be encoded")
+	// ErrRefused: Postgres can never store this event's data, whatever its state.
+	ErrRefused = errors.New("the event's data cannot be stored")
+)
 
 const (
-	maxErrorBytes = 500
+	// maxKeyBytes keeps a key well within what an index entry can hold.
+	maxKeyBytes = 512
+	// maxPayloadBytes is far more than any event has, and far less than the size
+	// at which Postgres and its driver fail in ways not told from an outage.
+	maxPayloadBytes = 16 << 20
+	maxErrorBytes   = 500
 	// deliveredKept is how long a delivered row's dedup key is remembered.
 	deliveredKept = "24 hours"
 )
@@ -57,13 +71,16 @@ type payload struct {
 // that its ids are committed in order: Next never meets an id lower than one it
 // has already passed. A transaction that appends for more than one account can
 // therefore deadlock with another that does.
+//
+// ErrNotEncodable and ErrRefused are about this event: trying it again is no
+// use. Every other error is about the moment.
 func (d *DB) Append(ctx context.Context, e Event) (int64, error) {
 	if e.DedupKey == "" {
 		return 0, ErrNoDedupKey
 	}
 	stored, err := encodePayload(payload{Kind: e.Kind, TS: e.TS.UnixMilli(), Source: e.Source, Data: e.Data})
 	if err != nil {
-		return 0, fmt.Errorf("encode the event: %w", err)
+		return 0, err
 	}
 	var id int64
 	err = d.Txn(ctx, func(ctx context.Context) error {
@@ -75,9 +92,11 @@ func (d *DB) Append(ctx context.Context, e Event) (int64, error) {
 		return d.db.QueryRow(ctx, `
 			INSERT INTO outbox (account_id, dedup_key, payload) VALUES ($1, $2, $3)
 			ON CONFLICT (account_id, dedup_key) DO UPDATE SET dedup_key = excluded.dedup_key
-			RETURNING id`, e.AccountID, e.DedupKey, stored).Scan(&id)
+			RETURNING id`, e.AccountID, storedKey(e.DedupKey), stored).Scan(&id)
 	})
-	if err != nil {
+	if refusesTheRow(err) {
+		return 0, fmt.Errorf("%w: %w", ErrRefused, err)
+	} else if err != nil {
 		return 0, fmt.Errorf("store the event: %w", err)
 	}
 	return id, nil
@@ -90,14 +109,78 @@ func appendLockKey(accountID string) int64 {
 	return int64(binary.BigEndian.Uint64(sum[:8]))
 }
 
+// refusesTheRow says whether Postgres failed because of the values it was given:
+// SQLSTATE class 22 (data exception) or 54 (program limit exceeded).
+func refusesTheRow(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) &&
+		(strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "54"))
+}
+
+// storedKey returns the key as it is stored. One that Postgres or the index
+// cannot take is hashed: replacing characters could make two keys one.
+func storedKey(key string) string {
+	if len(key) <= maxKeyBytes && utf8.ValidString(key) && !strings.Contains(key, "\x00") {
+		return key
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(key)))
+}
+
 func encodePayload(p payload) (string, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", ErrNotEncodable, err)
+	}
+	// Marshal writes any depth of nesting, but what is nested too deep cannot be
+	// read back.
+	if !json.Valid(b) {
+		return "", fmt.Errorf("%w: nested too deep", ErrNotEncodable)
+	}
+	if len(b) > maxPayloadBytes {
+		return "", fmt.Errorf("%w: %d bytes", ErrRefused, len(b))
 	}
 	// jsonb refuses the escape of U+0000. Escaped backslashes are matched first,
 	// so that a backslash followed by the text "u0000" is left alone.
 	return strings.NewReplacer(`\\`, `\\`, `\u0000`, `\ufffd`).Replace(string(b)), nil
+}
+
+// maxSearchDepth is how many levels down Encodable looks for the very value that
+// has no JSON form. Below that a whole branch is given up.
+const maxSearchDepth = 8
+
+// Encodable returns a copy of data in which every value that has no JSON form is
+// nil. It looks into map[string]any and []any; any other type is one value.
+func Encodable(data map[string]any) map[string]any {
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		out[k] = encodable(v, maxSearchDepth)
+	}
+	return out
+}
+
+func encodable(v any, depth int) any {
+	if b, err := json.Marshal(v); err == nil && json.Valid(b) {
+		return v
+	}
+	if depth == 0 {
+		return nil
+	}
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, inner := range v {
+			out[k] = encodable(inner, depth-1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, inner := range v {
+			out[i] = encodable(inner, depth-1)
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 // Next returns the account's oldest event that is neither parked nor delivered,

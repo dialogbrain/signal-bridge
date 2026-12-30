@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
@@ -12,6 +15,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func mustAppend(t *testing.T, d *DB, account, key string) int64 {
@@ -108,6 +113,140 @@ func TestAppendNeedsADedupKey(t *testing.T) {
 	}
 	if e, _ := mustNext(t, d, "a"); e != nil {
 		t.Errorf("a row was stored: %+v", e)
+	}
+}
+
+// Every key can be stored, and two different keys never become one.
+func TestAppendTakesAnyKey(t *testing.T) {
+	d := TestDB(t)
+	random := make([]byte, 6000)
+	_, _ = rand.Read(random)
+	long := base64.StdEncoding.EncodeToString(random)
+	seen := map[int64]string{}
+	for name, key := range map[string]string{
+		"NUL":              "a\x00b",
+		"another NUL":      "a\x00\x00b",
+		"not UTF-8":        "a\xffb",
+		"also not UTF-8":   "a\xfeb",
+		"the replacement":  "a\ufffdb",
+		"long":             long,
+		"long, other end":  long + "x",
+		"513 bytes":        strings.Repeat("k", 513),
+		"512 bytes":        strings.Repeat("k", 512),
+		"512 bytes in all": strings.Repeat("é", 256),
+	} {
+		id, err := d.Append(context.Background(), Event{AccountID: "a", DedupKey: key})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if other, taken := seen[id]; taken {
+			t.Errorf("%s and %s became one event", name, other)
+		}
+		seen[id] = name
+		if again := mustAppend(t, d, "a", key); again != id {
+			t.Errorf("%s: the repeat got row %d, want %d", name, again, id)
+		}
+	}
+	kept := queryStrings(t, d, `SELECT count(*)::text FROM outbox WHERE dedup_key NOT LIKE 'sha256:%'`)
+	if !slices.Equal(kept, []string{"3"}) {
+		t.Errorf("%v keys were stored as they are, want 3", kept)
+	}
+}
+
+// What fails for ever because of the event is told from what fails now.
+func TestAppendNamesPermanentFailures(t *testing.T) {
+	d := TestDB(t)
+	deep := any("bottom")
+	for range 10_500 {
+		deep = []any{deep}
+	}
+	stackBreaker := any("bottom")
+	for range 9_900 {
+		stackBreaker = []any{stackBreaker}
+	}
+	mustExec(t, context.Background(), d, `ALTER DATABASE `+queryStrings(t, d, `SELECT current_database()`)[0]+
+		` SET max_stack_depth = '100kB'`)
+	d.db.RawDB.SetMaxIdleConns(0) // so that the setting is in force
+	for name, c := range map[string]struct {
+		value any
+		want  error
+	}{
+		"NaN":                     {math.NaN(), ErrNotEncodable},
+		"channel":                 {make(chan int), ErrNotEncodable},
+		"too deep to read back":   {deep, ErrNotEncodable},
+		"too deep for Postgres":   {stackBreaker, ErrRefused},
+		"number out of range":     {json.Number("1e999999"), ErrRefused},
+		"half a surrogate pair":   {json.RawMessage(`"\ud800"`), ErrRefused},
+		"more than 16 MiB":        {strings.Repeat("x", 17<<20), ErrRefused},
+		"a string of 15 MiB":      {strings.Repeat("x", 15<<20), nil},
+		"text that is not UTF-8":  {"\xff\x00", nil},
+		"a number of many digits": {json.Number("1e1000"), nil},
+	} {
+		_, err := d.Append(context.Background(), Event{AccountID: name, DedupKey: "k", Data: map[string]any{"v": c.value}})
+		if !errors.Is(err, c.want) {
+			t.Errorf("%s: Append = %v, want %v", name, err, c.want)
+			continue
+		}
+		if e, _ := mustNext(t, d, name); (e != nil) != (c.want == nil) {
+			t.Errorf("%s: Next = %v", name, e != nil)
+		}
+	}
+
+	passing := func(name string, err error) {
+		t.Helper()
+		if err == nil || errors.Is(err, ErrNotEncodable) || errors.Is(err, ErrRefused) {
+			t.Errorf("%s: Append = %v, want a passing failure", name, err)
+		}
+	}
+	event := Event{AccountID: "a", DedupKey: "k"}
+	passing("read-only", d.Txn(context.Background(), func(ctx context.Context) error {
+		mustExec(t, ctx, d, `SET TRANSACTION READ ONLY`)
+		_, err := d.Append(ctx, event)
+		return err
+	}))
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := d.Append(ended, event)
+	passing("ended context", err)
+}
+
+func TestRefusesTheRow(t *testing.T) {
+	for code, want := range map[string]bool{
+		"22003": true, "22021": true, "22P02": true, "22P05": true, "54000": true, "54001": true,
+		"08006": false, "25006": false, "40P01": false, "53100": false, "53200": false,
+		"55P03": false, "57014": false, "57P01": false, "58030": false, "42P01": false,
+	} {
+		if got := refusesTheRow(fmt.Errorf("wrapped: %w", &pgconn.PgError{Code: code})); got != want {
+			t.Errorf("%s: %v, want %v", code, got, want)
+		}
+	}
+	if refusesTheRow(nil) || refusesTheRow(errors.New("no connection")) {
+		t.Error("an error that is not from Postgres refuses the row")
+	}
+}
+
+func TestEncodable(t *testing.T) {
+	cycle := map[string]any{"x": 1}
+	cycle["a"], cycle["b"] = cycle, cycle
+	in := map[string]any{
+		"text": "kept", "n": math.Inf(1), "typed": []float64{1, math.NaN()}, "cycle": cycle,
+		"nested": map[string]any{"list": []any{1, func() {}, "kept"}},
+	}
+	got := Encodable(in)
+	delete(got, "cycle")
+	want := map[string]any{
+		"text": "kept", "n": nil, "typed": nil,
+		"nested": map[string]any{"list": []any{1, nil, "kept"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Encodable = %v, want %v", got, want)
+	}
+	if _, err := json.Marshal(Encodable(in)); err != nil {
+		t.Errorf("the copy still cannot be encoded: %v", err)
+	}
+	if in["n"] != math.Inf(1) {
+		t.Error("the original was changed")
 	}
 }
 
