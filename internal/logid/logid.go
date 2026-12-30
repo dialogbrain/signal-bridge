@@ -24,5 +24,10 @@ func Error(err error) error {
 	if err == nil {
 		return nil
 	}
-	return errors.New(uuids.ReplaceAllStringFunc(err.Error(), Short))
+	return errors.New(Text(err.Error()))
+}
+
+// Text returns text with every UUID in it shortened like Short does.
+func Text(text string) string {
+	return uuids.ReplaceAllStringFunc(text, Short)
 }

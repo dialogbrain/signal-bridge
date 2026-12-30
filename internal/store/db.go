@@ -7,9 +7,11 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/util/dbutil"
@@ -25,15 +27,20 @@ const (
 	maxOpenConns = 30
 	maxIdleConns = 5
 	maxLocks     = 20
+	// maxClientConns is for all Signal clients together.
+	maxClientConns = 20
+	closeWithin    = 5 * time.Second
 )
 
 // DB is the bridge's tables and the Signal library's, on one connection pool,
 // and the advisory locks, on another: a lock is held for minutes and must not
-// take a connection from the queries.
+// take a connection from the queries. The Signal clients have a third: see
+// DeviceKeys.
 type DB struct {
-	db     *dbutil.Database
-	locks  *sql.DB
-	signal *signalstore.Container
+	db      *dbutil.Database
+	locks   *sql.DB
+	clients *pgxpool.Pool
+	signal  *signalstore.Container
 }
 
 // Open connects to Postgres. Every connection looks only into Schema, whatever
@@ -56,15 +63,20 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+	clients, err := openClientPool(dsn)
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, err
+	}
 	locks := stdlib.OpenDB(*cfg)
 	locks.SetMaxOpenConns(maxLocks)
-	return &DB{db: db, locks: locks, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
+	return &DB{db: db, locks: locks, clients: clients, signal: signalstore.NewStore(db, dbutil.NoopLogger)}, nil
 }
 
-// Close closes both connection pools. A lock still held stays until it is
+// Close closes the connection pools. A lock still held stays until it is
 // unlocked or the process ends.
 func (d *DB) Close() error {
-	return errors.Join(d.locks.Close(), d.db.Close())
+	return errors.Join(closeClientPool(d.clients), d.locks.Close(), d.db.Close())
 }
 
 // Signal is the library's store of device keys and sessions.

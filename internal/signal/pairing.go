@@ -42,7 +42,8 @@ const (
 	CodeMissingCapability           = "missing_capability"
 	CodeLinkFailed                  = "link_failed"
 	// CodeCleaningUp: no pairing was started, because an earlier one of the
-	// account is still being undone. That takes about 3 minutes at most.
+	// account is still being undone, which takes about 3 minutes at most, or
+	// because the process has just started and CleanIncomplete is not over yet.
 	CodeCleaningUp = "cleaning_up"
 )
 
@@ -124,6 +125,7 @@ type Pairer struct {
 	work sync.WaitGroup
 
 	mu       sync.Mutex
+	cleaned  bool                // CleanIncomplete is over
 	attempts map[string]*attempt // the last one of each account
 }
 
@@ -184,11 +186,14 @@ func (p *Pairer) Start(ctx context.Context, accountID string) (PairState, error)
 	return a.state, nil
 }
 
-// begin returns the account's running attempt, or a new one, or nil while the last
-// one is being undone.
+// begin returns the account's running attempt, or a new one, or nil while an
+// earlier one is being undone.
 func (p *Pairer) begin(accountID string, suspended bool) *attempt {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.cleaned {
+		return nil
+	}
 	for id, a := range p.attempts {
 		if p.forgotten(a) {
 			delete(p.attempts, id)

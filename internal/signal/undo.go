@@ -62,8 +62,13 @@ func (p *Pairer) forget(ctx context.Context, aci uuid.UUID) error {
 // CleanIncomplete removes what pairings left that ended with the process: every
 // binding that is not ready, with its device and keys. Call it when the process
 // starts, before anything is connected. It goes on after an error and returns all
-// of them.
+// of them. No pairing starts before it has returned, whatever it returns.
 func (p *Pairer) CleanIncomplete(ctx context.Context) error {
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.cleaned = true
+	}()
 	bindings, err := p.db.List(ctx)
 	if err != nil {
 		return err

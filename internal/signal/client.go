@@ -3,8 +3,10 @@ package signal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
@@ -12,8 +14,33 @@ import (
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 )
 
-// ErrNotOnSignal: nobody can be found on Signal by this phone number.
-var ErrNotOnSignal = errors.New("the number is not on Signal")
+var (
+	// ErrNotOnSignal: nobody can be found on Signal by this phone number.
+	ErrNotOnSignal = errors.New("the number is not on Signal")
+	// ErrBadNumber: this is not a phone number in the international form, +1234567.
+	ErrBadNumber = errors.New("not an international phone number")
+	// ErrTooLarge: the file is larger than was said.
+	ErrTooLarge = errors.New("the file is too large")
+	// ErrNoHistory: the phone sends no history, now or later.
+	ErrNoHistory = errors.New("the phone sends no history")
+	// ErrStopped: the client is stopping or has stopped. A send that was running may
+	// have reached somebody.
+	ErrStopped = errors.New("the Signal client has stopped")
+	// ErrRateLimited is what every RateLimited is.
+	ErrRateLimited = errors.New("Signal wants fewer requests")
+)
+
+// RateLimited is Signal's refusal of a request because there were too many.
+type RateLimited struct {
+	// RetryAfter is how long to wait, 0 when Signal has not told.
+	RetryAfter time.Duration
+}
+
+func (e *RateLimited) Error() string {
+	return fmt.Sprintf("%v (retry after %v)", ErrRateLimited, e.RetryAfter)
+}
+
+func (e *RateLimited) Is(target error) bool { return target == ErrRateLimited }
 
 // Client is the connection of one linked device to Signal. It is connected once
 // and stopped once: to connect again, make another.
@@ -40,15 +67,25 @@ type Client interface {
 	// handler has ended by then, so the handler returns soon, answering false.
 	Stop() error
 
+	// Send sends to the chat of a reference: see Chat. It fails when Signal has taken
+	// the message for nobody. A message to the account itself, or to a group without
+	// other members, has nobody to reach: its Outcome is zero.
 	Send(ctx context.Context, chat string, c *signalpb.Content) (Outcome, error)
-	// Group returns a group at minRevision or later.
+	// Group returns a group, by its bare id, at minRevision or later. A Send that
+	// follows goes to the members returned here.
 	Group(ctx context.Context, gid string, minRevision uint32) (*Group, error)
 	Contact(ctx context.Context, aci uuid.UUID) (*Contact, error)
-	// Resolve finds the chat of a phone number, or ErrNotOnSignal.
+	// Resolve finds the chat of a phone number. It fails with ErrBadNumber,
+	// ErrNotOnSignal or a RateLimited.
 	Resolve(ctx context.Context, e164 string) (chat string, err error)
+	// Upload takes a file of at most size bytes, or fails with ErrTooLarge. The whole
+	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
+	// Download writes the decrypted file to f, which must be empty.
 	Download(ctx context.Context, p *signalpb.AttachmentPointer, f *os.File) error
-	// WaitHistory returns once the history the phone has offered is received.
+	// WaitHistory returns once the history the phone has offered is stored, or with
+	// ErrNoHistory. After any other error, a stop included, it can be called again,
+	// on another client too.
 	WaitHistory(ctx context.Context) error
 }
 

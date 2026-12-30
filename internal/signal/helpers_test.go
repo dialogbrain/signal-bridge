@@ -253,13 +253,15 @@ func newRig(t *testing.T) *rig {
 	return r
 }
 
-// pairer is another Pairer on the same database, as after a restart.
+// pairer is another Pairer on the same database, as after a restart. It pairs
+// without a CleanIncomplete.
 func (r *rig) pairer() *Pairer {
 	p := NewPairer(r.db, r, r, "the name", r.pairingEnded, zerolog.New(r.logs))
 	p.provision = r.library.provision
 	p.unlink = r.unlink
 	p.now = r.now
 	p.after = r.after
+	p.cleaned = true
 	return p
 }
 

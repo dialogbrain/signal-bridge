@@ -17,8 +17,15 @@ import (
 // roles) names the server.
 func TestDB(t *testing.T) *DB {
 	t.Helper()
-	ctx := context.Background()
-	d, err := Open(ctx, testDatabase(t))
+	d, _ := TestDBAddress(t)
+	return d
+}
+
+// TestDBAddress is TestDB for a test that needs the database's address too.
+func TestDBAddress(t *testing.T) (*DB, string) {
+	t.Helper()
+	ctx, address := context.Background(), testDatabase(t)
+	d, err := Open(ctx, address)
 	if err != nil {
 		t.Fatalf("open the test database: %v", err)
 	}
@@ -26,7 +33,21 @@ func TestDB(t *testing.T) *DB {
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatalf("migrate the test database: %v", err)
 	}
-	return d
+	return d, address
+}
+
+// TestLockTable lets nobody write to a table until unlock is called.
+func TestLockTable(t *testing.T, d *DB, table string) (unlock func()) {
+	t.Helper()
+	tx, err := d.db.RawDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	if _, err := tx.Exec(`LOCK TABLE ` + table + ` IN SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	return func() { _ = tx.Rollback() }
 }
 
 // TestExec runs one statement on a test database, for what DB has no method for.

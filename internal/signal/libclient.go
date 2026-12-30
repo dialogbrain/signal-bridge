@@ -1,0 +1,542 @@
+package signal
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"regexp"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
+
+	"github.com/dialogbrain/signal-bridge/internal/logid"
+	"github.com/dialogbrain/signal-bridge/internal/store"
+)
+
+const (
+	// clientStopWithin is how long one call of Stop may take.
+	clientStopWithin = 10 * time.Second
+	// sendGrace is how long a stop lets running sends finish. One that is cut may
+	// have reached some of a group and not the others.
+	sendGrace = 3 * time.Second
+	// answerGrace is how long a stop then waits for calls to tell their result.
+	answerGrace = 2 * time.Second
+	// refusalSettles is how soon after a refused sign-in the library ends the
+	// connection, if it was the device's own.
+	refusalSettles = 5 * time.Second
+	// endSettles is how long the library may take from closing its connection
+	// because of a lost link to saying so.
+	endSettles = 30 * time.Second
+
+	keysTimeout = 10 * time.Second
+)
+
+// closedForRate is the code with which Signal's contact discovery ends a
+// connection of somebody who has asked too often.
+const closedForRate = websocket.StatusCode(4008)
+
+var (
+	e164 = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
+
+	errStillStopping   = errors.New("the Signal library still uses the keys")
+	errNobodyReached   = errors.New("Signal has taken the message for nobody")
+	errSignInRefused   = errors.New("Signal refuses connections without a sign-in")
+	errOldGroup        = errors.New("Signal's server has an older revision of the group")
+	errTransferRefused = errors.New("the phone has not sent the history")
+)
+
+// libClient is the Client over the Signal library.
+//
+// # How Stop knows that nothing uses the keys any more
+//
+// The library starts goroutines that use the keys and that nobody can wait for:
+// the one that decrypts and handles incoming messages, and those it starts in
+// passing, to answer or send a retry request, to check the pre-keys, to sync the
+// storage, to upload pre-keys after a change of number. Its own StopReceiveLoops
+// waits for none of them.
+//
+// So Stop does not count goroutines, it takes the keys away from them. They live
+// in the database, and this client reaches them only through its
+// store.DeviceKeys. Once that is closed, every read or write that begins fails,
+// and Close returns when none is running. What a goroutine still has in memory
+// it can no longer store.
+//
+// That is safe in the middle of a step, too. Decrypting runs in one transaction,
+// from reading the session to storing it together with the plaintext: it is
+// committed as a whole before Close returns, or not at all, and then Signal,
+// which gets no confirmation, sends the message again. When encrypting, the
+// library stores the session in one statement before it gives out the
+// ciphertext: cut before it nothing was sent, cut after it a message number is
+// left out, which the protocol allows.
+type libClient struct {
+	lib     *signalmeow.Client
+	keys    *store.DeviceKeys
+	handler func(events.SignalEvent) bool
+	log     zerolog.Logger                       // for the library
+	after   func(time.Duration) <-chan time.Time // replaced by tests
+
+	// life is the context of everything the library does. Once cut is closed it has
+	// ended, and so have all that were made from it.
+	life context.Context
+	end  context.CancelFunc
+	cut  chan struct{}
+
+	handling  sync.Mutex // one event at a time
+	loggedOut chan error // the library has found out that the link is gone
+
+	// Set by Connect. The library's own fields can become nil at any time.
+	authed, unauthed *web.SignalWebsocket
+	grpc             *web.GRPCClient
+
+	// mu guards stopping and every Add on calls and sends.
+	mu       sync.Mutex
+	stopping bool
+	calls    sync.WaitGroup // all running calls of the methods
+	sends    sync.WaitGroup // those of them that send a message
+
+	stopped chan struct{}
+}
+
+// NewFactory returns the Factory of the clients that talk to Signal.
+func NewFactory(db *store.DB, log zerolog.Logger) Factory {
+	return func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), keysTimeout)
+		defer cancel()
+		// The same device again, on a handle that can be taken away from the library.
+		keys, err := db.OpenDevice(ctx, dev.ACI)
+		if err != nil {
+			return nil, err
+		}
+		return newLibClient(keys, handler, log.With().Str("account", logid.Short(accountID)).Logger()), nil
+	}
+}
+
+func newLibClient(keys *store.DeviceKeys, handler func(events.SignalEvent) bool, log zerolog.Logger) *libClient {
+	c := &libClient{
+		keys: keys, handler: handler, log: libraryLog(log), after: time.After,
+		cut: make(chan struct{}), stopped: make(chan struct{}), loggedOut: make(chan error, 1),
+	}
+	c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
+	c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
+	c.lib.SyncContactsOnConnect = true
+	return c
+}
+
+func (c *libClient) Connect(ctx context.Context) (<-chan Status, error) {
+	// Without the key of the storage the library asks the phone for it, and syncs
+	// when it comes.
+	syncStorage := c.keys.Device.MasterKey != nil
+	context.AfterFunc(ctx, c.end)
+	raw, err := c.lib.StartReceiveLoops(c.life)
+	c.authed, c.unauthed, c.grpc = c.lib.AuthedWS, c.lib.UnauthedWS, c.lib.GRPC
+	if err != nil {
+		return nil, errors.Join(err, c.Stop())
+	}
+	statuses := make(chan Status)
+	go c.follow(raw, statuses, syncStorage)
+	return statuses, nil
+}
+
+// follow passes the library's statuses on. It always takes them at once, however
+// slowly they are read here: the library waits for that.
+func (c *libClient) follow(raw <-chan signalmeow.SignalConnectionStatus, statuses chan<- Status, syncStorage bool) {
+	defer close(statuses)
+	var (
+		waiting []Status
+		ended   bool // no more statuses come
+		// refused is a sign-in that was refused, until it is known whose it was. The
+		// library reports the connection without a sign-in in the same way, but goes on
+		// after it; after the device's own it closes the channel. Only the device's own
+		// means that the link is gone.
+		refused *Status
+		settled <-chan time.Time
+	)
+	last := func(s Status) {
+		waiting, ended, refused, settled = append(waiting, s), true, nil, nil
+	}
+	for !ended || len(waiting) > 0 || raw != nil {
+		var next chan<- Status
+		var first Status
+		if len(waiting) > 0 {
+			next, first = statuses, waiting[0]
+		}
+		select {
+		case <-c.life.Done():
+			return
+		case next <- first:
+			waiting = waiting[1:]
+		case s, open := <-raw:
+			switch {
+			case !open:
+				raw = nil
+				if refused != nil {
+					last(*refused)
+				} else if !ended {
+					settled = c.after(endSettles)
+				}
+			case ended:
+			default:
+				if refused != nil {
+					waiting = append(waiting, Status{Event: Failed, Err: errSignInRefused})
+					refused, settled = nil, nil
+				}
+				status := statusOf(s)
+				if status.Event == LoggedOut {
+					refused, settled = &status, c.after(refusalSettles)
+					break
+				}
+				if status.Event == Connected && syncStorage {
+					syncStorage = false
+					c.lib.QueueStorageSync(c.life)
+				}
+				waiting = append(waiting, status)
+			}
+		case err := <-c.loggedOut:
+			last(Status{Event: LoggedOut, Err: err})
+		case <-settled:
+			settled = nil
+			if refused != nil {
+				waiting = append(waiting, Status{Event: Failed, Err: errSignInRefused})
+				refused = nil
+			} else {
+				ended = true
+			}
+		}
+	}
+}
+
+func statusOf(s signalmeow.SignalConnectionStatus) Status {
+	event := FatallyFailed
+	switch s.Event {
+	case signalmeow.SignalConnectionEventConnected:
+		event = Connected
+	case signalmeow.SignalConnectionEventDisconnected, signalmeow.SignalConnectionCleanShutdown:
+		event = Disconnected // the library connects again after both
+	case signalmeow.SignalConnectionEventLoggedOut:
+		event = LoggedOut
+	case signalmeow.SignalConnectionEventError:
+		event = Failed
+	}
+	return Status{Event: event, Err: s.Err}
+}
+
+// handle takes the library's events, which come from several goroutines.
+func (c *libClient) handle(e events.SignalEvent) bool {
+	if e, ok := e.(*events.LoggedOut); ok {
+		select {
+		case c.loggedOut <- e.Error:
+		default:
+		}
+		return true
+	}
+	stored := c.handleOne(e)
+	if !stored && c.ownMessage(e) {
+		// The library confirms a message the user has sent from another device whatever
+		// the handler says. It cannot once its context has ended, so it does not get the
+		// answer before. Whoever refuses an event has the client replaced, and Signal
+		// sends the message again to the next one.
+		<-c.cut
+	}
+	return stored
+}
+
+func (c *libClient) handleOne(e events.SignalEvent) bool {
+	c.handling.Lock()
+	defer c.handling.Unlock()
+	return c.life.Err() == nil && c.handler(e)
+}
+
+func (c *libClient) ownMessage(e events.SignalEvent) bool {
+	chat, ok := e.(*events.ChatEvent)
+	return ok && chat.Info.Sender == c.keys.Device.ACI
+}
+
+func (c *libClient) Stop() error {
+	c.mu.Lock()
+	first := !c.stopping
+	c.stopping = true
+	c.mu.Unlock()
+	if first {
+		go c.shutDown()
+	}
+	select {
+	case <-c.stopped:
+		return nil
+	case <-c.after(clientStopWithin):
+		return errStillStopping
+	}
+}
+
+// shutDown ends everything, however long it takes.
+func (c *libClient) shutDown() {
+	c.wait(&c.sends, sendGrace)
+	c.end()
+	close(c.cut)
+	var closing sync.WaitGroup
+	closing.Go(func() { _ = c.authed.Close() })
+	closing.Go(func() { _ = c.unauthed.Close() })
+	closing.Go(func() { _ = c.grpc.Close() })
+	c.keys.Close()
+	closing.Wait()
+	// A call that still runs has no keys, no connection and no context any more. It
+	// is not waited for beyond the grace: the library can lose the answer to a
+	// request that was begun while the connection closed, and wait for it for ever.
+	c.wait(&c.calls, answerGrace)
+	close(c.stopped)
+}
+
+func (c *libClient) wait(running *sync.WaitGroup, atMost time.Duration) {
+	over := make(chan struct{})
+	go func() {
+		running.Wait()
+		close(over)
+	}()
+	select {
+	case <-over:
+	case <-c.after(atMost):
+	}
+}
+
+// begin counts a call, unless the client is stopping.
+func (c *libClient) begin(groups ...*sync.WaitGroup) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return false
+	}
+	for _, g := range groups {
+		g.Add(1)
+	}
+	return true
+}
+
+// call runs one use of the library: with its context ended by Stop, a panic made
+// an error, and counted in kinds until it is over.
+func call[T any](
+	ctx context.Context, c *libClient, do func(ctx context.Context) (T, error), kinds ...*sync.WaitGroup,
+) (result T, err error) {
+	kinds = append(kinds, &c.calls)
+	if !c.begin(kinds...) {
+		return result, ErrStopped
+	}
+	ctx, cancel := context.WithCancel(c.log.WithContext(ctx))
+	unlink := context.AfterFunc(c.life, cancel)
+	type outcome struct {
+		result T
+		err    error
+	}
+	over := make(chan outcome, 1)
+	go func() {
+		var o outcome
+		func() {
+			defer recovered(&o.err)
+			o.result, o.err = do(ctx)
+		}()
+		unlink()
+		cancel()
+		over <- o
+		for _, kind := range kinds {
+			kind.Done()
+		}
+	}()
+	select {
+	case o := <-over:
+		return o.result, o.err
+	case <-c.stopped:
+	}
+	select {
+	case o := <-over:
+		return o.result, o.err
+	default:
+		return result, ErrStopped
+	}
+}
+
+func (c *libClient) Send(ctx context.Context, chat string, content *signalpb.Content) (Outcome, error) {
+	to, err := ParseChat(chat)
+	if err != nil {
+		return Outcome{}, err
+	}
+	return call(ctx, c, func(ctx context.Context) (Outcome, error) {
+		if to.Group != "" {
+			return groupOutcome(c.lib.SendGroupMessage(ctx, to.Group, content))
+		}
+		return privateOutcome(c.lib.SendMessage(ctx, to.User, content), to.User.UUID == c.keys.Device.ACI)
+	}, &c.sends)
+}
+
+func privateOutcome(result signalmeow.SendMessageResult, toSelf bool) (Outcome, error) {
+	switch {
+	case !result.WasSuccessful:
+		return Outcome{}, sendError(cmp.Or(result.Error, errNobodyReached))
+	case toSelf:
+		return Outcome{}, nil
+	}
+	return Outcome{Delivered: 1}, nil
+}
+
+func groupOutcome(result *signalmeow.GroupMessageSendResult, err error) (Outcome, error) {
+	if err != nil {
+		return Outcome{}, sendError(err)
+	}
+	o := Outcome{Delivered: len(result.SuccessfullySentTo), Missed: len(result.FailedToSendTo)}
+	if o.Delivered == 0 && o.Missed > 0 {
+		return Outcome{}, sendError(cmp.Or(result.FailureError(), errNobodyReached))
+	}
+	return o, nil // nobody at all: the group has no other member
+}
+
+func sendError(err error) error {
+	if errors.Is(err, signalmeow.ErrRateLimited) {
+		return &RateLimited{}
+	}
+	return err
+}
+
+func (c *libClient) Group(ctx context.Context, gid string, minRevision uint32) (*Group, error) {
+	id, err := parseGroupID(gid)
+	if err != nil {
+		return nil, err
+	}
+	return call(ctx, c, func(ctx context.Context) (*Group, error) {
+		group, _, err := c.lib.RetrieveGroupByID(ctx, id, minRevision)
+		if err != nil {
+			return nil, err
+		}
+		return groupOf(group, minRevision)
+	})
+}
+
+func groupOf(group *signalmeow.Group, minRevision uint32) (*Group, error) {
+	if group.Revision < minRevision {
+		return nil, errOldGroup
+	}
+	members := make([]uuid.UUID, len(group.Members))
+	for i, m := range group.Members {
+		members[i] = m.ACI
+	}
+	return &Group{
+		ID: string(group.GroupIdentifier), Revision: group.Revision, Title: group.Title, Members: members,
+	}, nil
+}
+
+func (c *libClient) Contact(ctx context.Context, aci uuid.UUID) (*Contact, error) {
+	return call(ctx, c, func(ctx context.Context) (*Contact, error) {
+		r, err := c.lib.ContactByACI(ctx, aci)
+		if err != nil {
+			return nil, err
+		}
+		return &Contact{
+			ACI: aci, Number: r.E164, Name: cmp.Or(r.ContactName, r.Nickname, r.Profile.Name, r.E164),
+		}, nil
+	})
+}
+
+func (c *libClient) Resolve(ctx context.Context, number string) (string, error) {
+	if !e164.MatchString(number) {
+		return "", ErrBadNumber
+	}
+	digits, err := strconv.ParseUint(number[1:], 10, 64)
+	if err != nil {
+		return "", ErrBadNumber
+	}
+	return call(ctx, c, func(ctx context.Context) (string, error) {
+		found, err := c.lib.LookupPhone(ctx, digits)
+		if err != nil {
+			return "", lookupError(err)
+		}
+		entry := found[digits]
+		if entry.ACI == uuid.Nil && entry.PNI == uuid.Nil {
+			return "", ErrNotOnSignal
+		}
+		// The library needs the number to send to somebody known by it alone, and may
+		// know more of the person than Signal tells.
+		person, err := c.keys.Device.RecipientStore.UpdateRecipientE164(ctx, entry.ACI, entry.PNI, number)
+		if err != nil {
+			return "", fmt.Errorf("store the number: %w", err)
+		}
+		return userChat(person.ACI, person.PNI).String(), nil
+	})
+}
+
+func lookupError(err error) error {
+	var limited signalmeow.ContactDiscoveryRateLimitError
+	if errors.As(err, &limited) {
+		return &RateLimited{RetryAfter: limited.RetryAfter}
+	}
+	// The library looks for this only while it connects.
+	var closed websocket.CloseError
+	if errors.As(err, &closed) && closed.Code == closedForRate {
+		var reason struct {
+			RetryAfter int64 `json:"retry_after"`
+		}
+		_ = json.Unmarshal([]byte(closed.Reason), &reason)
+		return &RateLimited{RetryAfter: time.Duration(reason.RetryAfter) * time.Second}
+	}
+	return err
+}
+
+func (c *libClient) Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error) {
+	if size > math.MaxUint32 {
+		return nil, ErrTooLarge
+	}
+	content, err := io.ReadAll(io.LimitReader(r, size+1))
+	if err != nil {
+		return nil, fmt.Errorf("read the file: %w", err)
+	} else if int64(len(content)) > size {
+		return nil, ErrTooLarge
+	}
+	return call(ctx, c, func(ctx context.Context) (*signalpb.AttachmentPointer, error) {
+		return c.lib.UploadAttachment(ctx, content)
+	})
+}
+
+func (c *libClient) Download(ctx context.Context, p *signalpb.AttachmentPointer, f *os.File) error {
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
+		_, err := signalmeow.DownloadAttachmentWithPointer(ctx, p, nil, f)
+		return struct{}{}, err
+	})
+	return err
+}
+
+func (c *libClient) WaitHistory(ctx context.Context) error {
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
+		archive, err := c.lib.WaitForTransfer(ctx)
+		if err == nil {
+			err = transferError(archive.Error)
+		}
+		if err == nil {
+			err = c.lib.FetchAndProcessTransfer(ctx, archive)
+		}
+		if errors.Is(err, signalmeow.ErrNoEphemeralBackupKey) {
+			err = ErrNoHistory
+		}
+		return struct{}{}, err
+	})
+	return err
+}
+
+// transferError is what the phone's answer means when it has sent no history.
+func transferError(answer string) error {
+	switch answer {
+	case "":
+		return nil
+	case signalmeow.TransferErrorContinueWithoutUpload:
+		return ErrNoHistory
+	}
+	return errTransferRefused
+}

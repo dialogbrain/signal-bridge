@@ -595,6 +595,23 @@ func TestEndedIsCalledOnce(t *testing.T) {
 	})
 }
 
+// It would find the pairing's row unfinished, and remove it.
+func TestNoPairingBeforeTheCleaning(t *testing.T) {
+	r := newRig(t)
+	r.Pairer.cleaned = false
+	r.wantState(t, r.start(t, "a"), StateFailed, CodeCleaningUp)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r.CleanIncomplete(ctx) == nil {
+		t.Error("no error")
+	}
+	if s := r.start(t, "a"); s.State != StatePending {
+		t.Errorf("state = %+v, want pending", s)
+	}
+	r.Cancel("a")
+	r.settle(t)
+}
+
 // Its client is to be started again.
 func TestFailedTakeOverNamesTheStoppedAccount(t *testing.T) {
 	r := newRig(t)
