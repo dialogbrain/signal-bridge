@@ -194,6 +194,7 @@ func newBridge(db *store.DB, cfg config, files media, log zerolog.Logger) *bridg
 		Handle:          signal.NewHandler(db, intake, sender, files.refs.Ref, log).Handle,
 		PairState:       func(accountID string) signal.PairState { return b.pairer.State(accountID) },
 		CleanIncomplete: func(ctx context.Context) error { return b.pairer.CleanIncomplete(ctx) },
+		CancelPairing:   func(accountID string) { b.pairer.Cancel(accountID) },
 		StopPairings:    func(ctx context.Context) error { return b.pairer.Shutdown(ctx) },
 		Unlink:          signal.Unlink,
 		Media:           signal.NewMedia(files.refs, files.spool, cfg.MaxInboundMedia),

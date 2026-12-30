@@ -2,7 +2,11 @@ package session
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
 	"github.com/dialogbrain/signal-bridge/internal/store"
@@ -101,4 +105,63 @@ func TestLogoutAndPairingDoNotLockEachOther(t *testing.T) {
 	unlock()
 	must(t, waitFor(t, loggedOut, "the logout"))
 	r.wantUnlinked(t, signal.Creds{ACI: aci, DeviceID: 3, Password: "new"})
+}
+
+// A code that is still open on some screen must not link an account its owner has just
+// removed, whether or not it has a link.
+func TestLogoutCancelsAnOpenPairing(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "linked")
+	r.linked(t, "logged out")
+	must(t, r.Logout("logged out"))
+	for account, want := range map[string]error{"linked": nil, "logged out": nil, "without a link": ErrUnknownAccount} {
+		state := signal.StatePending
+		r.set(func(h *hooks) {
+			h.pairing = func(string) string { return state }
+			h.cancel = func(cancelled string) {
+				if cancelled != account {
+					t.Errorf("the pairing of %s is cancelled, want that of %s", cancelled, account)
+				}
+				state = signal.StateFailed
+			}
+		})
+		if err := r.Logout(account); !errors.Is(err, want) {
+			t.Errorf("%s: error = %v, want %v", account, err, want)
+		}
+		if state != signal.StateFailed {
+			t.Errorf("%s: the pairing goes on", account)
+		}
+	}
+	if b := r.boundTo(t, "linked"); b.LoggedOutAt == nil {
+		t.Error("not logged out")
+	}
+}
+
+// Once the code is scanned nobody can say yet whether there will be a link.
+func TestLogoutDuringAScan(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprint("linked ", linked), func(t *testing.T) {
+			r := newRig(t)
+			if linked {
+				r.linked(t, "a")
+				r.connect(t, "a")
+			}
+			r.set(func(h *hooks) { h.pairing = func(string) string { return signal.StateScanned } })
+			wantErr(t, r.Logout("a"), ErrBusy)
+			r.wantUnlinked(t)
+			if linked {
+				r.wantLive(t, "a", 1)
+			}
+
+			r.set(func(h *hooks) { h.pairing = func(string) string { return signal.StatePaired } })
+			aci := uuid.New()
+			if linked {
+				aci = r.boundTo(t, "a").ACI
+			}
+			r.link(t, "a", aci, 3, "new")
+			must(t, r.Logout("a"))
+			r.wantUnlinked(t, signal.Creds{ACI: aci, DeviceID: 3, Password: "new"})
+			r.wantPassword(t, aci, "")
+		})
+	}
 }

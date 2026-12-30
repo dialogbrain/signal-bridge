@@ -222,7 +222,8 @@ minute and `rebind` two and a half: give them time.
   there is nothing to connect.
 - `logout` removes the device from the Signal account and deletes the keys. Events that wait are
   still delivered. It succeeds too when the account has no link, so be sure of the id. A pairing
-  that nobody has scanned yet goes on: cancel it before.
+  that nobody has scanned yet is cancelled. While one that was just scanned makes its link the
+  answer is 503 `busy`: repeat the `logout`.
 - `rebind` moves the link, the events and the history to the account `to`, which is confirmed
   and connected.
 

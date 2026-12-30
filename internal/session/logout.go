@@ -16,9 +16,13 @@ import (
 // binding stays, logged out, so that events that wait are still delivered. No
 // logged_out event is sent.
 //
+// A pairing of the account that nobody has scanned yet is cancelled, whatever comes after.
+// While one that was scanned makes its link, nothing is done and ErrBusy is returned: only
+// when it has ended is there a link to remove, or none.
+//
 // When the client does not stop or Signal does not unlink the device, nothing is
 // deleted, a client that ran is started again, and ErrNotStopped or ErrNotUnlinked is
-// returned. ErrBusy says that the link could not be looked at. When
+// returned. ErrBusy also says that the link could not be looked at. When
 // only the deletion fails the client stays stopped: Logout has to be repeated.
 // Logging out an account that is logged out does nothing.
 func (m *Manager) Logout(accountID string) error {
@@ -27,6 +31,10 @@ func (m *Manager) Logout(accountID string) error {
 		return err
 	}
 	defer end()
+	m.CancelPairing(accountID)
+	if m.pairing(accountID) {
+		return ErrBusy
+	}
 	b, err := m.readyBinding(accountID)
 	if err != nil || b.LoggedOutAt != nil {
 		return err

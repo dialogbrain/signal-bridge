@@ -201,6 +201,7 @@ type hooks struct {
 	unlink   func() error
 	control  func(account string) (exists, known bool)
 	pairing  func(account string) string // the state
+	cancel   func(account string)        // the pairing
 	clean    func() error
 	send     func(ctx context.Context, chat string, content *signalpb.Content) (signal.Outcome, error)
 	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
@@ -258,6 +259,7 @@ func newRig(t *testing.T) *rig {
 		unlink:   func() error { return nil },
 		control:  func(string) (bool, bool) { return true, true },
 		pairing:  func(string) string { return "" },
+		cancel:   func(string) {},
 		clean:    func() error { return nil },
 		send: func(context.Context, string, *signalpb.Content) (signal.Outcome, error) {
 			return signal.Outcome{Delivered: 1}, nil
@@ -283,6 +285,7 @@ func (r *rig) manager() *Manager {
 		PairState: func(account string) signal.PairState {
 			return signal.PairState{State: r.hooks().pairing(account)}
 		},
+		CancelPairing: func(account string) { r.hooks().cancel(account) },
 		CleanIncomplete: func(context.Context) error {
 			r.called("clean")
 			return r.hooks().clean()

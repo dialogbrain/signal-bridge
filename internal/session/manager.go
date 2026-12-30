@@ -91,10 +91,13 @@ type Deps struct {
 	// Handle takes an event of an account's client and says whether it is stored.
 	// ctx ends when the client is being stopped, which waits for Handle to return.
 	Handle func(ctx context.Context, accountID string, e events.SignalEvent) bool
-	// PairState and CleanIncomplete are those of the signal.Pairer, which needs the
+	// PairState, CleanIncomplete and CancelPairing are those of the signal.Pairer, which needs the
 	// Manager to be made and so comes after it.
 	PairState       func(accountID string) signal.PairState
 	CleanIncomplete func(ctx context.Context) error
+	// CancelPairing ends the account's pairing if nobody has scanned the code yet, and
+	// does nothing otherwise.
+	CancelPairing func(accountID string)
 	// StopPairings ends those nobody has scanned and waits for the others.
 	StopPairings func(ctx context.Context) error
 	// Unlink removes a device from its Signal account.

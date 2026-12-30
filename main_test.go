@@ -273,6 +273,7 @@ func TestRoutesOfTheAccounts(t *testing.T) {
 		{"POST", "/accounts/b/confirm", "", `{"ok":true}`},
 		{"POST", "/accounts/b/rebind", `{"to":"c"}`, `"not_ready"`},
 		{"GET", "/accounts/a/state", "", `"unknown_account"`},
+		{"POST", "/accounts/a/logout", "", `{"ok":true}`},
 	} {
 		if body := i.ask(t, "t", c[0], c[1], c[2]); !strings.Contains(body, c[3]) {
 			t.Errorf("%s %s = %s, want %s", c[0], c[1], body, c[3])

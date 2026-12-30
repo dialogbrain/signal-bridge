@@ -172,6 +172,36 @@ func TestCancelAfterTheScanDoesNothing(t *testing.T) {
 	r.wantState(t, r.State("a"), StatePaired, "")
 }
 
+// Whoever cancels must be able to go by the state: after "cancelled" there is no link.
+func TestCancelAtTheMomentOfTheScan(t *testing.T) {
+	r := newRig(t)
+	for i := range 20 {
+		account := fmt.Sprint("a", i)
+		d := device(t, uuid.New(), 2, account)
+		r.start(t, account)
+		scanned := make(chan struct{})
+		go func() {
+			defer close(scanned)
+			select {
+			case r.library.scans <- scan{device: d}:
+			case <-time.After(100 * time.Millisecond): // it was cancelled first
+			}
+		}()
+		time.Sleep(time.Duration(i) * 5 * time.Microsecond)
+		r.Cancel(account)
+		told := r.State(account)
+		<-scanned
+		r.settle(t)
+		if told.Code == CodeCancelled {
+			r.wantNoBinding(t, account)
+			r.wantPassword(t, d.ACI, "")
+		} else {
+			r.wantReady(t, account, d)
+		}
+	}
+	r.wantUnlinked(t)
+}
+
 func TestLibraryThatNeverFinishes(t *testing.T) {
 	r := newRig(t)
 	d := scan{device: device(t, uuid.New(), 2, "new"), written: make(chan struct{})}
