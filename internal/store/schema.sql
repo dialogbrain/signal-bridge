@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS chats (
     expire_version BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, chat)
 );
+-- Counts the changes of a row by what messages have told.
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS notes BIGINT NOT NULL DEFAULT 0;
 
 -- How often in a row the handler of events has panicked on an envelope of Signal.
 CREATE TABLE IF NOT EXISTS envelope_failures (

@@ -288,7 +288,7 @@ func (m *Manager) prepareChat(
 	if chat.Group == "" {
 		return timer{noted.Timer, noted.TimerVersion}, nil
 	}
-	group, err := m.readGroup(ctx, c, chatOf{accountID, chat.String()}, string(chat.Group), noted.Revision)
+	group, err := m.readGroup(ctx, c, chatOf{accountID, chat.String()}, string(chat.Group), noted)
 	switch {
 	case err != nil:
 		return timer{}, fmt.Errorf("read the group: %w", err)
@@ -311,11 +311,11 @@ type noSuchRevision struct {
 // readGroup reads a group at the noted revision, or at the server's if that is older.
 // Members can tell of any revision they like: one the server does not have must neither
 // close the group to the account nor make each of its sends ask the server.
-func (m *Manager) readGroup(ctx context.Context, c signal.Client, key chatOf, id string, noted uint32) (*signal.Group, error) {
-	if m.isMissing(key, noted) {
+func (m *Manager) readGroup(ctx context.Context, c signal.Client, key chatOf, id string, noted store.Chat) (*signal.Group, error) {
+	if m.isMissing(key, noted.Revision) {
 		return c.Group(ctx, id, 0)
 	}
-	group, err := c.Group(ctx, id, noted)
+	group, err := c.Group(ctx, id, noted.Revision)
 	if !errors.Is(err, signal.ErrOldGroup) {
 		return group, err
 	}
@@ -323,15 +323,18 @@ func (m *Manager) readGroup(ctx context.Context, c signal.Client, key chatOf, id
 	if group, err = c.Group(ctx, id, 0); err != nil {
 		return nil, err
 	}
-	m.mu.Lock()
-	m.missing[key] = noSuchRevision{noted, m.Now()}
-	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
 	defer cancel()
-	if err := m.DB.LowerRevision(ctx, key.accountID, key.chat, noted, group.Revision); err != nil {
+	lowered, err := m.DB.LowerRevision(ctx, key.accountID, key.chat, noted, group.Revision)
+	if err != nil {
 		m.Log.Warn().Err(logid.Error(err)).Str("account", logid.Short(key.accountID)).
 			Msg("A revision the group does not have stays noted")
+	} else if !lowered {
+		return group, nil // something was noted meanwhile: the next send asks the server again
 	}
+	m.mu.Lock()
+	m.missing[key] = noSuchRevision{noted.Revision, m.Now()}
+	m.mu.Unlock()
 	return group, nil
 }
 

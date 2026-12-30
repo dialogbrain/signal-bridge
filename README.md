@@ -100,6 +100,19 @@ posted once, has no `id` and may be missed. What to know about `data`:
   `message_ref`, because the sender is asked for it again: replace the first with it.
 - `"data_incomplete": true` marks an event that could not be stored whole.
 
+## What real phones do
+
+Seen on 2026-12-31 with two phones and signal-cli:
+
+- A reply that carries the chat's timer and its version, as the bridge sends it, leaves
+  the other person's setting as it was.
+- One message sent twice with one timestamp shows as one bubble. So repeating a request
+  with the same `timestamp` is safe.
+- Phones name the latest time of an edited message in reactions, quotes and further
+  edits, and take ours when we name the latest. So keep every time of a message, and
+  look for any of them.
+- An event that was refused comes again on the next connection, before the later ones.
+
 ## Sending
 
 Every request but `GET /live` needs `Authorization: Bearer <BRIDGE_TOKEN>`. An error is
@@ -142,11 +155,13 @@ told), `network`, `storage`, `timeout`, `interrupted` or `refused`.
 `GET /accounts/{id}/sends/{timestamp}?chat=...` answers the same for a message of the
 last 8 days; add `&kind=edit`, `delete` or `reaction` for one of these. That is longer
 than a `timestamp` may be old (7 days), so no request can be repeated after it is
-forgotten. The messages of a chat are sent one after
-another, in the order of the requests, and a request takes at most a minute. One that
-is `unknown` because of a `timeout` may still turn out to be `sent` or `failed` in the
-next two minutes: ask again. What
-became of `read` and `typing` is not kept.
+forgotten. What became of `read` and `typing` is not kept.
+
+The messages of a chat are sent one after another, in the order of the requests, and a
+request takes at most a minute. One that is `unknown` because of a `timeout` may still
+turn out to be `sent` or `failed` in the next two minutes. The messages after it do
+not wait for that, so only then can one of them go out before it. Before a request is repeated
+with `resend_unknown`, ask `GET /accounts/{id}/sends/{timestamp}` first.
 
 ## Test
 

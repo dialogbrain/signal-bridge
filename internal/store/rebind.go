@@ -119,7 +119,8 @@ var rebindStatements = []string{
 	    SET revision = greatest(t.revision, f.revision),
 	        expire_timer = CASE WHEN f.expire_version > t.expire_version
 	                            THEN f.expire_timer ELSE t.expire_timer END,
-	        expire_version = greatest(t.expire_version, f.expire_version)
+	        expire_version = greatest(t.expire_version, f.expire_version),
+	        notes = t.notes + 1
 	   FROM chats f
 	  WHERE f.account_id = $1 AND t.account_id = $2 AND f.chat = t.chat`,
 	`DELETE FROM chats f USING chats t

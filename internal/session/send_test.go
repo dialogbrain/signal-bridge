@@ -268,6 +268,34 @@ func TestRevisionNobodyHasIsAskedForOnceAMinute(t *testing.T) {
 	r.wantCalls(t, "group 100", "group 0", "send")
 }
 
+// The false revision hides the real one: it must not be lost with it.
+func TestRevisionNotedWhileAFalseOneIsLowered(t *testing.T) {
+	r := newSendRig(t)
+	ctx := context.Background()
+	must(t, r.db.NoteRevision(ctx, "a", groupChat, 100))
+	server := uint32(3)
+	r.set(func(h *hooks) {
+		h.group = func(_ context.Context, _ string, minRevision uint32) (*signal.Group, error) {
+			group := &signal.Group{Revision: server, Members: []uuid.UUID{r.aci}}
+			if minRevision == 0 && server == 3 {
+				server = 5
+				return group, r.db.NoteRevision(ctx, "a", groupChat, 5)
+			} else if minRevision > server {
+				return nil, signal.ErrOldGroup
+			}
+			return group, nil
+		}
+	})
+	r.takeCalls()
+	r.want(t, helloTo(groupChat, sentAt), "sent", "")
+	r.wantCalls(t, "group 100", "group 0", "send")
+	r.want(t, helloTo(groupChat, sentAt+1), "sent", "")
+	r.wantCalls(t, "group 100", "group 0", "send") // the server is asked, and has 5
+	if noted, err := r.db.Chat(ctx, "a", groupChat); err != nil || noted.Revision != 5 {
+		t.Errorf("noted %+v, %v, want revision 5", noted, err)
+	}
+}
+
 func TestTimerGoesWithEveryKind(t *testing.T) {
 	r := newSendRig(t)
 	must(t, r.db.Note(context.Background(), "a", peerChat, 0, 60, 7))

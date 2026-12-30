@@ -62,7 +62,7 @@ func TestEncryptedMessageReachesTheReceiver(t *testing.T) {
 		t.Errorf("posted %s\nwant   %s", got, want)
 	}
 	chat, err := r.db.Chat(context.Background(), "a", "signal:u:"+peer)
-	if err != nil || chat != (store.Chat{Timer: 60, TimerVersion: 2}) {
+	if chat.Notes = 0; err != nil || chat != (store.Chat{Timer: 60, TimerVersion: 2}) {
 		t.Errorf("chat = %+v, %v, want the timer of the message", chat, err)
 	}
 

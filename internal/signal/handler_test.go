@@ -199,7 +199,8 @@ func TestHandlerNotesTheChat(t *testing.T) {
 			r := newHandlerRig(t)
 			must(t, r.db.Note(context.Background(), "a", c.chat, before.Revision, before.Timer, before.TimerVersion))
 			r.handle(t, c.event, true)
-			if got, err := r.db.Chat(context.Background(), "a", c.chat); err != nil || got != c.want {
+			got, err := r.db.Chat(context.Background(), "a", c.chat)
+			if got.Notes = 0; err != nil || got != c.want {
 				t.Errorf("chat = %+v, %v, want %+v", got, err, c.want)
 			}
 		})
