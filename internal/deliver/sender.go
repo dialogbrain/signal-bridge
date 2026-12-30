@@ -27,7 +27,7 @@ const (
 	maxRequests    = 32
 	requestTimeout = 30 * time.Second
 	postNowTimeout = 5 * time.Second
-	// databaseTimeout bounds one call of the outbox.
+	// databaseTimeout bounds one call of the outbox, here and in Intake.
 	databaseTimeout = 10 * time.Second
 	// lookAgain is how long an account with nothing to post waits for a Wake.
 	lookAgain = time.Minute
@@ -94,8 +94,9 @@ type worker struct {
 	// needs a new worker.
 	ending bool
 	done   chan struct{}
-	// previous is the done of the worker this one replaces, or nil.
-	previous <-chan struct{}
+	// previous, guarded by Sender.mu, is the ending worker this one replaces and
+	// waits for, or nil.
+	previous *worker
 }
 
 // New returns a sender that posts to url with secret in X-Bridge-Secret.
@@ -121,7 +122,7 @@ func New(out Outbox, control Control, url, secret string, log zerolog.Logger) *S
 }
 
 // Start begins posting the account's events, unless that is running already.
-// While a Stop of the account is still waiting, the new goroutine waits too.
+// While an earlier goroutine of the account is ending, the new one waits for it.
 func (s *Sender) Start(accountID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,7 +133,9 @@ func (s *Sender) Start(accountID string) {
 	w := &worker{accountID: accountID, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	if old != nil {
-		w.previous = old.done
+		// It may be parking the events of an account that was gone and now is not.
+		old.cancel()
+		w.previous = old
 	}
 	s.workers[accountID] = w
 	go s.run(w)
@@ -151,9 +154,10 @@ func (s *Sender) Wake(accountID string) {
 	}
 }
 
-// Stop ends posting for the account. It returns when nothing of it runs any
-// more: a request that is out is waited for, at most its 30 seconds, and its
-// result is recorded. What is not delivered stays in the outbox.
+// Stop ends posting the account's outbox, and returns when that has ended. A
+// request that is out is waited for, at most its 30 seconds, and then its result
+// is written, which can take 10 seconds more. What is not delivered stays in the
+// outbox. A PostNow is not waited for and may still be running afterwards.
 func (s *Sender) Stop(accountID string) {
 	s.mu.Lock()
 	w := s.workers[accountID]
@@ -186,10 +190,12 @@ func (s *Sender) StopAll(ctx context.Context) error {
 	return nil
 }
 
-// stop needs Sender.mu.
+// stop ends the worker and those it waits for. It needs Sender.mu.
 func (w *worker) stop() {
-	w.ending = true
-	w.cancel()
+	for ; w != nil; w = w.previous {
+		w.ending = true
+		w.cancel()
+	}
 }
 
 // Prune removes what the outbox no longer needs: events delivered more than 24
@@ -220,9 +226,7 @@ func (s *Sender) PostNow(ctx context.Context, e store.Event) {
 
 func (s *Sender) run(w *worker) {
 	defer s.finish(w)
-	if w.previous != nil {
-		<-w.previous
-	}
+	s.awaitPrevious(w)
 	failures := 0
 	for w.ctx.Err() == nil {
 		posted, wait, err := s.postNext(w)
@@ -247,6 +251,19 @@ func (s *Sender) run(w *worker) {
 			}
 		}
 	}
+}
+
+func (s *Sender) awaitPrevious(w *worker) {
+	s.mu.Lock()
+	previous := w.previous
+	s.mu.Unlock()
+	if previous == nil {
+		return
+	}
+	<-previous.done
+	s.mu.Lock()
+	w.previous = nil
+	s.mu.Unlock()
 }
 
 func (s *Sender) finish(w *worker) {
@@ -318,21 +335,25 @@ func (s *Sender) confirmed(ctx context.Context, accountID string) (bool, error) 
 // goes on.
 func (s *Sender) record(w *worker, r *result) bool {
 	e, a := r.event, r.answer
+	// Once an event was posted its result is written even if the account is being
+	// stopped.
+	kept := context.WithoutCancel(w.ctx)
 	log := s.log.With().Int64("event_id", e.ID).Str("event", e.Kind).Logger()
 	switch {
 	case a.delivered():
-		return s.write(w, func(ctx context.Context) error { return s.out.Done(ctx, e.ID) })
+		return s.write(kept, w, func(ctx context.Context) error { return s.out.Done(ctx, e.ID) })
 
 	case a.status == http.StatusUnprocessableEntity && a.code == codeUnprocessable:
 		log.Error().Msg("Event parked: the receiver can never process it")
-		return s.write(w, func(ctx context.Context) error { return s.out.Park(ctx, e.ID, a.code) })
+		return s.write(kept, w, func(ctx context.Context) error { return s.out.Park(ctx, e.ID, a.code) })
 
 	case a.status == http.StatusGone && a.code == codeAccountGone && s.gone(w):
-		// From here on a Start is for an account that came back.
+		// From here on a Start is for an account that came back. It ends w.ctx, and
+		// with it the parking, which must not take the new events.
 		s.mu.Lock()
 		w.ending = true
 		s.mu.Unlock()
-		s.write(w, func(ctx context.Context) error {
+		s.write(w.ctx, w, func(ctx context.Context) error {
 			n, err := s.out.ParkAll(ctx, w.accountID, reasonGone)
 			if err == nil {
 				s.log.Warn().Str("account", logid.Short(w.accountID)).Int64("events", n).
@@ -344,7 +365,7 @@ func (s *Sender) record(w *worker, r *result) bool {
 
 	default:
 		log.Warn().Str("account", logid.Short(w.accountID)).Str("error", a.failure()).Msg("Event not delivered")
-		return s.write(w, func(ctx context.Context) error { return s.out.Retry(ctx, e.ID, a.failure()) })
+		return s.write(kept, w, func(ctx context.Context) error { return s.out.Retry(ctx, e.ID, a.failure()) })
 	}
 }
 
@@ -354,21 +375,26 @@ func (s *Sender) gone(w *worker) bool {
 	return known && !exists
 }
 
-// write repeats a write until it succeeds. It says false when the account was
-// stopped first, but tries at least once even then.
-func (s *Sender) write(w *worker, write func(ctx context.Context) error) bool {
-	for failures := 0; ; failures++ {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), databaseTimeout)
-		err := write(ctx)
+// write repeats a write until it succeeds, and says false when the account was
+// stopped first. Each attempt runs under ctx: one that outlives w.ctx gives the
+// write an attempt even when the account is already stopped.
+func (s *Sender) write(ctx context.Context, w *worker, write func(ctx context.Context) error) bool {
+	for failures := 0; ctx.Err() == nil; failures++ {
+		attempt, cancel := context.WithTimeout(ctx, databaseTimeout)
+		err := write(attempt)
 		cancel()
 		if err == nil {
 			return true
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		s.databaseFailed(w, err)
 		if !s.clock.sleep(w.ctx, databasePause(failures)) {
-			return false
+			break
 		}
 	}
+	return false
 }
 
 func (s *Sender) databaseFailed(w *worker, err error) {

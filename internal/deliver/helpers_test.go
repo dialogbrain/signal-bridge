@@ -100,13 +100,17 @@ func (c *fakeClock) look(t *testing.T) {
 	}
 }
 
-// testOutbox is the real store, except that a retry is due at once and that the
-// calls named in failures fail that many times first.
+// testOutbox is the real store, except that a retry is due at once, or after
+// the pauses in dueIn, and that the calls named in failures fail that many times
+// first.
 type testOutbox struct {
 	*store.DB
 	mu       sync.Mutex
 	failures map[string]int
+	dueIn    []time.Duration
 	pruned   []string
+	// parkAll, if set, replaces ParkAll.
+	parkAll func(ctx context.Context) error
 }
 
 var errDatabase = errors.New("the database is away")
@@ -140,7 +144,13 @@ func (o *testOutbox) Next(ctx context.Context, accountID string) (*store.Event, 
 		return nil, 0, err
 	}
 	e, _, err := o.DB.Next(ctx, accountID)
-	return e, 0, err
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var dueIn time.Duration
+	if e != nil && len(o.dueIn) > 0 {
+		dueIn, o.dueIn = o.dueIn[0], o.dueIn[1:]
+	}
+	return e, dueIn, err
 }
 
 func (o *testOutbox) Done(ctx context.Context, id int64) error {
@@ -167,6 +177,9 @@ func (o *testOutbox) Park(ctx context.Context, id int64, errText string) error {
 func (o *testOutbox) ParkAll(ctx context.Context, accountID, reason string) (int64, error) {
 	if err := o.fail("ParkAll"); err != nil {
 		return 0, err
+	}
+	if o.parkAll != nil {
+		return 0, o.parkAll(ctx)
 	}
 	return o.DB.ParkAll(ctx, accountID, reason)
 }

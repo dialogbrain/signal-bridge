@@ -2,6 +2,10 @@ package deliver
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -116,6 +120,100 @@ func TestAcceptGivesUpAndAsksToReconnect(t *testing.T) {
 	}
 	if logs := r.logs.String(); strings.Contains(logs, "private") {
 		t.Errorf("the log has data in it: %s", logs)
+	}
+}
+
+// A write that hangs must leave time for another on a new connection.
+func TestAcceptLimitsEachAttempt(t *testing.T) {
+	var limits []time.Duration
+	r := newIntakeRig(t)
+	r.Intake.out = appendFunc(func(ctx context.Context) error {
+		deadline, _ := ctx.Deadline()
+		limits = append(limits, time.Until(deadline))
+		return errDatabase
+	})
+	r.Accept(context.Background(), incoming)
+	if first := limits[0]; first <= 5*time.Second || first > 10*time.Second {
+		t.Errorf("the first attempt may take %v, want 10s", first)
+	}
+	if longest := slices.Max(limits); longest > 10*time.Second {
+		t.Errorf("an attempt may take %v, want at most 10s", longest)
+	}
+	if last := limits[len(limits)-1]; last > 4*time.Second {
+		t.Errorf("the last attempt may take %v, want what is left of the minute", last)
+	}
+}
+
+type appendFunc func(ctx context.Context) error
+
+func (f appendFunc) Append(ctx context.Context, _ store.Event) (int64, error) { return 0, f(ctx) }
+
+// One event that cannot be stored as it is must not stop its account: Signal
+// would send it again after every reconnect.
+func TestAcceptStoresWhatCannotBeStored(t *testing.T) {
+	random := make([]byte, 6000)
+	_, _ = rand.Read(random)
+	deep := any("bottom")
+	for range 10_500 {
+		deep = []any{deep}
+	}
+	const whole, lost = `{"text":"private words"}`, `{"data_incomplete":true}`
+	for name, c := range map[string]struct {
+		key  string
+		data map[string]any
+		want string
+	}{
+		"NUL in the key":          {"a\x00b", incoming.Data, whole},
+		"key that is not UTF-8":   {"a\xffb", incoming.Data, whole},
+		"long incompressible key": {base64.StdEncoding.EncodeToString(random), incoming.Data, whole},
+		"NaN":                     {"k", map[string]any{"text": "private words", "n": math.NaN()}, `{"data_incomplete":true,"n":null,"text":"private words"}`},
+		"a channel, further down": {"k", map[string]any{"list": []any{1, map[string]any{"c": make(chan int), "x": "y"}}}, `{"data_incomplete":true,"list":[1,{"c":null,"x":"y"}]}`},
+		"nested too deep to read": {"k", map[string]any{"deep": deep}, ""},
+		"number Postgres refuses": {"k", map[string]any{"n": json.Number("1e999999")}, lost},
+		"text Postgres refuses":   {"k", map[string]any{"t": json.RawMessage(`"\ud800"`)}, lost},
+		"both at once":            {"a\x00b", map[string]any{"n": json.Number("1e999999"), "c": make(chan int)}, lost},
+		"more than can be stored": {"k", map[string]any{"text": strings.Repeat("x", 17<<20)}, lost},
+		"text that is not UTF-8":  {"k", map[string]any{"t": "a\xff\x00"}, "{\"t\":\"a\ufffd\ufffd\"}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.confirmed(t, "a")
+			clock := newFakeClock()
+			in := NewIntake(r.db, r.Wake, func(string) { t.Error("onStuck was called") }, zerolog.New(r.logs))
+			in.clock = clock.clock()
+			bad := store.Event{AccountID: "a", Kind: "message", DedupKey: c.key, Data: c.data}
+			next := incoming
+			next.DedupKey = "next"
+			for _, e := range []store.Event{bad, bad, next} {
+				if !in.Accept(context.Background(), e) {
+					t.Fatal("Accept = false")
+				}
+			}
+			if pauses := clock.recorded(); len(pauses) != 0 {
+				t.Errorf("it was taken for an outage: pauses %v", pauses)
+			}
+			r.wantCounts(t, "a", 2, 0)
+
+			r.Start("a")
+			got := waitFor(t, r.receiver.got, "the event")
+			var body struct{ Data json.RawMessage }
+			must(t, json.Unmarshal([]byte(got.body), &body))
+			if c.want != "" && string(body.Data) != c.want {
+				t.Errorf("data = %.200s\nwant %s", body.Data, c.want)
+			}
+			incomplete := c.want == "" || strings.Contains(c.want, "data_incomplete")
+			if flag, _ := got.Data["data_incomplete"].(bool); got.Event != "message" || flag != incomplete {
+				t.Errorf("event %q, data_incomplete = %v, want %v", got.Event, flag, incomplete)
+			}
+			waitFor(t, r.receiver.got, "the next event")
+			logs := r.logs.String()
+			if incomplete != strings.Contains(logs, `{"level":"error","event":"message","message":`) {
+				t.Errorf("log = %s", logs)
+			}
+			if strings.Contains(logs, "private") {
+				t.Errorf("the log has data in it: %s", logs)
+			}
+		})
 	}
 }
 

@@ -73,6 +73,28 @@ func TestOrderHeldWhileFirstFails(t *testing.T) {
 	r.wantCounts(t, "a", 0, 0)
 }
 
+func TestNothingIsPostedBeforeItIsDue(t *testing.T) {
+	r := newRig(t)
+	r.confirmed(t, "a")
+	ids := r.add(t, "a", "1")
+	r.db.dueIn = []time.Duration{5 * time.Second, 2 * time.Minute}
+	pause := r.Sender.clock.after
+	r.Sender.clock.after = func(d time.Duration) <-chan time.Time {
+		if len(r.db.dueIn) == 0 && d != lookAgain {
+			t.Errorf("a pause of %v, want at most a minute", d)
+		}
+		r.receiver.nothingMore(t)
+		return pause(d)
+	}
+	r.Start("a")
+	// The second pause is cut to a minute: only such a pause is ended by look.
+	r.clock.look(t)
+	wantIDs(t, r.receiver.ids(t, 1), ids)
+	if got, want := r.clock.recorded(), []time.Duration{5 * time.Second}; !slices.Equal(got, want) {
+		t.Errorf("pauses before that minute = %v, want %v", got, want)
+	}
+}
+
 func TestOneAccountDoesNotWaitForAnother(t *testing.T) {
 	r := newRig(t)
 	r.confirmed(t, "slow")
@@ -299,6 +321,56 @@ func TestGoneAccountIsClosed(t *testing.T) {
 	ids = r.add(t, "a", "4")
 	r.Start("a")
 	wantIDs(t, r.receiver.ids(t, 1), ids)
+}
+
+// The account came back while its old goroutine is still busy parking: that must
+// neither take the new events nor hold up the new goroutine or a Stop.
+func TestAccountComesBackWhileItIsParked(t *testing.T) {
+	for name, hang := range map[string]bool{"between two attempts": false, "during an attempt": true} {
+		for _, then := range []string{"delivers", "stops"} {
+			t.Run(name+" "+then, func(t *testing.T) {
+				r := newRig(t)
+				r.confirmed(t, "a")
+				ids := r.add(t, "a", "1")
+				r.receiver.respond(func(request) (int, string) { return 410, `{"code":"account_gone"}` })
+				r.control = func(string) (bool, bool) { return false, true }
+				parking := make(chan struct{}, 10)
+				if hang {
+					r.db.parkAll = func(ctx context.Context) error {
+						parking <- struct{}{}
+						<-ctx.Done()
+						if !errors.Is(ctx.Err(), context.Canceled) {
+							t.Errorf("the attempt ended with %v, want it cancelled", ctx.Err())
+						}
+						return ctx.Err()
+					}
+				} else {
+					r.db.failures["ParkAll"] = 1
+				}
+				r.Sender.clock.after = func(d time.Duration) <-chan time.Time {
+					if d == lookAgain {
+						return r.clock.idle
+					}
+					parking <- struct{}{}
+					return nil // the pause after a failure never ends
+				}
+				r.Start("a")
+				waitFor(t, parking, "the events to be parked")
+				waitFor(t, r.receiver.got, "the first request")
+
+				r.receiver.respond(answers())
+				ids = append(ids, r.add(t, "a", "2")...)
+				r.Start("a")
+				if then == "stops" {
+					waitFor(t, inBackground(func() { r.Stop("a") }), "Stop")
+					return
+				}
+				wantIDs(t, r.receiver.ids(t, 2), ids)
+				r.clock.look(t)
+				r.wantCounts(t, "a", 0, 0)
+			})
+		}
+	}
 }
 
 func TestGoneButNotConfirmedIsTriedAgain(t *testing.T) {

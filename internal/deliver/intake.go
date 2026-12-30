@@ -2,6 +2,7 @@ package deliver
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,10 @@ const (
 	firstWritePause = 200 * time.Millisecond
 	maxWritePause   = 5 * time.Second
 	writeFor        = 60 * time.Second
+
+	// dataIncomplete is set to true in the data of an event that could not be
+	// stored whole.
+	dataIncomplete = "data_incomplete"
 )
 
 // Appender stores events. A *store.DB is one.
@@ -46,6 +51,11 @@ func NewIntake(out Appender, wake, onStuck func(accountID string), log zerolog.L
 // false and calls onStuck: Signal sends unconfirmed events again on a new
 // connection, not on this one. When ctx ends it answers false without onStuck.
 //
+// An event that can never be stored as it is does not count as a failed write:
+// it would come again after every reconnect and stop its account for good. It is
+// stored without the values that cannot be encoded or, when Postgres refuses it,
+// without its data; "data_incomplete" in the data says so.
+//
 // It must not be called inside a store.DB.Txn: a failed write ends the
 // transaction, and the sender would be woken before the event can be seen.
 func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
@@ -58,6 +68,7 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 	}
 	deadline := in.clock.now().Add(writeFor)
 	pause := firstWritePause
+	cleaned, emptied := false, false
 	for {
 		err := in.write(ctx, e, deadline.Sub(in.clock.now()))
 		if err == nil {
@@ -66,6 +77,20 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		notEncodable := errors.Is(err, store.ErrNotEncodable)
+		if notEncodable && !cleaned && !emptied {
+			cleaned = true
+			in.log.Error().Str("event", e.Kind).Msg("Event has values that cannot be encoded, stored without them")
+			e.Data = store.Encodable(e.Data)
+			e.Data[dataIncomplete] = true
+			continue
+		}
+		if (notEncodable || errors.Is(err, store.ErrRefused)) && !emptied {
+			emptied = true
+			in.log.Error().Str("event", e.Kind).Msg("Event has data that cannot be stored, stored without it")
+			e.Data = map[string]any{dataIncomplete: true}
+			continue
 		}
 		log.Warn().Err(err).Msg("Event not stored")
 		if !in.clock.sleep(ctx, min(pause, deadline.Sub(in.clock.now()))) {
@@ -82,9 +107,10 @@ func (in *Intake) Accept(ctx context.Context, e store.Event) bool {
 	}
 }
 
-// write tries once, for no longer than limit: a dead connection may never answer.
-func (in *Intake) write(ctx context.Context, e store.Event, limit time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, limit)
+// write tries once. A dead connection may never answer, so an attempt has its own
+// limit within the time that is left.
+func (in *Intake) write(ctx context.Context, e store.Event, left time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, min(left, databaseTimeout))
 	defer cancel()
 	_, err := in.out.Append(ctx, e)
 	return err
