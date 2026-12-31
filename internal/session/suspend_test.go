@@ -34,6 +34,19 @@ func TestSuspendSurvivesRestart(t *testing.T) {
 	}
 }
 
+// Until the link is made or refused the keys can still change.
+func TestSuspendedDuringAScan(t *testing.T) {
+	r := newRig(t)
+	r.linked(t, "a")
+	must(t, r.Suspend("a", ""))
+	for state, atRest := range map[string]bool{signal.StateScanned: false, signal.StatePending: true, signal.StateFailed: true} {
+		r.set(func(h *hooks) { h.pairing = isPairing("a", state) })
+		if s := r.state(t, "a"); s.Connected == atRest {
+			t.Errorf("during a pairing that is %s: %+v, want at rest: %v", state, s, atRest)
+		}
+	}
+}
+
 func TestSuspendedStateNeedsEmptyOutbox(t *testing.T) {
 	r, ctx := newRig(t), context.Background()
 	r.linked(t, "a")

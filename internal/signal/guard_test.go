@@ -153,6 +153,32 @@ func TestSuspendedAccountIsNotPaired(t *testing.T) {
 }
 
 // The running client has the old keys: they are not replaced under it.
+// The old client can take half a minute to stop. Whoever suspends the account meanwhile relies
+// on it that its keys stay as they are.
+func TestSuspendedWhileTheOldClientStops(t *testing.T) {
+	r := newRig(t)
+	old := device(t, uuid.New(), 2, "old")
+	r.linked(t, "a", old)
+	r.stop = func(string) error { return r.db.Suspend(context.Background(), "a", "moves") }
+	d := device(t, old.ACI, 3, "new")
+	r.wantState(t, r.pair(t, "a", d), StateFailed, CodeSuspended)
+	r.wantReady(t, "a", old)
+	r.wantUnlinked(t, d)
+}
+
+func TestTakenOverWhileSuspended(t *testing.T) {
+	r := newRig(t)
+	old := device(t, uuid.New(), 2, "old")
+	r.linked(t, "a", old)
+	r.control = func(string) (bool, bool) { return false, true }
+	r.stop = func(string) error { return r.db.Suspend(context.Background(), "a", "moves") }
+	d := device(t, old.ACI, 3, "new")
+	r.wantState(t, r.pair(t, "b", d), StateFailed, CodeAlreadyConnected)
+	r.wantReady(t, "a", old)
+	r.wantNoBinding(t, "b")
+	r.wantUnlinked(t, d)
+}
+
 func TestNothingIsWrittenWhenTheClientDoesNotStop(t *testing.T) {
 	for name, stop := range map[string]func(string) error{
 		"error": func(string) error { return errStop },

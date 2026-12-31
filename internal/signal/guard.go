@@ -163,10 +163,35 @@ func (g *guard) check(ctx context.Context, aci uuid.UUID) (*store.Binding, error
 	return nil, refusal(CodeAlreadyConnected)
 }
 
+// notSuspended checks once more, in the transaction that writes, what check has found long
+// before. Whoever suspends one of the accounts from then on waits for the end of that.
+func (g *guard) notSuspended(ctx context.Context, replaced *store.Binding) error {
+	if err := g.db.HoldSuspensions(ctx); err != nil {
+		return err
+	}
+	if suspended, err := g.db.Suspended(ctx, g.accountID); err != nil {
+		return err
+	} else if suspended {
+		return refusal(CodeSuspended)
+	}
+	if replaced == nil || replaced.AccountID == g.accountID {
+		return nil
+	}
+	if suspended, err := g.db.Suspended(ctx, replaced.AccountID); err != nil {
+		return err
+	} else if suspended {
+		return refusal(CodeAlreadyConnected)
+	}
+	return nil
+}
+
 // write stores the device and the binding, both or neither.
 func (g *guard) write(ctx context.Context, device *signalstore.DeviceData, stored *signalstore.Device, replaced *store.Binding) error {
 	g.tried = true
 	err := g.db.Txn(ctx, func(ctx context.Context) error {
+		if err := g.notSuspended(ctx, replaced); err != nil {
+			return err
+		}
 		if replaced != nil && replaced.AccountID != g.accountID {
 			if err := g.db.Unbind(ctx, replaced.AccountID); err != nil {
 				return err

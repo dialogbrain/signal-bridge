@@ -224,7 +224,8 @@ minute and `rebind` two and a half: give them time.
   itself after a loss, and all accounts when it starts. `disconnect` keeps the link, but lasts
   only until the bridge starts again.
 - `suspend` stops the account until `resume`, also over a restart, and it can be neither
-  connected nor paired. An account without a link can be suspended too. It is at rest when its
+  connected nor paired: a pairing that is about to make a link then fails. An account without a
+  link can be suspended too. It is at rest when its
   `state` says that it is not `connected` and has no `pending_events`. `resume` succeeds also if
   there is nothing to connect.
 - `logout` removes the device from the Signal account and deletes the keys. Events that wait are

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/dialogbrain/signal-bridge/internal/signal"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -56,7 +57,8 @@ type Health struct {
 // pending events.
 type State struct {
 	Suspended bool `json:"suspended"`
-	// Connected stays true for a suspended account until its client has stopped.
+	// Connected stays true for a suspended account until its client has stopped, and until a
+	// link that was being made is made or refused.
 	Connected     bool  `json:"connected"`
 	Confirmed     bool  `json:"confirmed"`
 	PendingEvents int64 `json:"pending_events"`
@@ -116,7 +118,7 @@ func (m *Manager) State(ctx context.Context, accountID string) (State, error) {
 		return State{}, err
 	}
 	running, connected, _ := m.status(accountID)
-	s.Connected = connected || s.Suspended && running
+	s.Connected = connected || s.Suspended && (running || m.PairState(accountID).State == signal.StateScanned)
 	b, err := m.DB.ByAccount(ctx, accountID)
 	if err != nil && !errors.Is(err, store.ErrNoBinding) {
 		return State{}, err

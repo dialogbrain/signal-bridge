@@ -33,3 +33,24 @@ func TestSuspendAndUnsuspend(t *testing.T) {
 		t.Errorf("Suspended = %v, %v, want false", suspended, err)
 	}
 }
+
+// A suspension that comes while keys are written waits for that, and so does its caller.
+func TestHoldSuspensions(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	must(t, d.Suspend(ctx, "b", ""))
+	suspended := make(chan error, 1)
+	err := d.Txn(ctx, func(ctx context.Context) error {
+		must(t, d.HoldSuspensions(ctx))
+		if is, err := d.Suspended(ctx, "b"); err != nil || !is {
+			t.Errorf("suspended = %v, %v", is, err)
+		}
+		go func() { suspended <- d.Suspend(context.Background(), "a", "") }()
+		TestWaitForLockWaiter(t, d, "relation")
+		if is, err := d.Suspended(ctx, "a"); err != nil || is {
+			t.Errorf("suspended = %v, %v, want not yet", is, err)
+		}
+		return nil
+	})
+	must(t, err)
+	must(t, <-suspended)
+}

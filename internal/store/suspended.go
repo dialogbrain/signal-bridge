@@ -16,6 +16,18 @@ func (d *DB) Suspended(ctx context.Context, accountID string) (bool, error) {
 	return suspended, nil
 }
 
+// HoldSuspensions keeps every suspension that begins from now on waiting until the surrounding
+// Txn ends: what Suspended answers in it holds until then. It has to come before anything that
+// writes to the bindings, whose place in the lock order of Rebind it keeps.
+func (d *DB) HoldSuspensions(ctx context.Context) error {
+	for _, statement := range []string{`LOCK TABLE bindings IN ROW EXCLUSIVE MODE`, `LOCK TABLE suspended IN SHARE MODE`} {
+		if _, err := d.db.Exec(ctx, statement); err != nil {
+			return fmt.Errorf("hold the suspensions: %w", err)
+		}
+	}
+	return nil
+}
+
 // Suspend marks the account suspended, whether or not anything is known of it. An
 // account that is suspended already gets the new reason and keeps its time.
 func (d *DB) Suspend(ctx context.Context, accountID, reason string) error {
