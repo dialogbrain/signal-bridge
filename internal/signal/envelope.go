@@ -93,7 +93,9 @@ func (c *libClient) envelope(ctx context.Context, envelope *signalpb.Envelope, h
 	if err := c.guarded(ctx, e, handle); err != nil {
 		return err
 	}
-	if failures.Any() {
+	// For some envelopes, such as those with the user's own messages, the library does not tell
+	// that the handler has refused. The client's life has ended then.
+	if failures.Any() && c.life.Err() == nil {
 		c.forgetEnvelope(e)
 	}
 	return nil

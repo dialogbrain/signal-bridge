@@ -469,6 +469,11 @@ func TestEnvelopeTheHandlerPanicsOn(t *testing.T) {
 		"a message": {
 			func(t *testing.T, r *clientRig) *signalpb.Envelope { return r.fromPeer(t, "hello") }, panics("hello"),
 		},
+		"a message the user has sent from the phone": { // the library does not look at the handler's answer
+			func(t *testing.T, r *clientRig) *signalpb.Envelope {
+				return r.fromPhone(t, r.sentTo(text("hello").GetDataMessage()))
+			}, panics("hello"),
+		},
 		"somebody's delivery receipt": {func(t *testing.T, r *clientRig) *signalpb.Envelope {
 			return r.delivered(t, r.peer, 1735689600000, math.MaxUint64)
 		}, panicsOnReceipts},
