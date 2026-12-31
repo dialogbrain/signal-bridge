@@ -13,6 +13,7 @@ FROM golang:1.27.5-alpine3.24 AS build
 RUN apk add --no-cache git build-base zlib-dev
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party/mautrix-signal/go.mod third_party/mautrix-signal/
 RUN go mod download
 COPY --from=libsignal-ffi /libsignal_ffi.a /usr/local/lib/libsignal_ffi.a
 COPY . .

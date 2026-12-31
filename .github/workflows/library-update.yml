@@ -23,6 +23,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       branch: ${{ steps.check.outputs.branch }}
       libsignal: ${{ steps.raise.outputs.libsignal }}
+      rejected: ${{ steps.raise.outputs.rejected }}
       commit: ${{ steps.raise.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
@@ -52,13 +53,15 @@ jobs:
           VERSION: ${{ steps.check.outputs.version }}
           BRANCH: ${{ steps.check.outputs.branch }}
         run: |
-          libsignal=$(go run ./cmd/libupdate raise "$VERSION")
+          # Our own changes that do not apply any more are left out. The tests fail then, and
+          # the pull request says which they are.
+          go run ./cmd/libupdate raise "$VERSION" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
-          git commit -m "Update mautrix-signal to $VERSION" -- go.mod go.sum Dockerfile internal/version/library.go
+          git add -- go.mod go.sum Dockerfile internal/version/library.go third_party
+          git commit -m "Update mautrix-signal to $VERSION"
           git push --force origin "$BRANCH"
-          echo "libsignal=$libsignal" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   # The pull request starts no workflow, because a workflow opens it. So it is tested here.
@@ -93,8 +96,9 @@ jobs:
           BRANCH: ${{ needs.raise.outputs.branch }}
           LIBSIGNAL: ${{ needs.raise.outputs.libsignal }}
           RESULT: ${{ needs.test.result }}
+          REJECTED: ${{ needs.raise.outputs.rejected }}
         run: |
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          text=$(go run ./cmd/libupdate text "$VERSION" "$LIBSIGNAL" "$RESULT" "$url")
+          text=$(go run ./cmd/libupdate text "$VERSION" "$LIBSIGNAL" "$RESULT" "$url" "$REJECTED")
           gh pr create --base main --head "$BRANCH" \
             --title "$(head -n 1 <<< "$text")" --body "$(tail -n +3 <<< "$text")"

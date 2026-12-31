@@ -3,7 +3,13 @@ package version
 
 import "runtime/debug"
 
-const libraryPath = "go.mau.fi/mautrix-signal"
+const (
+	libraryPath = "go.mau.fi/mautrix-signal"
+	// carriedPath is where go.mod takes the library from. A directory has no version of its
+	// own: it is a copy of the release that go.mod requires, which a test of cmd/libupdate
+	// makes sure of.
+	carriedPath = "./third_party/mautrix-signal"
+)
 
 // Library is the version of the Signal library, "unknown" when the build does not tell.
 func Library() string {
@@ -18,7 +24,7 @@ func libraryOf(info *debug.BuildInfo) string {
 		if m.Path != libraryPath {
 			continue
 		}
-		if m.Replace != nil {
+		if m.Replace != nil && m.Replace.Path != carriedPath {
 			m = m.Replace
 		}
 		if m.Version != "" {

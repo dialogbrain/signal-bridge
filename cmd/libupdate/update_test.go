@@ -45,17 +45,22 @@ func TestNewest(t *testing.T) {
 }
 
 func TestRequired(t *testing.T) {
-	const block = "module x\n\nrequire (\n\texample.com/a v1.0.0\n\tgo.mau.fi/mautrix-signal v0.2612.0\n)\n"
+	const (
+		block   = "module x\n\nrequire (\n\texample.com/a v1.0.0\n\tgo.mau.fi/mautrix-signal v0.2612.0\n)\n"
+		carried = "\nreplace go.mau.fi/mautrix-signal => ./third_party/mautrix-signal\n"
+	)
 	for name, mod := range map[string]string{
-		"block": block, "line": "module x\n\nrequire go.mau.fi/mautrix-signal v0.2612.0\n",
+		"block": block + carried, "line": "module x\n\nrequire go.mau.fi/mautrix-signal v0.2612.0\n" + carried,
 	} {
 		if got, err := required(mod); err != nil || got != "v0.2612.0" {
 			t.Errorf("%s: %q, %v, want v0.2612.0", name, got, err)
 		}
 	}
 	for name, mod := range map[string]string{
-		"none": "module x\n", "no release": strings.Replace(block, "v0.2612.0", "v0.0.0-20261216133301-1082e163983e", 1),
+		"none": "module x\n" + carried, "no release": strings.Replace(block, "v0.2612.0", "v0.0.0-20261216133301-1082e163983e", 1) + carried,
+		"not carried":       block,
 		"replaced":          block + "\nreplace go.mau.fi/mautrix-signal => ../fork\n",
+		"replaced twice":    block + carried + carried,
 		"replaced in block": block + "\nreplace (\n\tgo.mau.fi/mautrix-signal v0.2612.0 => example.com/fork v1.0.0\n)\n",
 	} {
 		_, err := required(mod)
@@ -200,23 +205,71 @@ func TestCheck(t *testing.T) {
 	wantErr(t, "go has failed", err)
 }
 
+// released makes a release of the library in a module cache, and the go command that downloads
+// it. change can spoil what that tells.
+func released(t *testing.T, version string) (dir string, download goCommand, change func(old, new string)) {
+	t.Helper()
+	dir = library(t, "v0.999.1", "0_999_1")
+	for path, content := range map[string]string{
+		"go.mod": "module " + libraryPath + "\n", "LICENSE": "license\n", "LICENSE.exceptions": "more\n", "README.md": "not carried\n",
+		"pkg/signalmeow/a.go": "package signalmeow\n\nconst a = 1\n\nconst c = 3\n", "pkg/signalmeow/b.go": "package signalmeow\n\nconst b = 1\n",
+	} {
+		put(t, filepath.Join(dir, path), content)
+	}
+	info := filepath.Join(t.TempDir(), "info")
+	put(t, info, `{"Version":"`+version+`","Time":"2099-12-05T10:00:00Z"}`)
+	answer := `{"Path":"` + libraryPath + `","Version":"` + version + `","Info":"` + info + `","Dir":"` + dir + `"}`
+	return dir, func(args ...string) (string, error) {
+		if got := strings.Join(args, " "); got != "mod download -json "+libraryPath+"@"+version {
+			t.Errorf("go %s", got)
+		}
+		return answer, nil
+	}, func(old, new string) { answer = strings.Replace(answer, old, new, 1) }
+}
+
+func put(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRaise(t *testing.T) {
 	repository(t)
-	dir := library(t, "v0.999.1", "0_999_1")
-	answer := `{"Path":"` + libraryPath + `","Version":"v0.9912.0","Time":"2099-12-05T10:00:00Z","Dir":"` + dir + `"}`
+	before, download, _ := released(t, "v0.9911.0")
+	// Two changes and a file of our own, made to an earlier release.
+	put(t, "go.mod", strings.Replace(readFile(t, "go.mod"), "mautrix-signal v0.", "mautrix-signal v0.9911.0 // v0.", 1))
+	if err := carry(moduleRelease{Version: "v0.9911.0", Dir: before}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, carriedPath+"/pkg/signalmeow/a.go", "package signalmeow\n\nconst a = 1\n\nconst c = 4\n")
+	put(t, carriedPath+"/pkg/signalmeow/b.go", "package signalmeow\n\nconst b = 2\n")
+	put(t, carriedPath+"/pkg/signalmeow/own.go", "package signalmeow\n")
+	put(t, patchesPath+"/old.patch", "of no use\n")
+	if err := writePatches(download); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := filesIn(patchesPath, "."); err != nil || strings.Join(list, " ") != "signalmeow-a.go.patch signalmeow-b.go.patch signalmeow-own.go.patch" {
+		t.Fatalf("patches = %q, %v", list, err)
+	}
+
 	var called []string
 	run := func(args ...string) (string, error) {
 		called = append(called, strings.Join(args, " "))
-		if args[0] == "list" {
-			return answer, nil
-		}
 		return "", nil
 	}
-	got, err := raise(run, "v0.9912.0")
-	if err != nil || got != "v0.999.1" {
-		t.Errorf("raise = %q, %v, want v0.999.1", got, err)
+	dir, download, change := released(t, "v0.9912.0")
+	put(t, filepath.Join(dir, "pkg/signalmeow/a.go"), "package signalmeow\n\n// New.\n\nconst a = 1\n\nconst c = 3\n")
+	put(t, filepath.Join(dir, "pkg/signalmeow/b.go"), "package signalmeow\n\nconst b = 7\n")
+	put(t, carriedPath+"/pkg/signalmeow/gone.go", "package signalmeow\n")
+	got, err := raise(run, download, "v0.9912.0")
+	if err != nil || got != "libsignal=v0.999.1\nrejected=signalmeow-b.go.patch\n" {
+		t.Errorf("raise = %q, %v", got, err)
 	}
-	if want := "get " + libraryPath + "@v0.9912.0|mod tidy|list -m -json " + libraryPath; strings.Join(called, "|") != want {
+	if want := "mod edit -require=" + libraryPath + "@v0.9912.0|mod tidy"; strings.Join(called, "|") != want {
 		t.Errorf("called go %q, want %s", called, want)
 	}
 	if !strings.Contains(readFile(t, "Dockerfile"), "\nARG LIBSIGNAL_VERSION=v0.999.1\n") {
@@ -225,18 +278,32 @@ func TestRaise(t *testing.T) {
 	if file := readFile(t, "internal/version/library.go"); !strings.Contains(file, `"v0.9912.0"`) || !strings.Contains(file, `"2099-12-05"`) {
 		t.Errorf("library.go = %s", file)
 	}
-
-	for name, other := range map[string]string{
-		"another version": strings.Replace(answer, "v0.9912.0", "v0.9911.0", 1), "no JSON": "x",
-		"no time": strings.Replace(answer, "Time", "x", 1), "no source": strings.Replace(answer, "Dir", "x", 1),
+	for path, want := range map[string]string{
+		"pkg/signalmeow/a.go": "// New.\n\nconst a = 1\n\nconst c = 4\n", "pkg/signalmeow/b.go": "const b = 7\n",
+		"pkg/signalmeow/own.go": "package signalmeow\n", "LICENSE": "license\n",
 	} {
-		answer = other
-		_, err := raise(run, "v0.9912.0")
+		if got := readFile(t, filepath.Join(carriedPath, path)); !strings.HasSuffix(got, want) {
+			t.Errorf("%s = %q, want %q", path, got, want)
+		}
+	}
+	for _, path := range []string{"README.md", "pkg/signalmeow/gone.go"} {
+		if _, err := os.Stat(filepath.Join(carriedPath, path)); err == nil {
+			t.Errorf("%s is carried", path)
+		}
+	}
+	if sums, err := sumsOf(dir, "v0.9912.0"); err != nil || readFile(t, sumsPath) != sums || !strings.HasPrefix(sums, libraryPath+" v0.9912.0\n") {
+		t.Errorf("sums = %s, %v", readFile(t, sumsPath), err)
+	}
+
+	for name, old := range map[string]string{"another version": "v0.9912.0", "no JSON": "{", "no time": "Info", "no source": "Dir"} {
+		_, download, change = released(t, "v0.9912.0")
+		change(old, "x")
+		_, err := raise(run, download, "v0.9912.0")
 		wantErr(t, name, err)
 	}
 	called = nil
 	for _, version := range []string{"", "latest", "v0.9912.0 -x", "v0.9912.0\nx", "-x"} {
-		_, err := raise(run, version)
+		_, err := raise(run, run, version)
 		wantErr(t, version, err)
 	}
 	if called != nil {
@@ -244,9 +311,49 @@ func TestRaise(t *testing.T) {
 	}
 }
 
+// What is carried is the release, byte for byte, with our patches: none was changed by hand
+// without its patch, and no patch is missing.
+func TestPatchesMakeTheCarriedLibrary(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, sums := readFile(t, "../../go.mod"), readFile(t, filepath.Join(root, sumsPath))
+	files, err := filesIn(filepath.Join(root, carriedPath), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := copyFiles(filepath.Join(root, carriedPath), dir, files); err != nil {
+		t.Fatal(err)
+	}
+	patches, err := filepath.Glob(filepath.Join(root, patchesPath, "*"))
+	if err != nil || len(patches) == 0 {
+		t.Fatalf("patches = %q, %v", patches, err)
+	}
+	for _, patch := range patches {
+		if err := applyPatch(dir, patch, "--reverse"); err != nil {
+			t.Errorf("%s is not in the carried library: %v", filepath.Base(patch), err)
+		}
+	}
+	version, err := required(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sumsOf(dir, version); err != nil || got != sums {
+		t.Errorf("without our patches the carried library is not the release %s of %s: run go run ./cmd/libupdate patches (%v)", version, sumsPath, err)
+	}
+	if all, err := filesIn(dir, carriedParts...); err != nil || len(all) != strings.Count(sums, "\n")-1 || len(files) < len(all) {
+		t.Errorf("%d files, %v, want those of %s and nothing else", len(all), err, sumsPath)
+	}
+	if carried, err := filesIn(filepath.Join(root, carriedPath), carriedParts...); err != nil || len(carried) != len(files) {
+		t.Errorf("%d files are carried, %d of them parts of the release or ours", len(files), len(carried))
+	}
+}
+
 func TestText(t *testing.T) {
 	const url = "https://example.com/run/1"
-	good, err := text("v0.9912.0", "v0.999.1", "success", url)
+	good, err := text("v0.9912.0", "v0.999.1", "success", url, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,15 +363,25 @@ func TestText(t *testing.T) {
 		t.Errorf("text = %s", good)
 	}
 	for _, result := range []string{"failure", "cancelled", "skipped", ""} {
-		bad, err := text("v0.9912.0", "v0.999.1", result, url)
+		bad, err := text("v0.9912.0", "v0.999.1", result, url, "")
 		if err != nil || !strings.HasPrefix(bad, "[failing] Update mautrix-signal to v0.9912.0\n\n") ||
 			!strings.Contains(bad, "have NOT passed") || strings.Contains(bad, "have passed") || !strings.Contains(bad, url) {
 			t.Errorf("text after %q = %s, %v", result, bad, err)
 		}
 	}
-	_, err = text("v0.9912.0`x`", "v0.999.1", "success", url)
+	rejected, err := text("v0.9912.0", "v0.999.1", "success", url, "a.go.patch b.go.patch")
+	if err != nil || !strings.HasPrefix(rejected, "[failing] ") || !strings.Contains(rejected, "do NOT apply") ||
+		!strings.Contains(rejected, "- `a.go.patch`\n- `b.go.patch`\n") {
+		t.Errorf("text = %s, %v", rejected, err)
+	}
+	if strings.Contains(good, "apply") {
+		t.Errorf("text = %s", good)
+	}
+	_, err = text("v0.9912.0", "v0.999.1", "success", url, "a.patch x`y")
+	wantErr(t, "no patch", err)
+	_, err = text("v0.9912.0`x`", "v0.999.1", "success", url, "")
 	wantErr(t, "no version", err)
-	_, err = text("v0.9912.0", "x", "success", url)
+	_, err = text("v0.9912.0", "x", "success", url, "")
 	wantErr(t, "no version of libsignal", err)
 }
 

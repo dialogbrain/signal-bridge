@@ -2,3 +2,5 @@
 .github
 .superpowers
 *.a
+third_party/patches
+third_party/release.sum

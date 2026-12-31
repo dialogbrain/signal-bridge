@@ -1,17 +1,24 @@
 // Command libupdate raises mautrix-signal, the Signal library, to its newest release, and
-// libsignal to the version that release is built for. The workflow library-update runs it, in
-// the directory of the repository:
+// libsignal to the version that release is built for. The files of the library are in the
+// repository, with changes of our own, which it makes in the new ones too: see
+// third_party/README.md. The workflow library-update runs it, in the directory of the
+// repository:
 //
-//	libupdate check                                   is there a newer release?
-//	libupdate raise <version>                         change the files, and tell the libsignal
-//	libupdate text <version> <libsignal> <result> <url>  the pull request: title, empty line, body
+//	libupdate check             is there a newer release?
+//	libupdate raise <version>   change the files, and tell the libsignal, and which of our
+//	                            changes do not apply any more
+//	libupdate text <version> <libsignal> <result> <url> <rejected>
+//	                            the pull request: title, empty line, body
+//
+// And whoever has changed the files of the library runs
+//
+//	libupdate patches           write our changes down anew
 //
 // It uses nothing but the standard library, so that it can be built without libsignal.
 package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -66,13 +73,13 @@ func newest(versions []string) (string, error) {
 
 var (
 	requireLine = regexp.MustCompile(`(?m)^(?:require)?[ \t]+` + regexp.QuoteMeta(libraryPath) + `[ \t]+(\S+)[ \t]*(?://.*)?$`)
-	replaceLine = regexp.MustCompile(`(?m)^(?:replace)?[ \t]+` + regexp.QuoteMeta(libraryPath) + `[ \t]+(?:\S+[ \t]+)?=>`)
+	replaceLine = regexp.MustCompile(`(?m)^(?:replace)?[ \t]+` + regexp.QuoteMeta(libraryPath) + `[ \t]+(?:\S+[ \t]+)?=>[ \t]*(.*)$`)
 )
 
 // required returns the version of the library in a go.mod.
 func required(mod string) (string, error) {
-	if replaceLine.MatchString(mod) {
-		return "", errors.New("go.mod replaces the library: raise it by hand")
+	if replaced := replaceLine.FindAllStringSubmatch(mod, -1); len(replaced) != 1 || replaced[0][1] != "./"+carriedPath {
+		return "", errors.New("go.mod does not take the library from " + carriedPath)
 	}
 	lines := requireLine.FindAllStringSubmatch(mod, -1)
 	if len(lines) != 1 {
@@ -154,8 +161,21 @@ func replaceOnce(text string, line *regexp.Regexp, value string) (string, error)
 // goCommand runs the go command and returns what it prints.
 type goCommand func(args ...string) (string, error)
 
-func runGo(args ...string) (string, error) {
+// runGo runs it in the repository. outside runs it where no go.mod replaces the library.
+func runGo(args ...string) (string, error) { return runGoIn("", args...) }
+
+func outside(args ...string) (string, error) {
+	dir, err := os.MkdirTemp("", "libupdate-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	return runGoIn(dir, args...)
+}
+
+func runGoIn(dir string, args ...string) (string, error) {
 	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -189,40 +209,39 @@ func check(run goCommand) (string, error) {
 	return fmt.Sprintf("version=%s\nbranch=update/mautrix-signal-%s\n", found, found), nil
 }
 
-// raise changes go.mod, go.sum, the Dockerfile and the version file, and returns the version
-// of libsignal.
-func raise(run goCommand, version string) (libsignal string, err error) {
+// raise changes go.mod, go.sum, the carried library, the Dockerfile and the version file. It
+// returns the version of libsignal and the patches that do not apply, as outputs of a workflow's
+// step. The files are left without the changes of those.
+func raise(run, outside goCommand, version string) (string, error) {
 	if _, err := numbers(version); err != nil {
 		return "", err
 	}
-	if _, err := run("get", libraryPath+"@"+version); err != nil {
+	r, err := fetch(outside, version)
+	if err != nil {
+		return "", err
+	}
+	libsignal, err := libsignalOf(r.Dir)
+	if err != nil {
+		return "", err
+	}
+	if err := carry(r); err != nil {
+		return "", err
+	}
+	rejected, err := applyPatches()
+	if err != nil {
+		return "", err
+	}
+	if _, err := run("mod", "edit", "-require="+libraryPath+"@"+version); err != nil {
 		return "", err
 	}
 	if _, err := run("mod", "tidy"); err != nil {
 		return "", err
 	}
-	answer, err := run("list", "-m", "-json", libraryPath)
-	if err != nil {
-		return "", err
-	}
-	var module struct {
-		Version, Dir string
-		Time         time.Time
-	}
-	if err := json.Unmarshal([]byte(answer), &module); err != nil {
-		return "", fmt.Errorf("read what go list tells: %w", err)
-	}
-	if module.Version != version || module.Dir == "" {
-		return "", fmt.Errorf("go.mod has %.100q of the library now, want %s with its source", module.Version, version)
-	}
-	if libsignal, err = libsignalOf(module.Dir); err != nil {
-		return "", err
-	}
 	err = errors.Join(
 		rewrite(dockerfilePath, func(text string) (string, error) { return setLibsignal(text, libsignal) }),
-		rewrite(versionPath, func(text string) (string, error) { return setLibrary(text, version, module.Time) }),
+		rewrite(versionPath, func(text string) (string, error) { return setLibrary(text, version, r.time) }),
 	)
-	return libsignal, err
+	return fmt.Sprintf("libsignal=%s\nrejected=%s\n", libsignal, strings.Join(rejected, " ")), err
 }
 
 func rewrite(path string, change func(text string) (string, error)) error {
@@ -238,41 +257,59 @@ func rewrite(path string, change func(text string) (string, error)) error {
 }
 
 // text is the title of the pull request, an empty line and its body. result is that of the
-// workflow's job that has built and tested the change, and url that of the run.
-func text(version, libsignal, result, url string) (string, error) {
+// workflow's job that has built and tested the change, and url that of the run. rejected are
+// the patches that do not apply, with spaces between them.
+func text(version, libsignal, result, url, rejected string) (string, error) {
 	for _, v := range []string{version, libsignal} {
 		if _, err := numbers(v); err != nil {
 			return "", err
 		}
 	}
 	mark, tested := "", "The build and the tests have passed: "
-	if result != "success" {
+	if result != "success" || rejected != "" {
 		mark, tested = "[failing] ", "**The build or the tests have NOT passed:** "
+	}
+	var changes strings.Builder
+	for i, name := range strings.Fields(rejected) {
+		if !patchName.MatchString(name) {
+			return "", fmt.Errorf("%.100q is not the name of a patch", name)
+		}
+		if i == 0 {
+			changes.WriteString(`
+**These changes of our own do NOT apply to this release, and are not in it:**
+
+`)
+		}
+		fmt.Fprintf(&changes, "- `%s`\n", name)
+	}
+	if rejected != "" {
+		changes.WriteString("\nMake them by hand in `" + carriedPath + "`, and then run `go run ./cmd/libupdate patches`. `third_party/README.md` says what each is for.\n")
 	}
 	return fmt.Sprintf(`%sUpdate mautrix-signal to %s
 
 mautrix-signal %s, with libsignal %s, which it is built for.
 
 %s%s
-
+%s
 What is new: https://github.com/mautrix/signal/blob/%s/CHANGELOG.md
 
 - The image was not built.
 - GitHub starts no workflow for a pull request that a workflow has opened. After a change to this branch, close and reopen the pull request to test it again.
-`, mark, version, version, libsignal, tested, url, version), nil
+`, mark, version, version, libsignal, tested, url, changes.String(), version), nil
 }
 
 func run(args []string) (out string, err error) {
 	switch {
 	case len(args) == 1 && args[0] == "check":
-		return check(runGo)
+		return check(outside)
 	case len(args) == 2 && args[0] == "raise":
-		libsignal, err := raise(runGo, args[1])
-		return libsignal + "\n", err
-	case len(args) == 5 && args[0] == "text":
-		return text(args[1], args[2], args[3], args[4])
+		return raise(runGo, outside, args[1])
+	case len(args) == 1 && args[0] == "patches":
+		return "", writePatches(outside)
+	case len(args) == 6 && args[0] == "text":
+		return text(args[1], args[2], args[3], args[4], args[5])
 	}
-	return "", errors.New("usage: libupdate check | raise <version> | text <version> <libsignal> <result> <url>")
+	return "", errors.New("usage: libupdate check | raise <version> | patches | text <version> <libsignal> <result> <url> <rejected>")
 }
 
 func main() {
