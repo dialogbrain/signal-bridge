@@ -28,6 +28,7 @@ role needs rights on that schema only, provided the schema already exists.
 | Variable | |
 |---|---|
 | `DATABASE_URL` | the database, `postgres://...` |
+| `DATABASE_MAX_CONNECTIONS` | the most connections the bridge opens to it, 74 by default and at least 24. With fewer, many busy accounts wait longer for each other |
 | `BRIDGE_TOKEN` | the bearer token callers of the bridge must send |
 | `EVENTS_URL` | where events are posted |
 | `EVENTS_SECRET` | sent with every event in the header `X-Bridge-Secret` |
@@ -61,7 +62,7 @@ was killed, or has lost the lock) first waits 40 seconds. This holds as long as
 the old process runs at all: one that is frozen for longer than that, with its
 machine, and then goes on, is not covered.
 
-The bridge opens up to 74 connections to Postgres. While a [history](#history) is stored, one
+The bridge opens up to 74 connections to Postgres, or `DATABASE_MAX_CONNECTIONS`. While a [history](#history) is stored, one
 of them has a transaction that is open and idle, for a minute or more. The bridge lifts
 `idle_in_transaction_session_timeout` for it, but not the `transaction_timeout` of Postgres
 17: leave that off, as it is by default.

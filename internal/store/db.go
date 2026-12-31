@@ -25,13 +25,13 @@ const Schema = "signal_bridge"
 var schemaSQL string
 
 const (
-	maxOpenConns = 30
 	maxIdleConns = 5
-	maxLocks     = 20
 	// maxHistoryConns is two for the archives that are built and one for the removal of old ones.
 	maxHistoryConns = 3
-	// maxClientConns is for all Signal clients together.
-	maxClientConns = 20
+	// DefaultConnections is the most connections a DB opens when nothing else is said, and
+	// MinConnections the fewest it can work with.
+	DefaultConnections = 74
+	MinConnections     = 24
 	// CloseWithin is how long DB.Close waits for a Signal client that still uses its
 	// keys.
 	CloseWithin = 2 * time.Second
@@ -56,9 +56,32 @@ type DB struct {
 	checkEvery time.Duration
 }
 
-// Open connects to Postgres. Every connection looks only into Schema, whatever
-// search_path the DSN or the role names. Open creates nothing: see Migrate.
+// poolSizes divides the connections of a DB among its pools.
+type poolSizes struct{ queries, locks, clients int }
+
+// divide leaves maxHistoryConns for the archives and one for the process lock, and gives of the
+// rest three parts to the queries, two to the locks and two to all Signal clients together.
+func divide(connections int) (poolSizes, error) {
+	if connections < MinConnections {
+		return poolSizes{}, fmt.Errorf("%d connections to the database are too few: at least %d", connections, MinConnections)
+	}
+	rest := connections - maxHistoryConns - 1
+	part := rest * 2 / 7
+	return poolSizes{queries: rest - 2*part, locks: part, clients: part}, nil
+}
+
+// Open connects to Postgres, with at most DefaultConnections. Every connection looks only into
+// Schema, whatever search_path the DSN or the role names. Open creates nothing: see Migrate.
 func Open(ctx context.Context, dsn string) (*DB, error) {
+	return OpenWith(ctx, dsn, DefaultConnections)
+}
+
+// OpenWith is Open with at most this many connections.
+func OpenWith(ctx context.Context, dsn string, connections int) (*DB, error) {
+	sizes, err := divide(connections)
+	if err != nil {
+		return nil, err
+	}
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse database address: %w", err)
@@ -69,14 +92,14 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(maxOpenConns)
+	sqlDB.SetMaxOpenConns(sizes.queries)
 	sqlDB.SetMaxIdleConns(maxIdleConns)
 	db, err := dbutil.NewWithDB(sqlDB, "pgx")
 	if err != nil {
 		_ = sqlDB.Close()
 		return nil, err
 	}
-	clients, err := openClientPool(dsn)
+	clients, err := openClientPool(dsn, sizes.clients)
 	if err != nil {
 		_ = sqlDB.Close()
 		return nil, err
@@ -90,7 +113,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		return nil, err
 	}
 	locks := stdlib.OpenDB(*cfg)
-	locks.SetMaxOpenConns(maxLocks)
+	locks.SetMaxOpenConns(sizes.locks)
 	process := cfg.Copy()
 	maps.Copy(process.RuntimeParams, lockKeepAlive)
 	return &DB{

@@ -65,6 +65,7 @@ func TestConfig(t *testing.T) {
 	want.MediaSpoolDir, want.MediaSourceHosts = "/spool", "a,b"
 	values["MAX_INBOUND_MEDIA_BYTES"], values["MAX_OUTBOUND_MEDIA_BYTES"] = "1", "4294967295"
 	want.MaxInboundMedia, want.MaxOutboundMedia = 1, 4294967295
+	values["DATABASE_MAX_CONNECTIONS"], want.DatabaseConnections = "40", 40
 	if cfg, err := loadConfig(env(values)); err != nil || cfg != want {
 		t.Errorf("config = %+v, %v, want %+v", cfg, err, want)
 	}
@@ -75,6 +76,13 @@ func TestConfig(t *testing.T) {
 			if _, err := loadConfig(env(values)); err == nil || !strings.Contains(err.Error(), name) {
 				t.Errorf("%s=%s: error = %v, want one naming it", name, bad, err)
 			}
+		}
+	}
+	for _, bad := range []string{"0", "23", "1001", "many"} {
+		values := requiredEnv()
+		values["DATABASE_MAX_CONNECTIONS"] = bad
+		if _, err := loadConfig(env(values)); err == nil || !strings.Contains(err.Error(), "DATABASE_MAX_CONNECTIONS") {
+			t.Errorf("DATABASE_MAX_CONNECTIONS=%s: error = %v, want one naming it", bad, err)
 		}
 	}
 }

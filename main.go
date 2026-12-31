@@ -58,7 +58,9 @@ var errLockLost = errors.New("the process lock is lost, another process may be w
 
 type config struct {
 	DatabaseURL string
-	Token       string
+	// DatabaseConnections is the most connections that are opened to it, 0 for the default.
+	DatabaseConnections int
+	Token               string
 	// EventsURL gets the events, with EventsSecret in a header.
 	EventsURL    string
 	EventsSecret string
@@ -118,6 +120,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return cfg, errors.New(name + " is not a number of bytes from 1 to 4294967295")
 		}
 		*value = int64(n)
+	}
+	if text := getenv("DATABASE_MAX_CONNECTIONS"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < store.MinConnections || n > 1000 {
+			return cfg, fmt.Errorf("DATABASE_MAX_CONNECTIONS is not a number from %d to 1000", store.MinConnections)
+		}
+		cfg.DatabaseConnections = n
 	}
 	return cfg, nil
 }
@@ -221,7 +230,7 @@ func run(asked context.Context, cfg config, takeOver time.Duration, log zerolog.
 	if err != nil {
 		return err
 	}
-	db, err := store.Open(asked, cfg.DatabaseURL)
+	db, err := store.OpenWith(asked, cfg.DatabaseURL, cmp.Or(cfg.DatabaseConnections, store.DefaultConnections))
 	if err != nil {
 		return err
 	}
