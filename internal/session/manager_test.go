@@ -123,6 +123,11 @@ func TestRestoreWaitsForTheDatabase(t *testing.T) {
 			for range 3 {
 				send(t, r.tryAgain, time.Time{}, "another try")
 			}
+			waitUntil(t, "it has failed once more", func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return len(r.pauses) == 4
+			})
 			if r.Restored() {
 				t.Error("it says that the accounts are restored")
 			}
