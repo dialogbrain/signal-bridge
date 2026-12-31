@@ -32,6 +32,8 @@ type ProcessHealth struct {
 	Database bool `json:"database"`
 	// ProcessLock is one of the Lock words.
 	ProcessLock string `json:"process_lock"`
+	// Restored: the process has found the accounts, and has begun to work for them.
+	Restored bool `json:"restored"`
 }
 
 // What the process has of the lock that keeps it the only one on the database.
@@ -108,7 +110,7 @@ func (s *server) lifecycleRoutes() {
 			okAnswer
 			ProcessHealth
 			LibraryVersion string `json:"library_version"`
-		}{okAnswer{h.Database && h.ProcessLock == LockHeld}, h, s.LibraryVersion}, nil
+		}{okAnswer{h.Database && h.ProcessLock == LockHeld && h.Restored}, h, s.LibraryVersion}, nil
 	})
 }
 

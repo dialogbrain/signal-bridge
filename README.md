@@ -150,7 +150,7 @@ is any id the caller gives the account, percent-encoded like everything in a pat
 | Route | Example |
 |---|---|
 | `GET /live` | `{"ok":true}`, for as long as the process runs |
-| `GET /health` | `{"ok":true,"database":true,"process_lock":"held","library_version":"v0.2612.0"}` |
+| `GET /health` | `{"ok":true,"database":true,"process_lock":"held","restored":true,"library_version":"v0.2612.0"}` |
 | `GET /metrics` | numbers for Prometheus, see [Metrics](#metrics) |
 | `POST /accounts/{id}/pair` | `{"state":"pending","qr":"sgnl://linkdevice?...","expires_at":"2025-01-01T00:00:45Z"}` |
 | `GET /accounts/{id}/pair` | `{"state":"paired","aci":"<aci>","number":"+10000000001","history_offered":true}` |
@@ -182,7 +182,9 @@ is any id the caller gives the account, percent-encoded like everything in a pat
 | `POST /accounts/{id}/history/batches/{batch}/ack` | `{"through":101}` → the batch |
 
 `GET /health` always answers with 200: look at `ok`. `process_lock` is `waiting` while
-another process still works on the database, and `lost` when this one is ending.
+another process still works on the database, and `lost` when this one is ending. `restored` is
+true, and stays so, once the process has found its accounts, delivers their events and has begun
+to connect them: until then `ok` is false, for as long as the database fails.
 
 The routes of an account answer 404 `unknown_account` when it has no link, if nothing else is
 said below, and 503 `starting`, `stopping` or `storage` when the request is to be repeated

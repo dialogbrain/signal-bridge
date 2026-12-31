@@ -140,6 +140,7 @@ type Manager struct {
 	mu       sync.Mutex
 	accounts map[string]*account
 	started  bool // operations are accepted
+	restored bool // see Restored
 	closed   bool
 	// operations counts those that have begun and not ended, sends too. idle, unless
 	// nil, is closed when there are none.
@@ -271,6 +272,14 @@ func (m *Manager) Ready() error {
 	return nil
 }
 
+// Restored says whether RestoreAll has found the accounts, delivers their events, and has begun
+// to connect them.
+func (m *Manager) Restored() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.restored
+}
+
 // operationEnded needs Manager.mu.
 func (m *Manager) operationEnded() {
 	if m.operations--; m.operations == 0 && m.idle != nil {
@@ -365,7 +374,8 @@ func refused(err error) bool {
 // starts delivering what waits, and connects every account that was linked, a few at
 // a time. It returns when each has been tried once; those that failed are tried again
 // in the background. No operation on an account is accepted before it has begun to
-// connect them. An error means that not all accounts could be found or tried.
+// connect them. A failing database is waited for. An error means that ctx has ended before all
+// accounts were found and tried.
 func (m *Manager) RestoreAll(ctx context.Context) error {
 	if err := m.CleanIncomplete(ctx); err != nil {
 		m.Log.Error().Err(logid.Error(err)).Msg("Unfinished pairings are not all removed")
@@ -379,7 +389,12 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 	m.mu.Lock()
 	m.started = true
 	m.mu.Unlock()
-	bindings, waiting, err := m.listAll(ctx)
+	var bindings []store.Binding
+	var waiting []string
+	err := m.untilItWorks(ctx, "The accounts are not found, trying again", func(ctx context.Context) (err error) {
+		bindings, waiting, err = m.listAll(ctx)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -389,6 +404,9 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 	for _, id := range waiting {
 		m.startSender(id)
 	}
+	m.mu.Lock()
+	m.restored = true
+	m.mu.Unlock()
 
 	var restoring sync.WaitGroup
 	defer restoring.Wait()

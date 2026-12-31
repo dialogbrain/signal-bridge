@@ -20,6 +20,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 
 	"github.com/dialogbrain/signal-bridge/internal/api"
+	"github.com/dialogbrain/signal-bridge/internal/session"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -347,7 +348,7 @@ func TestMetricsCarryNoIds(t *testing.T) {
 
 func TestHealthOfTheProcess(t *testing.T) {
 	db := store.TestDB(t)
-	b := &bridge{db: db, lockLost: make(chan struct{})}
+	b := &bridge{db: db, manager: session.New(session.Deps{DB: db}), lockLost: make(chan struct{})}
 	want := func(want api.ProcessHealth) {
 		t.Helper()
 		if got := b.Health(context.Background()); got != want {

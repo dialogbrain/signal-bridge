@@ -109,6 +109,37 @@ func TestRestoreGoesOnAfterFailures(t *testing.T) {
 	r.wantCode(t, "b", false, CodeNetwork)
 }
 
+// Everything depends on this list: without it no account would be connected and no event
+// delivered, until the next start.
+func TestRestoreWaitsForTheDatabase(t *testing.T) {
+	for name, table := range map[string]string{"the accounts": "bindings", "the events": "outbox", "what was in work": "envelopes_in_work"} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.linked(t, "a")
+			r.add(t, "b", "1")
+			r.holdPauses = true
+			store.TestExec(t, r.db, `ALTER TABLE `+table+` RENAME TO gone`)
+			restored := inBackground(func() error { return r.RestoreAll(context.Background()) })
+			for range 3 {
+				send(t, r.tryAgain, time.Time{}, "another try")
+			}
+			if r.Restored() {
+				t.Error("it says that the accounts are restored")
+			}
+			store.TestExec(t, r.db, `ALTER TABLE gone RENAME TO `+table)
+			send(t, r.tryAgain, time.Time{}, "another try")
+			must(t, waitFor(t, restored, "the end of the restoring"))
+			r.next(t, "a")
+			if calls := r.takeCalls(); !slices.Contains(calls, "start a") || !slices.Contains(calls, "start b") {
+				t.Errorf("calls = %q, want that the events of both are delivered", calls)
+			}
+			if !r.Restored() {
+				t.Error("it does not say that the accounts are restored")
+			}
+		})
+	}
+}
+
 func TestRestoreStopsWithItsContext(t *testing.T) {
 	r := newRig(t)
 	for i := range 6 {

@@ -137,7 +137,7 @@ type bridge struct {
 
 // Health says how the process is, without a word about any account.
 func (b *bridge) Health(ctx context.Context) api.ProcessHealth {
-	h := api.ProcessHealth{Database: b.db.Ping(ctx) == nil, ProcessLock: api.LockWaiting}
+	h := api.ProcessHealth{Database: b.db.Ping(ctx) == nil, ProcessLock: api.LockWaiting, Restored: b.manager.Restored()}
 	if b.locked.Load() {
 		h.ProcessLock = api.LockHeld
 	}

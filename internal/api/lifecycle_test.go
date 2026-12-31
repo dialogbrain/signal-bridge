@@ -167,10 +167,11 @@ func TestProcessHealth(t *testing.T) {
 	r := newRig()
 	r.known.starting = true // which does not matter
 	for want, health := range map[string]ProcessHealth{
-		`{"ok":true,"database":true,"process_lock":"held","library_version":"v1.2.3"}`:     {true, LockHeld},
-		`{"ok":false,"database":false,"process_lock":"held","library_version":"v1.2.3"}`:   {false, LockHeld},
-		`{"ok":false,"database":true,"process_lock":"waiting","library_version":"v1.2.3"}`: {true, LockWaiting},
-		`{"ok":false,"database":true,"process_lock":"lost","library_version":"v1.2.3"}`:    {true, LockLost},
+		`{"ok":true,"database":true,"process_lock":"held","restored":true,"library_version":"v1.2.3"}`:      {true, LockHeld, true},
+		`{"ok":false,"database":true,"process_lock":"held","restored":false,"library_version":"v1.2.3"}`:    {true, LockHeld, false},
+		`{"ok":false,"database":false,"process_lock":"held","restored":true,"library_version":"v1.2.3"}`:    {false, LockHeld, true},
+		`{"ok":false,"database":true,"process_lock":"waiting","restored":false,"library_version":"v1.2.3"}`: {true, LockWaiting, false},
+		`{"ok":false,"database":true,"process_lock":"lost","restored":true,"library_version":"v1.2.3"}`:     {true, LockLost, true},
 	} {
 		r.known.process = health
 		r.wantAnswer(t, "GET", "/health", "", want, "process")
