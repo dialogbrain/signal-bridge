@@ -52,7 +52,10 @@ CREATE TABLE IF NOT EXISTS suspended (
 -- for 14 days. 'dropped': the account has lost its link, and the rows are to be removed.
 --
 -- began_at is since when the phone is waited for, by the bridge's clock, and answered says
--- that it has sent an archive, which may not be received yet. tries counts how often the archive could not be received and, later, not be built. chat_id, message_id
+-- that it has sent an archive, which may not be received yet. tries counts how often it was
+-- tried to receive the archive and, later, to build it, the running try included, but for
+-- those that say nothing of the archive. trying: a try is running, or the process has died
+-- in one. chat_id, message_id
 -- and sender_id are the last item of the library's archive that was worked on. total
 -- counts the events, acked those that were acknowledged, up to the id ack_through, and
 -- skipped the items that were left out, by reason. used_at is when it became ready, or
@@ -64,6 +67,7 @@ CREATE TABLE IF NOT EXISTS history_batches (
     began_at    TIMESTAMPTZ,
     answered    BOOLEAN NOT NULL DEFAULT false,
     tries       INT NOT NULL DEFAULT 0,
+    trying      BOOLEAN NOT NULL DEFAULT false,
     chat_id     BIGINT,
     message_id  BIGINT,
     sender_id   BIGINT,
@@ -131,13 +135,22 @@ CREATE TABLE IF NOT EXISTS chats (
 -- Counts the changes of a row by what messages have told.
 ALTER TABLE chats ADD COLUMN IF NOT EXISTS notes BIGINT NOT NULL DEFAULT 0;
 
--- How often in a row the handler of events has panicked on an envelope of Signal.
+-- How often in a row something has panicked on an envelope of Signal, and how often in a row
+-- the process has died while it was worked on. A row goes when the envelope was handled well.
 CREATE TABLE IF NOT EXISTS envelope_failures (
     aci      UUID NOT NULL,
     envelope TEXT NOT NULL,
-    times    INT NOT NULL DEFAULT 1,
+    panics   INT NOT NULL DEFAULT 0,
+    crashes  INT NOT NULL DEFAULT 0,
     last_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (aci, envelope)
+);
+
+-- The envelope each Signal account is working on, NULL for none. What is in it when a process
+-- starts was being worked on when the one before died: see DB.CountCrashes.
+CREATE TABLE IF NOT EXISTS envelopes_in_work (
+    aci      UUID PRIMARY KEY,
+    envelope TEXT
 );
 
 -- Has a row while the last process that worked on the database is known to have

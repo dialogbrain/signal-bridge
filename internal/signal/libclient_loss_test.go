@@ -298,7 +298,40 @@ func TestGiveUpHistory(t *testing.T) {
 // withHistory makes the phone offer a history of these frames.
 func (r *clientRig) withHistory(t *testing.T, frames ...*backuppb.Frame) {
 	t.Helper()
-	once, media := [32]byte{1}, [32]byte{2}
+	parts := []proto.Message{&backuppb.BackupInfo{Version: signalmeow.BackupVersion, MediaRootBackupKey: archiveKey[:]}}
+	for _, f := range frames {
+		parts = append(parts, f)
+	}
+	r.withArchive(t, zipped(t, parts...))
+}
+
+var archiveKey = [32]byte{2}
+
+// zipped is what an archive of these parts has in it.
+func zipped(t *testing.T, parts ...proto.Message) []byte {
+	t.Helper()
+	var zipped bytes.Buffer
+	w := gzip.NewWriter(&zipped)
+	for _, m := range parts {
+		part, err := proto.Marshal(m)
+		must(t, err)
+		_, _ = w.Write(append(binary.AppendUvarint(nil, uint64(len(part))), part...))
+	}
+	must(t, w.Close())
+	return zipped.Bytes()
+}
+
+// withArchive makes the phone send an archive that has this in it.
+func (r *clientRig) withArchive(t *testing.T, zipped []byte) {
+	t.Helper()
+	pad := aes.BlockSize - len(zipped)%aes.BlockSize
+	r.withEncrypted(t, append(slices.Clone(zipped), bytes.Repeat([]byte{byte(pad)}, pad)...))
+}
+
+// withEncrypted is withArchive for something that is padded already, or not.
+func (r *clientRig) withEncrypted(t *testing.T, plain []byte) {
+	t.Helper()
+	once, media := [32]byte{1}, archiveKey
 	r.device.EphemeralBackupKey = libsignalgo.BytesToBackupKey(once[:])
 	r.device.MediaRootBackupKey = libsignalgo.BytesToBackupKey(media[:])
 	must(t, r.db.Signal().PutDevice(t.Context(), &r.device.DeviceData))
@@ -311,24 +344,11 @@ func (r *clientRig) withHistory(t *testing.T, frames ...*backuppb.Frame) {
 	macKey, err := key.GetHMACKey()
 	must(t, err)
 
-	var zipped bytes.Buffer
-	w := gzip.NewWriter(&zipped)
-	add := func(m proto.Message) {
-		part, err := proto.Marshal(m)
-		must(t, err)
-		_, _ = w.Write(append(binary.AppendUvarint(nil, uint64(len(part))), part...))
-	}
-	add(&backuppb.BackupInfo{Version: signalmeow.BackupVersion, MediaRootBackupKey: media[:]})
-	for _, f := range frames {
-		add(f)
-	}
-	must(t, w.Close())
-	pad := aes.BlockSize - zipped.Len()%aes.BlockSize
-	plain := append(zipped.Bytes(), bytes.Repeat([]byte{byte(pad)}, pad)...)
 	block, err := aes.NewCipher(aesKey[:])
 	must(t, err)
 	file := make([]byte, aes.BlockSize+len(plain)) // the IV is zero
-	cipher.NewCBCEncrypter(block, file[:aes.BlockSize]).CryptBlocks(file[aes.BlockSize:], plain)
+	whole := len(plain) - len(plain)%aes.BlockSize
+	cipher.NewCBCEncrypter(block, file[:aes.BlockSize]).CryptBlocks(file[aes.BlockSize:], plain[:whole])
 	mac := hmac.New(sha256.New, macKey[:])
 	mac.Write(file)
 	r.server.file = mac.Sum(slices.Clone(file))
@@ -644,7 +664,7 @@ func TestCountStartsAgainAfterASuccess(t *testing.T) {
 	r := newClientRig(t)
 	e := r.fromPeer(t, "hello")
 	r.store = panics("hello")
-	r.ends(t, e, 5)
+	r.ends(t, e, 4)
 	r.store = func(events.SignalEvent) bool { return true }
 	r.forgetEvents()
 	r.wantAgain(t, []*signalpb.Envelope{e}, "hello")

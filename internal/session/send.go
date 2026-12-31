@@ -456,22 +456,12 @@ func (m *Manager) Sent(ctx context.Context, accountID, chat, kind string, timest
 // interruptSends makes unknown what was being sent when the process before ended. It
 // tries until it can: nothing may be sent before.
 func (m *Manager) interruptSends(ctx context.Context) error {
-	for failures := 0; ; failures++ {
-		attempt, cancel := context.WithTimeout(ctx, databaseTimeout)
-		n, err := m.DB.InterruptSends(attempt, SendInterrupted)
-		cancel()
-		if err == nil {
-			if n > 0 {
-				m.countSends(store.SendUnknown, uint64(n))
-				m.Log.Warn().Int64("sends", n).Msg("Sends were interrupted by the end of the process before")
-			}
-			return nil
+	return m.untilItWorks(ctx, "The interrupted sends are not settled, trying again", func(ctx context.Context) error {
+		n, err := m.DB.InterruptSends(ctx, SendInterrupted)
+		if err == nil && n > 0 {
+			m.countSends(store.SendUnknown, uint64(n))
+			m.Log.Warn().Int64("sends", n).Msg("Sends were interrupted by the end of the process before")
 		}
-		m.Log.Error().Err(logid.Error(err)).Msg("The interrupted sends are not settled, trying again")
-		select {
-		case <-m.After(pause(failures)):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+		return err
+	})
 }

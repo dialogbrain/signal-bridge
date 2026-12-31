@@ -150,6 +150,15 @@ func testExec(t *testing.T, dsn, statement string) {
 	}
 }
 
+// TestName is the name of a test database.
+func TestName(t *testing.T, d *DB) (name string) {
+	t.Helper()
+	if err := d.db.QueryRow(context.Background(), `SELECT current_database()`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
 // TestCount answers a query that returns one number.
 func TestCount(t *testing.T, d *DB, query string, args ...any) int {
 	t.Helper()

@@ -58,6 +58,10 @@ type server struct {
 	// devices gets every connection of a device that signs in.
 	devices chan *deviceConn
 
+	// linking serves the websocket of a new device, to which scanned gives what a phone sends.
+	linking func(ws *websocket.Conn)
+	scanned chan *signalpb.ProvisionEnvelope
+
 	mu     sync.Mutex
 	nextID uint64
 	file   []byte // the last one uploaded
@@ -91,6 +95,7 @@ func newServer(t *testing.T) *server {
 		refuse:   func(bool) int { return 0 },
 		answer:   answer,
 		requests: make(chan request, 1000), confirmed: make(chan uint64, 100), devices: make(chan *deviceConn, 10),
+		scanned: make(chan *signalpb.ProvisionEnvelope, 1),
 	}
 	listening := httptest.NewServer(http.HandlerFunc(s.serve))
 	address := listening.Listener.Addr().String()
@@ -126,6 +131,10 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(1 << 20)
+	if strings.HasPrefix(r.URL.Path, web.WebsocketProvisioningPath) && s.linking != nil {
+		s.linking(ws)
+		return
+	}
 	if signedIn {
 		s.devices <- &deviceConn{s, ws}
 	}

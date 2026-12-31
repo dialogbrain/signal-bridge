@@ -27,6 +27,10 @@ import (
 // takes two of their database connections for as long as that lasts.
 const maxImports = 2
 
+// importWithin is how long the fetching and storing of an archive may take. How large it may be
+// is in signalmeow.DefaultTransferLimits.
+const importWithin = 2 * time.Hour
+
 // lastAsk is for how long there has to be a connection, once the time of the phone is over,
 // to say that Signal has nothing. It answers at once when it has.
 const lastAsk = time.Minute
@@ -49,10 +53,7 @@ func (c *libClient) WaitHistory(ctx context.Context, within time.Duration, answe
 			err = transferError(archive.Error)
 		}
 		if err == nil {
-			err = answered(ctx)
-		}
-		if err == nil {
-			err = c.importHistory(ctx, archive)
+			err = c.importInTurn(ctx, archive, answered)
 		}
 		switch {
 		case err == nil:
@@ -70,9 +71,8 @@ func (c *libClient) WaitHistory(ctx context.Context, within time.Duration, answe
 	return err
 }
 
-// awaitArchive waits for the phone's answer. The library's own wait does not end with its
-// context while a request is open, which Signal answers after 5 minutes at most. Without a
-// connection the library keeps the request, so the time that passes then says nothing.
+// awaitArchive waits for the phone's answer. Without a connection the library keeps the
+// request, so the time that passes then says nothing.
 func (c *libClient) awaitArchive(ctx context.Context, within time.Duration) (*signalmeow.TransferArchiveMetadata, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -146,29 +146,50 @@ func (l *liveness) state() (connected bool, changed <-chan struct{}) {
 	return l.connected, l.changed
 }
 
-// importHistory has the library fetch the archive and store it, beside the connected
-// client and not on its Device: the library holds a lock of the Device for the whole
-// import, without which it neither sends a message nor takes one from somebody it has not
-// looked up yet. The other Device is made of the same rows and has no connection. What
-// the two could get into each other's way with is in store.HistoryImport and deviceStore.
-func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.TransferArchiveMetadata) error {
+// importInTurn is importHistory once there are not too many others. answered is called only then,
+// because it counts a try.
+func (c *libClient) importInTurn(
+	ctx context.Context, archive *signalmeow.TransferArchiveMetadata, answered func(ctx context.Context) error,
+) error {
 	select {
 	case c.imports <- struct{}{}:
 		defer func() { <-c.imports }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if err := answered(ctx); err != nil {
+		return err
+	}
+	return c.importHistory(ctx, archive)
+}
+
+// importHistory has the library fetch the archive and store it, beside the connected
+// client and not on its Device: the library holds a lock of the Device for the whole
+// import, without which it neither sends a message nor takes one from somebody it has not
+// looked up yet. The other Device is made of the same rows and has no connection. What
+// the two could get into each other's way with is in store.HistoryImport and deviceStore.
+func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.TransferArchiveMetadata) error {
 	keys, err := c.openImport(ctx)
 	if err != nil {
 		return err
 	}
 	defer c.closeImport(keys)
-	keys.ImportHistory(ctx, func() { c.keyUsed.Store(true) })
+	importing, cancel := context.WithTimeout(ctx, importWithin)
+	defer cancel()
+	keys.ImportHistory(importing, func() { c.keyUsed.Store(true) })
+	if c.onImport != nil {
+		c.onImport(keys)
+	}
 	lib := signalmeow.NewClient(keys.Device, c.log, func(events.SignalEvent) bool { return true })
+	lib.TempFile, lib.TransferLimits = c.spool.File, c.archiveLimits
+	fetch := &transfer{left: c.archiveLimits.File, stall: c.archiveStalls, timer: time.AfterFunc(c.archiveStalls, cancel)}
+	defer fetch.timer.Stop()
 	err = func() (err error) {
 		defer recovered(&err)
-		return lib.FetchAndProcessTransfer(ctx, archive)
+		return lib.FetchAndProcessTransfer(context.WithValue(importing, transferKey{}, fetch), archive)
 	}()
+	// After a panic a transaction may still be open, which only the end of its context ends.
+	cancel()
 	if err != nil && c.keyUsed.Load() {
 		// It has failed at the very end.
 		failed, undoErr := keys.UndoForgetHistoryKey(ctx)
@@ -184,6 +205,8 @@ func (c *libClient) importHistory(ctx context.Context, archive *signalmeow.Trans
 		return nil
 	case ctx.Err() != nil || keys.Failed():
 		return err // which says nothing of the archive
+	case errors.Is(err, signalmeow.ErrTransferTooLarge), errors.Is(err, ErrTooLarge):
+		return fmt.Errorf("%w: %w", ErrHistoryTooLarge, err)
 	}
 	return fmt.Errorf("%w: %w", ErrHistoryFailed, err)
 }

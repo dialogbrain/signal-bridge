@@ -14,8 +14,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// importedAtOnce is how many parts of an archive are stored in one transaction.
-const importedAtOnce = 500
+// importedAtOnce and bytesAtOnce are how many parts of an archive, and how much, is stored in
+// one transaction. Until then they are in memory.
+const (
+	importedAtOnce = 500
+	bytesAtOnce    = 8 << 20
+)
 
 // HistoryImport takes the parts of an archive from the library, which reads it, and stores
 // them in the library's tables. It stands in for two stores of the Device the import runs
@@ -43,11 +47,13 @@ type HistoryImport struct {
 
 	recipients, chats map[uint64]bool // those that are stored, or about to be
 	queue             []archivePart
+	queued            int // bytes
 	skipped           map[string]int64
 }
 
 type archivePart struct {
 	store func(ctx context.Context) error
+	size  int // in bytes
 	// lost, unless nil, is told when the part cannot be stored.
 	lost func()
 }
@@ -67,7 +73,7 @@ func (i *HistoryImport) aci() string { return i.keys.Device.ACI.String() }
 // that is removed here, and cannot go on without it.
 func (i *HistoryImport) ClearBackup(ctx context.Context) error {
 	i.recipients, i.chats = make(map[uint64]bool), make(map[uint64]bool)
-	i.queue, i.skipped = nil, make(map[string]int64)
+	i.queue, i.queued, i.skipped = nil, 0, make(map[string]int64)
 	// The library's transaction does nothing until the end of the import, for which some
 	// servers would end it.
 	if _, err := i.db.db.Exec(ctx, `SET LOCAL idle_in_transaction_session_timeout = 0`); err != nil {
@@ -85,8 +91,8 @@ func (i *HistoryImport) ClearBackup(ctx context.Context) error {
 
 // add stores a part with the next ones.
 func (i *HistoryImport) add(p archivePart) error {
-	i.queue = append(i.queue, p)
-	if len(i.queue) < importedAtOnce {
+	i.queue, i.queued = append(i.queue, p), i.queued+p.size
+	if len(i.queue) < importedAtOnce && i.queued < bytesAtOnce {
 		return nil
 	}
 	return i.flush()
@@ -94,7 +100,7 @@ func (i *HistoryImport) add(p archivePart) error {
 
 func (i *HistoryImport) flush() error {
 	parts := i.queue
-	i.queue = nil
+	i.queue, i.queued = nil, 0
 	err := i.db.Txn(i.ctx, func(ctx context.Context) error {
 		for _, p := range parts {
 			if err := p.store(ctx); err != nil {
@@ -139,7 +145,7 @@ func (i *HistoryImport) AddBackupRecipient(_ context.Context, r *backuppb.Recipi
 		group = &key
 	}
 	i.recipients[r.GetId()] = true
-	return i.add(archivePart{store: func(ctx context.Context) error {
+	return i.add(archivePart{size: len(data), store: func(ctx context.Context) error {
 		_, err := i.db.affected(ctx, "store a recipient of the archive", `
 			INSERT INTO signalmeow_backup_recipient (account_id, recipient_id, aci_uuid, pni_uuid, group_master_key, data)
 			VALUES ($1, $2, $3, $4, $5, $6)`, i.aci(), int64(r.GetId()), aci, pni, group, data)
@@ -162,6 +168,12 @@ func (i *HistoryImport) AddBackupChat(_ context.Context, chat *backuppb.Chat) er
 		return nil
 	}
 	i.chats[chat.GetId()] = true
+	// All chats of an archive are in memory at once when it is built. So only what is needed
+	// of them is kept.
+	chat = &backuppb.Chat{
+		Id: chat.GetId(), RecipientId: chat.GetRecipientId(),
+		ExpirationTimerMs: chat.ExpirationTimerMs, ExpireTimerVersion: chat.GetExpireTimerVersion(),
+	}
 	return i.add(archivePart{store: func(ctx context.Context) error { return i.BackupStore.AddBackupChat(ctx, chat) }})
 }
 
@@ -174,12 +186,27 @@ func (i *HistoryImport) AddBackupChatItem(_ context.Context, item *backuppb.Chat
 	case item.GetDateSent() > math.MaxInt64:
 		i.skipped[SkippedNoDate]++
 	default:
-		return i.add(archivePart{
-			store: func(ctx context.Context) error { return i.BackupStore.AddBackupChatItem(ctx, item) },
-			lost:  func() { i.skipped[SkippedDamaged]++ },
-		})
+		return i.addItem(item)
 	}
 	return nil
+}
+
+// addItem does what the library's AddBackupChatItem does, but keeps the item encoded until it
+// is stored: that takes much less memory.
+func (i *HistoryImport) addItem(item *backuppb.ChatItem) error {
+	lost := func() { i.skipped[SkippedDamaged]++ }
+	data, err := proto.Marshal(item)
+	if err != nil {
+		lost()
+		return nil
+	}
+	chat, author, sent := int64(item.GetChatId()), int64(item.GetAuthorId()), int64(item.GetDateSent())
+	return i.add(archivePart{size: len(data), lost: lost, store: func(ctx context.Context) error {
+		_, err := i.db.affected(ctx, "store an item of the archive", `
+			INSERT INTO signalmeow_backup_message (account_id, chat_id, sender_id, message_id, data)
+			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, i.aci(), chat, author, sent, data)
+		return err
+	}})
 }
 
 func (i *HistoryImport) RecalculateChatCounts(context.Context) error {
@@ -200,7 +227,7 @@ func (i *HistoryImport) PutDevice(ctx context.Context, _ *signalstore.DeviceData
 	}
 	i.ending()
 	if _, err := i.db.affected(ctx, "begin with the history", `
-		UPDATE history_batches h SET status = 'building', tries = 0, skipped = $2 FROM bindings b
+		UPDATE history_batches h SET status = 'building', tries = 0, trying = false, skipped = $2 FROM bindings b
 		 WHERE b.aci::text = $1 AND h.account_id = b.account_id AND h.status = 'waiting'`,
 		i.aci(), string(skipped)); err != nil {
 		return err

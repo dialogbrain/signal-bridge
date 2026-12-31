@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/store"
@@ -194,9 +195,15 @@ func (g *guard) write(ctx context.Context, device *signalstore.DeviceData, store
 	return err
 }
 
-// recovered turns a panic into an error. It must be deferred itself.
+// recovered turns a panic into an error. It must be deferred itself. The error tells the type
+// of the panic only: its value can have anything in it.
 func recovered(err *error) {
 	if r := recover(); r != nil {
-		*err = fmt.Errorf("panic: %v", r)
+		*err = web.NewPanicError("a call of the library", r)
 	}
+}
+
+// logPanic logs where something has panicked.
+func logPanic(log zerolog.Logger, err *web.PanicError) {
+	log.Error().Str("where", err.Where).Str("panic", err.Type).Bytes("stack", err.Stack).Msg("The Signal library has panicked")
 }

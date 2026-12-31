@@ -17,7 +17,7 @@ import (
 
 const (
 	// maxHistoryTries is how often an archive that cannot be fetched or read is tried, and
-	// then how often it is tried to make its events.
+	// then how often it is tried to make its events. A try the process has died in counts.
 	maxHistoryTries = 5
 	// maxBuilds is how many archives are made events of at once, for all accounts.
 	maxBuilds = 2
@@ -46,16 +46,78 @@ var (
 // it has, and makes events of it, or goes on with that. It ends when that is done, or
 // with ctx, before the client's keys may be used by another.
 func (m *Manager) followHistory(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client, offered bool) {
+	receiving := &historyTries{Manager: m, accountID: accountID, step: store.ReceivingHistory}
 	receive := func() (time.Duration, error) {
 		if !offered {
 			return 0, m.DB.NoHistory(ctx, accountID) // the key is gone, and nothing has come
 		}
-		return m.receiveHistory(ctx, log, accountID, c)
+		return m.receiveHistory(ctx, log, receiving, c)
 	}
 	if !m.untilDone(ctx, log, receive) {
 		return
 	}
-	m.untilDone(ctx, log, func() (time.Duration, error) { return m.tryBuild(ctx, log, accountID, c) })
+	building := &historyTries{Manager: m, accountID: accountID, step: store.BuildingHistory}
+	m.untilDone(ctx, log, func() (time.Duration, error) { return m.tryBuild(ctx, log, building, c) })
+}
+
+// historyTries counts the tries of one step for as long as a client lasts. Each is counted
+// before it begins: the archive can be one that ends the process.
+type historyTries struct {
+	*Manager
+	accountID string
+	step      store.HistoryStep
+	// begun: a try is noted that has not ended.
+	begun bool
+	// hopeless is why there is no use in another try.
+	hopeless error
+}
+
+// ready has to come before every try. It says whether there may be another one, and waits when
+// the process has died in the last. That can have been for something else that ends it again
+// as soon as it starts, and must not cost the history: so the next try begins later.
+func (h *historyTries) ready(ctx context.Context) (more bool, err error) {
+	if h.begun { // the end of the last one could not be noted
+		return true, h.undo()
+	}
+	tries, died, err := h.DB.HistoryTries(ctx, h.accountID, h.step)
+	if err != nil || !died {
+		return tries < maxHistoryTries, err
+	} else if tries >= maxHistoryTries {
+		return false, nil
+	}
+	select {
+	case <-h.After(historyPause(tries)):
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	_, err = h.DB.HistoryTryFailed(ctx, h.accountID, h.step)
+	return true, err
+}
+
+func (h *historyTries) begin(ctx context.Context) error {
+	h.begun = true // also when only the answer of the database is lost
+	return h.DB.BeginHistoryTry(ctx, h.accountID, h.step)
+}
+
+// undo ends a try that says nothing of the archive. It does so too when the client is stopping.
+func (h *historyTries) undo() error {
+	if !h.begun {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+	defer cancel()
+	err := h.DB.UndoHistoryTry(ctx, h.accountID, h.step)
+	h.begun = err != nil
+	return err
+}
+
+// failed ends a try that has failed, and returns how many have.
+func (h *historyTries) failed(ctx context.Context) (tries int, err error) {
+	tries, err = h.DB.HistoryTryFailed(ctx, h.accountID, h.step)
+	if err == nil {
+		h.begun = false
+	}
+	return tries, err
 }
 
 // untilDone repeats a step until it succeeds, or answers false when ctx or the client has
@@ -80,7 +142,15 @@ func (m *Manager) untilDone(ctx context.Context, log zerolog.Logger, step func()
 
 // receiveHistory waits until the library has stored the archive of the phone, or it is
 // certain that none will come.
-func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client) (longer time.Duration, err error) {
+func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, h *historyTries, c signal.Client) (longer time.Duration, err error) {
+	accountID := h.accountID
+	if h.hopeless != nil {
+		return 0, m.giveUpHistory(ctx, log, accountID, c, h.hopeless)
+	} else if more, err := h.ready(ctx); err != nil {
+		return 0, err
+	} else if !more {
+		return 0, m.giveUpHistory(ctx, log, accountID, c, errTooManyTries)
+	}
 	began, answered, err := m.DB.AwaitHistory(ctx, accountID, m.Now())
 	if err != nil {
 		return 0, err
@@ -91,15 +161,19 @@ func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accoun
 	}
 	err = c.WaitHistory(ctx, left, func(ctx context.Context) error {
 		answered = true
-		return m.DB.HistoryAnswered(ctx, accountID)
+		return h.begin(ctx)
 	})
 	switch {
 	case err == nil:
+		h.begun = false
 		return 0, nil
 	case errors.Is(err, signal.ErrNoHistory):
 		return 0, m.DB.NoHistory(ctx, accountID)
 	case ctx.Err() != nil || errors.Is(err, signal.ErrStopped):
-		return 0, err
+		return 0, errors.Join(err, h.undo())
+	case errors.Is(err, signal.ErrHistoryTooLarge): // and will be the next time
+		h.hopeless = err
+		return 0, m.giveUpHistory(ctx, log, accountID, c, err)
 	case errors.Is(err, signal.ErrNoArchive) && !answered:
 		log.Info().Msg("The phone has sent no history in its time")
 		if err := c.GiveUpHistory(ctx); err != nil {
@@ -109,19 +183,26 @@ func (m *Manager) receiveHistory(ctx context.Context, log zerolog.Logger, accoun
 	case errors.Is(err, signal.ErrNoArchive), errors.Is(err, signal.ErrHistoryFailed),
 		errors.Is(err, signal.ErrHistoryRefused) && left == 0:
 	default: // which says nothing of the history, however often it comes
-		return 0, err
+		return 0, errors.Join(err, h.undo())
 	}
-	tries, countErr := m.DB.HistoryFailed(ctx, accountID)
+	tries, countErr := h.failed(ctx)
 	if countErr != nil {
 		return 0, countErr
 	} else if tries < maxHistoryTries {
 		return historyPause(tries), err
 	}
+	return 0, m.giveUpHistory(ctx, log, accountID, c, err)
+}
+
+var errTooManyTries = errors.New("the process has died each time the history was tried")
+
+// giveUpHistory ends the wait for a history that cannot be received.
+func (m *Manager) giveUpHistory(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client, why error) error {
 	if err := c.GiveUpHistory(ctx); err != nil {
-		return 0, err
+		return err
 	}
-	m.historyUnreadable(log, accountID, err)
-	return 0, m.DB.NoHistory(ctx, accountID)
+	m.historyUnreadable(log, accountID, why)
+	return m.DB.NoHistory(ctx, accountID)
 }
 
 func (m *Manager) historyUnreadable(log zerolog.Logger, accountID string, err error) {
@@ -135,35 +216,49 @@ func historyPause(tries int) time.Duration { return 75 * time.Second << (2 * (tr
 
 // tryBuild is buildHistory, and gives the history up when that has failed too often. An
 // outage of the database is no such failure, and is waited out.
-func (m *Manager) tryBuild(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client) (longer time.Duration, err error) {
+func (m *Manager) tryBuild(ctx context.Context, log zerolog.Logger, h *historyTries, c signal.Client) (longer time.Duration, err error) {
+	accountID := h.accountID
+	if more, err := h.ready(ctx); err != nil {
+		return 0, err
+	} else if !more {
+		return 0, m.giveUpBuild(ctx, log, accountID, errTooManyTries)
+	}
 	err = func() (err error) {
 		defer func() { // a panic would end the process, for all accounts
 			if r := recover(); r != nil {
 				err = fmt.Errorf("the history has panicked: %T", r)
 			}
 		}()
-		return m.buildHistory(ctx, log, accountID, c)
+		return m.buildHistory(ctx, log, h, c)
 	}()
-	if err == nil || ctx.Err() != nil || errors.Is(err, signal.ErrStopped) || store.IsOutage(err) {
-		return 0, err
+	if err == nil {
+		h.begun = false
+		return 0, nil
+	} else if ctx.Err() != nil || errors.Is(err, signal.ErrStopped) || store.IsOutage(err) {
+		return 0, errors.Join(err, h.undo())
 	}
-	tries, countErr := m.DB.BuildFailed(ctx, accountID)
+	tries, countErr := h.failed(ctx)
 	if countErr != nil {
 		return 0, countErr
 	} else if tries < maxHistoryTries {
 		return historyPause(tries), err
 	}
+	return 0, m.giveUpBuild(ctx, log, accountID, err)
+}
+
+func (m *Manager) giveUpBuild(ctx context.Context, log zerolog.Logger, accountID string, why error) error {
 	if err := m.DB.DropBuild(ctx, accountID); err != nil {
-		return 0, err
+		return err
 	}
-	m.historyUnreadable(log, accountID, err)
+	m.historyUnreadable(log, accountID, why)
 	m.sweepSoon()
-	return 0, nil
+	return nil
 }
 
 // buildHistory makes events of an archive that has arrived, if there is one, from where
 // it has stopped before.
-func (m *Manager) buildHistory(ctx context.Context, log zerolog.Logger, accountID string, c signal.Client) error {
+func (m *Manager) buildHistory(ctx context.Context, log zerolog.Logger, h *historyTries, c signal.Client) error {
+	accountID := h.accountID
 	select {
 	case m.builds <- struct{}{}:
 		defer func() { <-m.builds }()
@@ -172,6 +267,9 @@ func (m *Manager) buildHistory(ctx context.Context, log zerolog.Logger, accountI
 	}
 	b, err := m.DB.OpenHistoryBuild(ctx, accountID)
 	if err != nil || b == nil {
+		return err
+	}
+	if err := h.begin(ctx); err != nil {
 		return err
 	}
 	self, err := m.DB.Self(ctx, accountID)
@@ -242,8 +340,7 @@ func (m *Manager) learn(
 	return nil
 }
 
-// buildStep makes the events of the next items of a chat, and says whether there can be
-// more.
+// buildStep makes the events of the next items of a chat, and says whether there were any.
 func (m *Manager) buildStep(ctx context.Context, b *store.HistoryBuild, reader *signal.HistoryReader, chat *store.ArchiveChat) (more bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, historyStepWithin)
 	defer cancel()
@@ -261,7 +358,7 @@ func (m *Manager) buildStep(ctx context.Context, b *store.HistoryBuild, reader *
 	if err != nil {
 		return false, err
 	}
-	return len(items) == m.historyPage, b.Store(ctx, chat, items, info, events, skipped)
+	return true, b.Store(ctx, chat, items, info, events, skipped)
 }
 
 // sweepSoon removes in the background what nobody needs any more of the histories.

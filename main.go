@@ -190,7 +190,7 @@ func newBridge(db *store.DB, cfg config, files media, log zerolog.Logger) *bridg
 		Sender:          sender,
 		Intake:          intake,
 		Control:         server,
-		Factory:         signal.NewFactory(db, lost, log),
+		Factory:         signal.NewFactory(db, files.spool, lost, log),
 		Handle:          signal.NewHandler(db, intake, sender, files.refs.Ref, log).Handle,
 		PairState:       func(accountID string) signal.PairState { return b.pairer.State(accountID) },
 		CleanIncomplete: func(ctx context.Context) error { return b.pairer.CleanIncomplete(ctx) },

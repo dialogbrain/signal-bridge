@@ -29,6 +29,8 @@ var (
 	// ErrHistoryFailed: the phone has answered, but its archive could not be fetched or
 	// read. Another try may do better.
 	ErrHistoryFailed = errors.New("the history of the phone was not received")
+	// ErrHistoryTooLarge is an ErrHistoryFailed that would come again at every other try.
+	ErrHistoryTooLarge = fmt.Errorf("%w: it is too large", ErrHistoryFailed)
 	// ErrHistoryRefused: Signal has refused to say whether there is an archive, and not
 	// because it was asked too often. It may do so for ever.
 	ErrHistoryRefused = errors.New("Signal refuses the request for the history")
@@ -125,8 +127,8 @@ type Client interface {
 	// ErrNoArchive says that it has not. That takes the time within, and then a minute in
 	// which there is a connection.
 	//
-	// answered is called when the phone has sent an archive, before that is fetched. An
-	// error of it ends the call.
+	// answered is called when the phone has sent an archive, right before that is fetched. An
+	// error of it ends the call. After an ErrHistoryTooLarge another call is of no use.
 	WaitHistory(ctx context.Context, within time.Duration, answered func(ctx context.Context) error) error
 	// GiveUpHistory makes every WaitHistory from now on end with ErrNoHistory.
 	GiveUpHistory(ctx context.Context) error
@@ -140,9 +142,9 @@ type Client interface {
 // status NotStored: so it answers true to what is not worth storing.
 type Factory func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error)
 
-// LostEnvelope is something Signal has sent on which the handler of events has
-// panicked in each of several tries. The client goes on without it, so that it does
-// not stop its account for good.
+// LostEnvelope is something Signal has sent on which the handler of events, or the library, has
+// panicked in each of several tries, or the process has died. The client goes on without it, so
+// that it does not stop its account for good, or the process.
 type LostEnvelope struct {
 	// ID tells it from the account's other envelopes.
 	ID string

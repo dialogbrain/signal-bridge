@@ -26,6 +26,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
+	"github.com/dialogbrain/signal-bridge/internal/spool"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -114,8 +115,8 @@ var (
 // The status is NotStored, and Signal sends everything that was not confirmed
 // again to the next client, in order.
 //
-// An envelope the handler panics on every time would keep that going for ever: see
-// letGo.
+// An envelope something panics on every time, or that ends the process, would keep that going
+// for ever: see envelope.
 type libClient struct {
 	lib     *signalmeow.Client
 	db      *store.DB
@@ -138,8 +139,17 @@ type libClient struct {
 	current    atomic.Pointer[LostEnvelope] // the envelope that is being handled
 	recordLost func(ctx context.Context, e LostEnvelope) bool
 
+	// suspects has an element while an envelope is worked on during which the process has died
+	// before, of any client.
+	suspects chan struct{}
+
 	// imports has an element for each archive that is being stored, of any client.
 	imports chan struct{}
+	spool   *spool.Dir
+	// Replaced by tests.
+	archiveLimits signalmeow.TransferLimits
+	archiveStalls time.Duration
+	onImport      func(keys *store.DeviceKeys)
 	// importKeys, guarded by mu, are those of a running import of this one.
 	importKeys *store.DeviceKeys
 	live       liveness
@@ -163,11 +173,11 @@ type libClient struct {
 // NewFactory returns the Factory of the clients that talk to Signal.
 //
 // lost records a LostEnvelope for the receiver of the events, in one try, and says
-// whether it is stored.
+// whether it is stored. The archives of histories go through the files of the spool.
 func NewFactory(
-	db *store.DB, lost func(ctx context.Context, accountID string, e LostEnvelope) bool, log zerolog.Logger,
+	db *store.DB, files *spool.Dir, lost func(ctx context.Context, accountID string, e LostEnvelope) bool, log zerolog.Logger,
 ) Factory {
-	imports := make(chan struct{}, maxImports)
+	imports, suspects := make(chan struct{}, maxImports), make(chan struct{}, 1)
 	return func(accountID string, dev *signalstore.Device, handler func(events.SignalEvent) bool) (Client, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), keysTimeout)
 		defer cancel()
@@ -177,20 +187,27 @@ func NewFactory(
 			return nil, err
 		}
 		c := &libClient{
-			db: db, keys: keys, aci: keys.Device.ACI, handler: handler, after: time.After, imports: imports,
-			ownLog: log.With().Str("account", logid.Short(accountID)).Logger(),
-			lost:   make(chan error, 1), loggedOut: make(chan error, 1),
+			db: db, keys: keys, aci: keys.Device.ACI, handler: handler, after: time.After,
+			imports: imports, suspects: suspects, spool: files, archiveLimits: signalmeow.DefaultTransferLimits,
+			archiveStalls: cdnStallsAfter,
+			ownLog:        log.With().Str("account", logid.Short(accountID)).Logger(),
+			lost:          make(chan error, 1), loggedOut: make(chan error, 1),
 			recordLost: func(ctx context.Context, e LostEnvelope) bool { return lost(ctx, accountID, e) },
 			stopAsked:  make(chan struct{}), stopped: make(chan struct{}),
 		}
 		c.log = libraryLog(c.ownLog)
 		c.life, c.end = context.WithCancel(c.log.WithContext(context.Background()))
 		keys.OnFailure = c.giveUp
-		keys.Device.RecipientStore = recipientStore{keys.Device.RecipientStore, c}
-		keys.Device.EventBuffer = eventBuffer{keys.Device.EventBuffer, c}
 		keys.Device.DeviceStore = deviceStore{keys.Device.DeviceStore, c}
 		c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
 		c.lib.SyncContactsOnConnect = true
+		c.lib.HandleEnvelope = c.envelope
+		c.lib.OnPanic = func(err *web.PanicError, ended bool) {
+			logPanic(c.ownLog, err)
+			if ended {
+				c.giveUp(err)
+			}
+		}
 		return c, nil
 	}
 }
@@ -345,15 +362,11 @@ func (c *libClient) handle(e events.SignalEvent) bool {
 		if accepted {
 			return true
 		}
-		if c.isStopping() {
-			// Events are refused from here on. That does not cut the sends a stop still
-			// lets finish: it ends the client's life right after them.
-			<-c.life.Done()
-		} else if panicked && c.letGo(c.envelopeOfEvent(e)) {
-			return true
+		if lost := c.envelopeOfEvent(e); panicked && lost != nil {
+			c.countPanic(*lost)
 		}
+		c.refuse(errEventRefused)
 	}
-	c.giveUp(errEventRefused)
 	return false
 }
 
@@ -407,8 +420,7 @@ func (c *libClient) shutDown() {
 	}
 	closing.Wait()
 	// A call that still runs has no keys, no connection and no context any more. It
-	// is not waited for beyond the grace: the library can lose the answer to a
-	// request that was begun while the connection closed, and wait for it for ever.
+	// is not waited for beyond the grace.
 	c.wait(&c.calls, answerGrace)
 	close(c.stopped)
 }
@@ -460,6 +472,9 @@ func call[T any](
 			defer recovered(&o.err)
 			o.result, o.err = do(ctx)
 		}()
+		if failure := (*web.PanicError)(nil); errors.As(o.err, &failure) {
+			logPanic(c.ownLog, failure)
+		}
 		unlink()
 		cancel()
 		over <- o

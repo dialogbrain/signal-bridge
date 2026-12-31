@@ -73,10 +73,14 @@ Received files are never in memory as a whole. The spool holds at most the two f
 are uploaded and four received ones, one of them larger than 25 MB: 400 MB by default.
 Its files are freed by the system when the process ends, in whatever way.
 
-The archive of a [history](#history) is a file in the system's directory for temporary files
-(`TMPDIR`) while it is read, at most two at a time. That has to be on a disk with room, not a
-small `tmpfs`: the library sets no limit. An archive has the texts but not the files of the
-phone.
+The archive of a [history](#history) is in the spool too while it is read, at most two at a time
+of up to 1 GB each, so the spool has to be on a disk with room, not a small `tmpfs`. An archive
+has the texts but not the files of the phone.
+
+What accounts receive from outside is checked, and has a limit in memory. What the process
+dies of all the same, five times in a row while it works on one and the same message, it goes on
+without, and tells of it as `undecryptable`. A message that was only near is not blamed. An end in
+order counts for nothing.
 
 ## Events
 
@@ -407,11 +411,14 @@ Whoever links an account can choose on the phone to transfer the message history
 then uploads an archive, for which it has an hour from the pairing on, and the bridge makes
 events of it. When all are there it posts the event `history_available` with
 `{"batch_id","total"}`. If the user has chosen not to transfer it, or Signal has nothing
-after the hour, nothing is posted. A time in which Signal or the database cannot be reached
+after the hour, nothing is posted. An archive can have 1 GB as a file, 2 GB decompressed, 4 MB
+in one message or contact, and 3 million of these. Half a million messages take about 300 MB
+decompressed. A larger one is not tried again. A time in which Signal or the database cannot be reached
 costs no history: it is asked for until there is an answer. If the archive as a whole cannot
-be read, which is tried 5 times within two hours, or Signal still refuses after the hour to
-give it, the `last_error` of the account is `history_unreadable`, and the account works all the same. One message or chat that cannot be
-read is left out and counted.
+be read, which is tried 5 times within two hours, is too large, or Signal still refuses after the
+hour to give it, the `last_error` of the account is `history_unreadable`, and the account works all
+the same. A try the process has died in counts as one. One message or chat that cannot be read is
+left out and counted.
 
 Messages are received and sent meanwhile. The bridge also takes from the archive what it does
 not know yet of people, of groups and of the timers of the chats.

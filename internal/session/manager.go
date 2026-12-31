@@ -360,7 +360,8 @@ func refused(err error) bool {
 }
 
 // RestoreAll makes the state of the database true again when the process starts:
-// it removes what unfinished pairings left, settles the sends that were cut off,
+// it removes what unfinished pairings left, settles the sends that were cut off, counts what
+// the process before has died of,
 // starts delivering what waits, and connects every account that was linked, a few at
 // a time. It returns when each has been tried once; those that failed are tried again
 // in the background. No operation on an account is accepted before it has begun to
@@ -370,6 +371,9 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 		m.Log.Error().Err(logid.Error(err)).Msg("Unfinished pairings are not all removed")
 	}
 	if err := m.interruptSends(ctx); err != nil {
+		return err
+	}
+	if err := m.countCrashes(ctx); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -404,6 +408,37 @@ func (m *Manager) RestoreAll(ctx context.Context) error {
 		})
 	}
 	return nil
+}
+
+// countCrashes counts what the process before was working on when it died, if it has. It tries
+// until it can: nothing may be worked on before.
+func (m *Manager) countCrashes(ctx context.Context) error {
+	return m.untilItWorks(ctx, "What was in work is not counted, trying again", func(ctx context.Context) error {
+		n, err := m.DB.CountCrashes(ctx)
+		if err == nil && n > 0 {
+			m.Log.Warn().Int64("envelopes", n).Msg("The process before has died while it worked on something")
+		}
+		return err
+	})
+}
+
+// untilItWorks repeats a short step of the start for as long as the database fails. It returns
+// an error only when ctx has ended.
+func (m *Manager) untilItWorks(ctx context.Context, failed string, step func(ctx context.Context) error) error {
+	for failures := 0; ; failures++ {
+		attempt, cancel := context.WithTimeout(ctx, databaseTimeout)
+		err := step(attempt)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		m.Log.Error().Err(logid.Error(err)).Msg(failed)
+		select {
+		case <-m.After(pause(failures)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // restore starts the account's client and waits until its first try is over. A

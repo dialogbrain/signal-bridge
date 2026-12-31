@@ -153,7 +153,10 @@ func (l *ProcessLock) ReleaseClean() error {
 	<-l.done
 	ctx, cancel := context.WithTimeout(context.Background(), ReleaseWithin)
 	defer cancel()
-	_, err := l.conn.Exec(ctx, `INSERT INTO clean_release DEFAULT VALUES ON CONFLICT DO NOTHING`)
+	// Nothing is in work any more, also where that could not be noted.
+	_, err := l.conn.Exec(ctx, `
+		WITH none AS (UPDATE envelopes_in_work SET envelope = NULL WHERE envelope IS NOT NULL)
+		INSERT INTO clean_release DEFAULT VALUES ON CONFLICT DO NOTHING`)
 	_ = l.conn.Close(ctx)
 	if err != nil {
 		return fmt.Errorf("mark the release as clean: %w", err)

@@ -147,12 +147,34 @@ func TestWayOfABatch(t *testing.T) {
 
 	mustAwait(t, d, "a")
 	for want := range 3 {
-		if tries, err := d.HistoryFailed(ctx, "a"); err != nil || tries != want+1 {
+		if tries, err := d.HistoryTryFailed(ctx, "a", ReceivingHistory); err != nil || tries != want+1 {
 			t.Errorf("tries = %d, %v, want %d", tries, err, want+1)
 		}
 	}
+	wantTries := func(what string, step HistoryStep, want int, open bool) {
+		t.Helper()
+		if tries, is, err := d.HistoryTries(ctx, "a", step); err != nil || tries != want || is != open {
+			t.Errorf("%s: %d tries, open %v, %v, want %d, %v", what, tries, is, err, want, open)
+		}
+	}
+	wantTries("nothing begun", ReceivingHistory, 3, false)
+	must(t, d.BeginHistoryTry(ctx, "a", ReceivingHistory))
+	wantTries("one begun", ReceivingHistory, 4, true)
+	if _, answered, err := d.AwaitHistory(ctx, "a", began); err != nil || !answered {
+		t.Errorf("answered %v, %v, want that the phone has sent an archive", answered, err)
+	}
+	must(t, d.UndoHistoryTry(ctx, "a", ReceivingHistory))
+	must(t, d.UndoHistoryTry(ctx, "a", ReceivingHistory))
+	wantTries("undone", ReceivingHistory, 3, false)
+	must(t, d.BeginHistoryTry(ctx, "a", ReceivingHistory))
+	if tries, err := d.HistoryTryFailed(ctx, "a", ReceivingHistory); err != nil || tries != 4 {
+		t.Errorf("tries = %d, %v, want 4: a try counts once", tries, err)
+	}
+	wantTries("another step", BuildingHistory, 0, false)
+	must(t, d.BeginHistoryTry(ctx, "a", ReceivingHistory))
 	mustArchive(t, d, device, true, itemPlace{5, 1})
 	wantStates(t, d, "a building")
+	wantTries("received", BuildingHistory, 0, false)
 	if list, err := d.HistoryBatches(ctx, "a"); err != nil || len(list) != 0 {
 		t.Errorf("batches = %+v, %v, want none before it is ready", list, err)
 	}

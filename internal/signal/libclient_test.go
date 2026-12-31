@@ -20,6 +20,7 @@ import (
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/dialogbrain/signal-bridge/internal/spool"
 	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
@@ -73,6 +74,13 @@ func (r *clientRig) read(t *testing.T, aci uuid.UUID) *signalstore.Device {
 	return d
 }
 
+func testSpool(t *testing.T) *spool.Dir {
+	t.Helper()
+	files, err := spool.Open(t.TempDir())
+	must(t, err)
+	return files
+}
+
 func (r *clientRig) client(t *testing.T) *libClient {
 	t.Helper()
 	lost := func(_ context.Context, account string, e LostEnvelope) bool {
@@ -85,7 +93,7 @@ func (r *clientRig) client(t *testing.T) *libClient {
 		r.lost <- e
 		return r.storeLost
 	}
-	made, err := NewFactory(r.db, lost, zerolog.New(r.logs))("a", r.device, func(e events.SignalEvent) bool {
+	made, err := NewFactory(r.db, testSpool(t), lost, zerolog.New(r.logs))("a", r.device, func(e events.SignalEvent) bool {
 		switch e := e.(type) {
 		case *events.ChatEvent:
 			if m, ok := e.Event.(*signalpb.DataMessage); ok {

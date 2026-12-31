@@ -411,6 +411,112 @@ func TestFailingArchiveIsGivenUp(t *testing.T) {
 	r.wantNoBatch(t, "a")
 }
 
+func (r *rig) tries(t *testing.T) (tries int, open bool) {
+	t.Helper()
+	return store.TestCount(t, r.db, `SELECT coalesce(max(tries), 0) FROM history_batches`),
+		store.TestCount(t, r.db, `SELECT count(*) FROM history_batches WHERE trying`) == 1
+}
+
+// dies is what the process leaves that has died in a try of the history.
+func (r *rig) dies(t *testing.T, step store.HistoryStep) {
+	t.Helper()
+	must(t, r.db.BeginHistoryTry(context.Background(), "a", step))
+}
+
+// An archive can end the process, and then nothing is counted afterwards. So a try counts from
+// its beginning. The next one waits: something else that ends the process would be the reason
+// again otherwise.
+func TestArchiveThatEndsTheProcess(t *testing.T) {
+	r := newRig(t)
+	r.holdPauses = true
+	r.offered(t, "a")
+	received := make(chan struct{}, 1)
+	r.set(func(h *hooks) {
+		h.history = func(ctx context.Context, c *fakeClient) error {
+			must(t, c.answered(ctx))
+			if tries, open := r.tries(t); !open || tries != 5 {
+				t.Errorf("%d tries during the import, open %v, want the fifth", tries, open)
+			}
+			received <- struct{}{}
+			return errNoAnswer
+		}
+	})
+	_, _, err := r.db.AwaitHistory(context.Background(), "a", r.now())
+	must(t, err)
+	for range 4 {
+		r.dies(t, store.ReceivingHistory)
+		_, err := r.db.HistoryTryFailed(context.Background(), "a", store.ReceivingHistory)
+		must(t, err)
+	}
+	r.dies(t, store.ReceivingHistory)
+	store.TestExec(t, r.db, `UPDATE history_batches SET tries = 4`)
+
+	r.connect(t, "a")
+	waitUntil(t, "the pause", func() bool { r.mu.Lock(); defer r.mu.Unlock(); return len(r.pauses) == 1 })
+	if r.pauses[0] != historyPause(4) || r.asked() != 0 {
+		t.Errorf("pause = %v, asked %d times, want it to wait first", r.pauses[0], r.asked())
+	}
+	r.tryAgain <- time.Time{}
+	waitFor(t, received, "the fifth try")
+	waitUntil(t, "the try is not counted, for it says nothing", func() bool { tries, open := r.tries(t); return tries == 4 && !open })
+	r.wantCode(t, "a", true, "")
+	must(t, r.Disconnect("a"))
+
+	r.dies(t, store.ReceivingHistory)
+	r.takeCalls()
+	r.connect(t, "a")
+	waitUntil(t, "it is given up", func() bool { _, _, last := r.status("a"); return last != nil })
+	r.wantCode(t, "a", true, "history_unreadable")
+	r.wantCalls(t, "give the history up")
+	r.wantNoBatch(t, "a")
+}
+
+func TestTooLargeArchiveIsNotFetchedAgain(t *testing.T) {
+	r := newRig(t)
+	r.set(func(h *hooks) {
+		h.history = func(ctx context.Context, c *fakeClient) error {
+			must(t, c.answered(ctx))
+			return signal.ErrHistoryTooLarge
+		}
+	})
+	r.offered(t, "a")
+	r.takeCalls()
+	r.connect(t, "a")
+	waitUntil(t, "it is given up", func() bool { _, _, last := r.status("a"); return last != nil })
+	r.wantCode(t, "a", true, "history_unreadable")
+	r.wantCalls(t, "wait for the history", "give the history up")
+	r.wantNoBatch(t, "a")
+}
+
+// The same for the making of the events. A step that is done is not in the way again.
+func TestBuildThatEndsTheProcess(t *testing.T) {
+	r := newRig(t)
+	r.offered(t, "a")
+	_, _, err := r.db.AwaitHistory(context.Background(), "a", r.now())
+	must(t, err)
+	r.archive(t, "a")
+	store.TestExec(t, r.db, `UPDATE history_batches SET tries = 3`)
+	r.dies(t, store.BuildingHistory)
+	r.connect(t, "a")
+	r.batch(t, "a")
+	if r.pauses[0] != historyPause(4) {
+		t.Errorf("pauses = %v, want one before the next try", r.pauses)
+	}
+	if tries, open := r.tries(t); tries != 1 || open {
+		t.Errorf("%d tries, open %v, want that the early ones are forgotten", tries, open)
+	}
+
+	r.offered(t, "b")
+	_, _, err = r.db.AwaitHistory(context.Background(), "b", r.now())
+	must(t, err)
+	r.archive(t, "b")
+	store.TestExec(t, r.db, `UPDATE history_batches SET tries = 5, trying = true WHERE account_id = 'b'`)
+	r.connect(t, "b")
+	waitUntil(t, "it is given up", func() bool { _, _, last := r.status("b"); return last != nil })
+	r.wantCode(t, "b", true, "history_unreadable")
+	r.wantNoBatch(t, "b")
+}
+
 func TestEndedClientIsNoTry(t *testing.T) {
 	r := newRig(t)
 	r.set(func(h *hooks) {

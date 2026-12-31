@@ -202,7 +202,7 @@ func download(
 	return fmt.Errorf("%w: %v", ErrMediaDamaged, err)
 }
 
-// transfer is a download as mediaTransport sees it.
+// transfer is a download, of a file or of an archive, as mediaTransport sees it.
 type transfer struct {
 	left  int64 // how many bytes may still come
 	stall time.Duration

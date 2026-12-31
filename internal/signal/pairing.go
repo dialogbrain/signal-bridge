@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/store"
@@ -436,6 +437,9 @@ func (p *Pairer) tryCode(ctx context.Context, a *attempt, g *guard) (*signalstor
 		case event.State == signalmeow.StateProvisioningDataReceived:
 			return event.ProvisioningData, nil
 		default:
+			if failure := (*web.PanicError)(nil); errors.As(event.Err, &failure) {
+				logPanic(p.log, failure)
+			}
 			return nil, libraryError{event.Err}
 		}
 	}

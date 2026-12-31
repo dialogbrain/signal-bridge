@@ -23,7 +23,7 @@ import (
 // that ends with a batch to build, and then a HistoryBuild makes events of it.
 
 // AwaitHistory notes, at the time now, that the account's phone has offered its history. If
-// that is noted already it returns since when, and whether HistoryAnswered was called
+// that is noted already it returns since when, and whether the phone has sent an archive
 // since. It must come before an import, whose archive SweepHistory would take for a left
 // over one.
 func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) (began time.Time, answered bool, err error) {
@@ -44,31 +44,57 @@ func (d *DB) AwaitHistory(ctx context.Context, accountID string, now time.Time) 
 	return began, answered, err
 }
 
-// HistoryAnswered notes that the phone has sent an archive.
-func (d *DB) HistoryAnswered(ctx context.Context, accountID string) error {
-	_, err := d.history.affected(ctx, "note that the history has come",
-		`UPDATE history_batches SET answered = true WHERE account_id = $1 AND status = 'waiting'`, accountID)
+// HistoryStep is what is tried with a history. Each try is counted before it begins, so that
+// one that ends the process is counted too.
+type HistoryStep string
+
+const (
+	// ReceivingHistory: the archive the phone has sent is fetched and stored.
+	ReceivingHistory HistoryStep = "waiting"
+	// BuildingHistory: events are made of it.
+	BuildingHistory HistoryStep = "building"
+)
+
+// BeginHistoryTry counts a try. That the archive is received means that the phone has sent it,
+// which is noted as well.
+func (d *DB) BeginHistoryTry(ctx context.Context, accountID string, step HistoryStep) error {
+	_, err := d.history.affected(ctx, "begin with the history", `
+		UPDATE history_batches SET answered = true, trying = true, tries = tries + CASE WHEN trying THEN 0 ELSE 1 END
+		 WHERE account_id = $1 AND status = $2`, accountID, step)
 	return err
 }
 
-// HistoryFailed counts a try to receive the archive that has failed, and returns how many
-// that makes.
-func (d *DB) HistoryFailed(ctx context.Context, accountID string) (tries int, err error) {
-	return d.countTry(ctx, accountID, "waiting")
-}
-
-// BuildFailed is HistoryFailed for making the events.
-func (d *DB) BuildFailed(ctx context.Context, accountID string) (tries int, err error) {
-	return d.countTry(ctx, accountID, "building")
-}
-
-func (d *DB) countTry(ctx context.Context, accountID, status string) (tries int, err error) {
+// HistoryTryFailed ends a try, or counts one that has failed before it began, and returns how
+// many that makes.
+func (d *DB) HistoryTryFailed(ctx context.Context, accountID string, step HistoryStep) (tries int, err error) {
 	err = d.history.db.QueryRow(ctx, `
-		UPDATE history_batches SET tries = tries + 1 WHERE account_id = $1 AND status = $2 RETURNING tries`, accountID, status).Scan(&tries)
+		UPDATE history_batches SET tries = tries + CASE WHEN trying THEN 0 ELSE 1 END, trying = false
+		 WHERE account_id = $1 AND status = $2 RETURNING tries`, accountID, step).Scan(&tries)
 	if err != nil {
 		return 0, fmt.Errorf("count the failed history: %w", err)
 	}
 	return tries, nil
+}
+
+// UndoHistoryTry ends a try that says nothing of the archive: it does not count.
+func (d *DB) UndoHistoryTry(ctx context.Context, accountID string, step HistoryStep) error {
+	_, err := d.history.affected(ctx, "end the try of the history", `
+		UPDATE history_batches SET tries = greatest(tries - 1, 0), trying = false
+		 WHERE account_id = $1 AND status = $2 AND trying`, accountID, step)
+	return err
+}
+
+// HistoryTries returns how many tries were counted, and whether the last of them has not ended:
+// if none is running, the process has died in it.
+func (d *DB) HistoryTries(ctx context.Context, accountID string, step HistoryStep) (tries int, open bool, err error) {
+	err = d.history.db.QueryRow(ctx, `
+		SELECT tries, trying FROM history_batches WHERE account_id = $1 AND status = $2`, accountID, step).Scan(&tries, &open)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	} else if err != nil {
+		return 0, false, fmt.Errorf("read the tries of the history: %w", err)
+	}
+	return tries, open, nil
 }
 
 // NoHistory notes that none will come from the phone.
@@ -177,8 +203,12 @@ func (b *HistoryBuild) Recipients(ctx context.Context, after int64, limit int) (
 		return r, nil
 	}
 	list, err = dbutil.ConvertRowFn[*backuppb.Recipient](scan).NewRowIter(b.db.db.Query(ctx, `
-		SELECT recipient_id, data FROM signalmeow_backup_recipient WHERE account_id = $1 AND recipient_id > $2 ORDER BY recipient_id LIMIT $3`,
-		b.aci, after, limit)).AsList()
+		SELECT recipient_id, data FROM (
+			SELECT recipient_id, data, sum(octet_length(data)) OVER (ORDER BY recipient_id) - octet_length(data) AS before FROM (
+				SELECT recipient_id, data FROM signalmeow_backup_recipient
+				 WHERE account_id = $1 AND recipient_id > $2 ORDER BY recipient_id LIMIT $3) next) page
+		 WHERE before < $4 ORDER BY recipient_id`,
+		b.aci, after, limit, bytesAtOnce)).AsList()
 	if err != nil {
 		return nil, after, fmt.Errorf("read the recipients of the archive: %w", err)
 	}
@@ -205,7 +235,8 @@ func (b *HistoryBuild) Chats(ctx context.Context) ([]*ArchiveChat, error) {
 	return chats, nil
 }
 
-// Items returns the next items of a chat, at most limit, the oldest first.
+// Items returns the next items of a chat, the oldest first: none if there are no more, and at
+// most limit, or fewer when they are large.
 //
 // The library's own GetBackupChatItems gives the newest ones after a time, not the next,
 // and going on after the last time would leave out another item of that same time.
@@ -226,9 +257,14 @@ func (b *HistoryBuild) Items(ctx context.Context, chat *ArchiveChat, limit int) 
 		return item, nil
 	}
 	items, err := dbutil.ConvertRowFn[ArchiveItem](scan).NewRowIter(b.db.db.Query(ctx, `
-		SELECT message_id, sender_id, data FROM signalmeow_backup_message
-		 WHERE account_id = $1 AND chat_id = $2 AND (message_id, sender_id) > ($3, $4)
-		 ORDER BY message_id, sender_id LIMIT $5`, b.aci, int64(chat.Id), after.message, after.sender, limit)).AsList()
+		SELECT message_id, sender_id, data FROM (
+			SELECT message_id, sender_id, data,
+			       sum(octet_length(data)) OVER (ORDER BY message_id, sender_id) - octet_length(data) AS before FROM (
+				SELECT message_id, sender_id, data FROM signalmeow_backup_message
+				 WHERE account_id = $1 AND chat_id = $2 AND (message_id, sender_id) > ($3, $4)
+				 ORDER BY message_id, sender_id LIMIT $5) next) page
+		 WHERE before < $6 ORDER BY message_id, sender_id`,
+		b.aci, int64(chat.Id), after.message, after.sender, limit, bytesAtOnce)).AsList()
 	if err != nil {
 		return nil, fmt.Errorf("read the archive: %w", err)
 	}
@@ -282,7 +318,8 @@ func (b *HistoryBuild) store(
 	}
 	chatID, total := int64(chat.Id), b.Total+int64(len(payloads))
 	err = b.db.Txn(ctx, func(ctx context.Context) error {
-		if err := b.update(ctx, `chat_id = $2, message_id = $3, sender_id = $4, total = $5, skipped = $6`,
+		// The tries before this one have come less far, so they do not count any more.
+		if err := b.update(ctx, `chat_id = $2, message_id = $3, sender_id = $4, total = $5, skipped = $6, tries = least(tries, 1)`,
 			chatID, at.message, at.sender, total, string(reasons)); err != nil {
 			return err
 		}
@@ -327,6 +364,6 @@ func (b *HistoryBuild) Finish(ctx context.Context, available Event) error {
 		if _, err := b.db.Append(ctx, available); err != nil { // before the batch: see Rebind
 			return err
 		}
-		return b.update(ctx, `status = 'ready', used_at = now()`)
+		return b.update(ctx, `status = 'ready', trying = false, used_at = now()`)
 	})
 }
