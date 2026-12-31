@@ -48,7 +48,8 @@ jobs:
       # A branch without a pull request is left from a run that did not end. It is replaced.
       - name: Raise the library
         id: raise
-        if: steps.known.outputs.count == '0'
+        # The version too: without a new release the step above is skipped, and nothing equals '0'.
+        if: steps.check.outputs.version != '' && steps.known.outputs.count == '0'
         env:
           VERSION: ${{ steps.check.outputs.version }}
           BRANCH: ${{ steps.check.outputs.branch }}
