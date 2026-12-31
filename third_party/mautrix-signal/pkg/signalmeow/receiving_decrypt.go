@@ -56,7 +56,7 @@ func (cli *Client) decryptEnvelope(
 		return DecryptionResult{Err: fmt.Errorf("envelope missing destination service ID")}
 	}
 
-	switch *envelope.Type {
+	switch envelope.GetType() {
 	case signalpb.Envelope_UNIDENTIFIED_SENDER:
 		result, err := cli.decryptUnidentifiedSenderEnvelope(ctx, destinationServiceID, envelope)
 		if err != nil {
@@ -72,7 +72,7 @@ func (cli *Client) decryptEnvelope(
 		var result *DecryptionResult
 		var bundleType string
 		var ciphertextType libsignalgo.CiphertextMessageType
-		if *envelope.Type == signalpb.Envelope_PREKEY_MESSAGE {
+		if envelope.GetType() == signalpb.Envelope_PREKEY_MESSAGE {
 			result, err = cli.prekeyDecrypt(ctx, destinationServiceID, sender, envelope.Content, envelope.GetServerTimestamp())
 			bundleType = "prekey bundle"
 			ciphertextType = libsignalgo.CiphertextMessageTypePreKey

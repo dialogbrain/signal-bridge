@@ -45,6 +45,9 @@ func verifyMACStream(hmacKey [32]byte, input io.Reader, totalSize int64) (bool, 
 			return false, fmt.Errorf("total size is unknown")
 		}
 	}
+	if totalSize < IVLength+MACLength {
+		return false, fmt.Errorf("file too short to contain IV and MAC (%d bytes)", totalSize)
+	}
 	hasher := hmac.New(sha256.New, hmacKey[:])
 	_, err := io.CopyN(hasher, input, totalSize-MACLength)
 	if err != nil {
@@ -70,6 +73,8 @@ type decryptingReader struct {
 func (dr *decryptingReader) Read(p []byte) (int, error) {
 	if dr.remainingSize == 0 {
 		return 0, io.EOF
+	} else if dr.remainingSize < 0 || dr.remainingSize%aes.BlockSize != 0 {
+		return 0, fmt.Errorf("ciphertext not multiple of AES blocksize (%d bytes)", dr.remainingSize)
 	} else if len(p) < aes.BlockSize {
 		return 0, fmt.Errorf("buffer too small (must be at least %d bytes)", aes.BlockSize)
 	}
@@ -132,7 +137,22 @@ func aesDecryptStream(aesKey, macKey [32]byte, input io.Reader, totalSize int64)
 	}
 }
 
-func splitChunksStream(input io.Reader, callback func([]byte) error) error {
+// decompressed ends a decompression that gives more than there may be.
+type decompressed struct {
+	input io.Reader
+	left  int64
+}
+
+func (d *decompressed) Read(p []byte) (int, error) {
+	// One byte more than there may be tells whether it is all.
+	n, err := d.input.Read(p[:min(int64(len(p)), d.left+1)])
+	if d.left -= int64(n); d.left < 0 {
+		return 0, fmt.Errorf("%w: too much data in it", ErrTransferTooLarge)
+	}
+	return n, err
+}
+
+func splitChunksStream(input io.Reader, maxLen uint64, callback func([]byte) error) error {
 	byteReader, ok := input.(io.ByteReader)
 	if !ok {
 		bufInput := bufio.NewReader(input)
@@ -149,6 +169,9 @@ func splitChunksStream(input io.Reader, callback func([]byte) error) error {
 		}
 		if msgLen == 0 {
 			continue
+		}
+		if msgLen > maxLen {
+			return fmt.Errorf("%w: chunk of %d bytes", ErrTransferTooLarge, msgLen)
 		}
 		if msgLen > uint64(len(cachedBuf)) {
 			cachedBuf = make([]byte, max(msgLen, 8192))
@@ -167,7 +190,7 @@ func splitChunksStream(input io.Reader, callback func([]byte) error) error {
 
 func splitProtoChunksStream[ChunkType proto.Message](input io.Reader, callback func(ChunkType) error) error {
 	protoReflect := (*new(ChunkType)).ProtoReflect()
-	return splitChunksStream(input, func(buf []byte) error {
+	return splitChunksStream(input, DefaultTransferLimits.Chunk, func(buf []byte) error {
 		msg := protoReflect.New().Interface().(ChunkType)
 		err := proto.Unmarshal(buf, msg)
 		if err != nil {

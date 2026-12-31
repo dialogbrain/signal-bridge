@@ -45,7 +45,7 @@ func (st ServiceIDType) String() string {
 	case ServiceIDTypePNI:
 		return "PNI"
 	default:
-		panic(fmt.Sprintf("invalid ServiceIDType: %d", st))
+		return fmt.Sprintf("unknown(%d)", byte(st))
 	}
 }
 
@@ -168,6 +168,9 @@ func ServiceIDFromBytes(bytes []byte) (ServiceID, error) {
 	if len(bytes) == ServiceIDUUIDLength {
 		return NewACIServiceID(uuid.UUID(bytes)), nil
 	} else if len(bytes) == ServiceIDFixedBytesLength {
+		if bytes[0] > byte(ServiceIDTypePNI) {
+			return EmptyServiceID, fmt.Errorf("invalid ServiceID type: %d", bytes[0])
+		}
 		return ServiceID{
 			Type: ServiceIDType(bytes[0]),
 			UUID: uuid.UUID(bytes[1:]),

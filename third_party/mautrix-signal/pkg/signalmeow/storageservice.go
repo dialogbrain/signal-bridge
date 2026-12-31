@@ -48,13 +48,15 @@ var ErrStorageManifestDecryptFailed = errors.New("failed to decrypt storage mani
 // A sync that is already waiting to start will see whatever change triggered this call.
 func (cli *Client) QueueStorageSync(ctx context.Context) {
 	if cli.storageSyncQueued.CompareAndSwap(false, true) {
-		go cli.StorageSync(ctx)
+		go cli.inBackground(ctx, "storage sync", cli.StorageSync)
 	}
 }
 
 func (cli *Client) StorageSync(ctx context.Context) {
 	cli.storageSyncLock.Lock()
 	defer cli.storageSyncLock.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, storageSyncTimeout)
+	defer cancel()
 	cli.storageSyncQueued.Store(false)
 	if cli.storageResetPending.CompareAndSwap(true, false) {
 		cli.storageVersion = 0
@@ -194,9 +196,11 @@ func (cli *Client) processStorageInTxn(ctx context.Context, update *StorageUpdat
 		}
 	}
 	if len(changedContacts) > 0 {
-		go cli.handleEvent(&events.ContactList{
-			Contacts: changedContacts,
-			IsFromDB: true,
+		go cli.inBackground(ctx, "contact list", func(context.Context) {
+			cli.handleEvent(&events.ContactList{
+				Contacts: changedContacts,
+				IsFromDB: true,
+			})
 		})
 	}
 	return nil
@@ -319,7 +323,7 @@ func (cli *Client) fetchStorageManifest(ctx context.Context, storageKey []byte, 
 		return nil, nil
 	} else if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code %d fetching storage manifest", resp.StatusCode)
-	} else if body, err := io.ReadAll(resp.Body); err != nil {
+	} else if body, err := web.ReadBody(resp, maxStorageManifestSize); err != nil {
 		return nil, fmt.Errorf("failed to read storage manifest response: %w", err)
 	} else if err = proto.Unmarshal(body, &encryptedManifest); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal encrypted storage manifest: %w", err)
@@ -347,6 +351,7 @@ func (cli *Client) fetchStorageRecords(
 		recordKeys = append(recordKeys, decoded)
 	}
 	items := make([]*signalpb.StorageItem, 0, len(inputRecords))
+	size := 0
 	for i := 0; i < len(recordKeys); i += MaxReadStorageRecords {
 		end := i + MaxReadStorageRecords
 		if len(recordKeys) < end {
@@ -356,6 +361,12 @@ func (cli *Client) fetchStorageRecords(
 		itemChunk, err := cli.fetchStorageItemsChunk(ctx, keyChunk)
 		if err != nil {
 			return nil, nil, err
+		}
+		for _, item := range itemChunk {
+			size += len(item.GetKey()) + len(item.GetValue())
+		}
+		if size > maxStorageSize {
+			return nil, nil, fmt.Errorf("storage records: %w", web.ErrTooLarge)
 		}
 		items = append(items, itemChunk...)
 	}
@@ -423,7 +434,7 @@ func (cli *Client) fetchStorageItemsChunk(ctx context.Context, recordKeys [][]by
 		return nil, fmt.Errorf("failed to fetch storage records: %w", err)
 	} else if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code %d fetching storage records", resp.StatusCode)
-	} else if body, err = io.ReadAll(resp.Body); err != nil {
+	} else if body, err = web.ReadBody(resp, web.MaxResponseSize); err != nil {
 		return nil, fmt.Errorf("failed to read storage manifest response: %w", err)
 	} else if err = proto.Unmarshal(body, &storageItems); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal encrypted storage manifest: %w", err)

@@ -622,7 +622,7 @@ func (cli *Client) keyCheckLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(checkTime):
-			err := cli.CheckAndUploadNewPreKeys(ctx, cli.Store.ACIPreKeyStore)
+			err := cli.checkPreKeys(ctx, cli.Store.ACIPreKeyStore)
 			if err != nil {
 				log.Err(err).Msg("Error checking and uploading new prekeys for ACI identity")
 				// Retry within half an hour
@@ -631,7 +631,7 @@ func (cli *Client) keyCheckLoop(ctx context.Context) {
 				continue
 			}
 			if cli.Store.PNI != uuid.Nil {
-				err = cli.CheckAndUploadNewPreKeys(ctx, cli.Store.PNIPreKeyStore)
+				err = cli.checkPreKeys(ctx, cli.Store.PNIPreKeyStore)
 				if err != nil {
 					if errors.Is(err, errPrekeyUpload422) {
 						log.Err(err).Msg("Got 422 error while uploading PNI prekeys, deleting session")

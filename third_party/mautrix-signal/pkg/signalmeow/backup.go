@@ -64,15 +64,23 @@ func (cli *Client) FetchAndProcessTransfer(ctx context.Context, meta *TransferAr
 	if err != nil {
 		return fmt.Errorf("failed to derive transfer keys: %w", err)
 	}
-	file, err := os.CreateTemp("", "signalmeow-transfer-archive-*")
+	limits := cli.TransferLimits.orDefault()
+	var file *os.File
+	if cli.TempFile != nil {
+		file, err = cli.TempFile()
+	} else {
+		file, err = os.CreateTemp("", "signalmeow-transfer-archive-*")
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 	defer func() {
 		_ = file.Close()
-		_ = os.Remove(file.Name())
+		if cli.TempFile == nil {
+			_ = os.Remove(file.Name())
+		}
 	}()
-	err = downloadTransferArchive(ctx, meta, file)
+	err = downloadTransferArchive(ctx, meta, file, limits.File)
 	if err != nil {
 		return err
 	}
@@ -99,7 +107,7 @@ func (cli *Client) FetchAndProcessTransfer(ctx context.Context, meta *TransferAr
 		if err != nil {
 			return fmt.Errorf("failed to clear backup: %w", err)
 		}
-		err = cli.processTransferArchive(ctx, aesKey, hmacKey, file, stat.Size())
+		err = cli.processTransferArchive(ctx, aesKey, hmacKey, file, stat.Size(), limits)
 		if err != nil {
 			return err
 		}
@@ -120,7 +128,9 @@ func (cli *Client) FetchAndProcessTransfer(ctx context.Context, meta *TransferAr
 	return nil
 }
 
-func (cli *Client) processTransferArchive(ctx context.Context, aesKey, hmacKey [32]byte, file io.Reader, size int64) error {
+func (cli *Client) processTransferArchive(
+	ctx context.Context, aesKey, hmacKey [32]byte, file io.Reader, size int64, limits TransferLimits,
+) error {
 	decrypter := aesDecryptStream(aesKey, hmacKey, file, size)
 	bufDecrypted := bufio.NewReader(decrypter)
 	decompressor, err := gzip.NewReader(bufDecrypted)
@@ -130,7 +140,8 @@ func (cli *Client) processTransferArchive(ctx context.Context, aesKey, hmacKey [
 	// There's an unknown amount of zero padding after the gzip stream,
 	// so tell gzip not to try to read another stream after the first one.
 	decompressor.Multistream(false)
-	err = splitChunksStream(decompressor, (&archiveChunkProcessor{cli: cli, ctx: ctx}).processChunk)
+	chunks := &decompressed{input: decompressor, left: limits.Decompressed}
+	err = splitChunksStream(chunks, limits.Chunk, (&archiveChunkProcessor{cli: cli, ctx: ctx, left: limits.Frames}).processChunk)
 	if err != nil {
 		return err
 	}
@@ -165,6 +176,7 @@ type archiveChunkProcessor struct {
 	cli  *Client
 	ctx  context.Context
 	info *backuppb.BackupInfo
+	left int // how many frames there may still be
 }
 
 const BackupVersion = 1
@@ -185,6 +197,9 @@ func (acp *archiveChunkProcessor) processChunk(buf []byte) error {
 		}
 		zerolog.Ctx(acp.ctx).Info().Any("backup_info", acp.info).Msg("Received backup info")
 		return nil
+	}
+	if acp.left--; acp.left < 0 {
+		return fmt.Errorf("%w: too many frames", ErrTransferTooLarge)
 	}
 	var frame backuppb.Frame
 	err := proto.Unmarshal(buf, &frame)
@@ -239,10 +254,16 @@ func (cli *Client) deriveTransferKeys() (aesKey, hmacKey [32]byte, err error) {
 	return
 }
 
-func downloadTransferArchive(ctx context.Context, meta *TransferArchiveMetadata, writeTo io.Writer) error {
+func downloadTransferArchive(ctx context.Context, meta *TransferArchiveMetadata, writeTo io.Writer, limit int64) error {
 	resp, err := web.GetAttachment(ctx, getAttachmentPath(0, meta.Key), meta.CDN)
 	if err != nil {
 		return fmt.Errorf("failed to download transfer archive: %w", err)
+	}
+	defer web.CloseBody(resp)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status downloading transfer archive: %d", resp.StatusCode)
+	} else if resp.ContentLength > limit {
+		return fmt.Errorf("%w: file of %d bytes", ErrTransferTooLarge, resp.ContentLength)
 	}
 	if writeToFile, ok := writeTo.(*os.File); ok {
 		fileInfo, err := writeToFile.Stat()
@@ -257,9 +278,11 @@ func downloadTransferArchive(ctx context.Context, meta *TransferArchiveMetadata,
 			}
 		}
 	}
-	_, err = io.Copy(writeTo, resp.Body)
+	n, err := io.Copy(writeTo, io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return fmt.Errorf("failed to write transfer archive to disk: %w", err)
+	} else if n > limit {
+		return fmt.Errorf("%w: file of more than %d bytes", ErrTransferTooLarge, limit)
 	}
 	return nil
 }

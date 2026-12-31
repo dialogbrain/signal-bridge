@@ -1,0 +1,66 @@
+diff --git a/pkg/signalmeow/web/web.go b/pkg/signalmeow/web/web.go
+index 0811956..30d31a3 100644
+--- a/pkg/signalmeow/web/web.go
++++ b/pkg/signalmeow/web/web.go
+@@ -23,6 +23,7 @@ import (
+ 	"crypto/x509"
+ 	_ "embed"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -175,6 +176,25 @@ func (e HTTPStatusError) Error() string {
+ 	return e.Status
+ }
+ 
++// MaxResponseSize is the most that is read of an answer which is kept in memory.
++const MaxResponseSize = 32 << 20
++
++// ErrTooLarge is the error for a body that is larger than what may be read of it.
++var ErrTooLarge = errors.New("response is too large")
++
++// ReadBody reads the whole body of a response, or fails with ErrTooLarge when it has more
++// than limit bytes.
++func ReadBody(resp *http.Response, limit int64) ([]byte, error) {
++	if resp.ContentLength > limit {
++		return nil, fmt.Errorf("%w: %d bytes", ErrTooLarge, resp.ContentLength)
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if err == nil && int64(len(body)) > limit {
++		return nil, fmt.Errorf("%w: more than %d bytes", ErrTooLarge, limit)
++	}
++	return body, err
++}
++
+ func CloseBody(resp *http.Response) {
+ 	if resp != nil && resp.Body != nil {
+ 		_ = resp.Body.Close()
+@@ -207,7 +227,7 @@ func DecodeHTTPResponseBody(ctx context.Context, out any, resp *http.Response) e
+ 	// Check if status code indicates success
+ 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+ 		// Read the whole body and log it
+-		body, _ := io.ReadAll(resp.Body)
++		body, _ := ReadBody(resp, MaxResponseSize)
+ 		zerolog.Ctx(ctx).Debug().
+ 			Str("body", string(body)).
+ 			Int("status_code", resp.StatusCode).
+@@ -230,17 +250,11 @@ func GetAttachment(ctx context.Context, path string, cdnNumber uint32) (*http.Re
+ 		Uint32("cdn_number", cdnNumber).
+ 		Logger()
+ 	var host string
+-	if int(cdnNumber) >= len(CDNHosts) {
+-		log.Warn().Msg("Invalid CDN index")
+-		host = CDN1Hostname
+-	} else {
+-		host = CDNHosts[cdnNumber]
+-	}
+ 	if cdnNumber == 0 {
+ 		// This is basically a fallback if cdnNumber is not set,
+ 		// but it also seems to be the right host if cdnNumber == 0
+ 		host = CDNHosts[0]
+-	} else if cdnNumber > 0 && int(cdnNumber) <= len(CDNHosts) {
++	} else if uint64(cdnNumber) < uint64(len(CDNHosts)) {
+ 		// Pull CDN hosts from array (cdnNumber is 1-indexed, but we have a placeholder host at index 0)
+ 		// (the 1-indexed is just an assumption, other clients seem to only explicitly handle cdnNumber == 0 and 2)
+ 		host = CDNHosts[cdnNumber]

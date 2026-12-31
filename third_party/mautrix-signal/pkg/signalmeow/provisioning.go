@@ -96,6 +96,7 @@ func PerformProvisioning(ctx context.Context, deviceStore store.DeviceStore, dev
 	c := make(chan ProvisioningResponse, 4)
 	go func() {
 		defer close(c)
+		defer recoverProvisioning(c)
 
 		timeoutCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
@@ -157,10 +158,13 @@ func finishProvisioning(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create aci identity key pair: %w", err)
 	}
+	if len(provisioningMessage.GetProfileKey()) != libsignalgo.ProfileKeyLength {
+		return nil, fmt.Errorf("invalid profile key length: %d", len(provisioningMessage.GetProfileKey()))
+	}
 	profileKey := libsignalgo.ProfileKey(provisioningMessage.GetProfileKey())
 
 	password := random.String(22)
-	code := provisioningMessage.ProvisioningCode
+	code := provisioningMessage.GetProvisioningCode()
 	aciRegistrationID := mrand.IntN(16383) + 1
 	aciSignedPreKey := GenerateSignedPreKey(1, aciIdentityKeyPair)
 	aciPQLastResortPreKey := GenerateKyberPreKeys(1, 1, aciIdentityKeyPair)[0]
@@ -199,7 +203,7 @@ func finishProvisioning(
 		ctx,
 		aci.String(),
 		password,
-		*code,
+		code,
 		hasE164,
 		aciRegistrationID,
 		pniRegistrationID,
@@ -212,6 +216,10 @@ func finishProvisioning(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to confirm device: %w", err)
+	}
+
+	if deviceResponse.PNI != uuid.Nil && pniIdentityKeyPair == nil {
+		return nil, fmt.Errorf("the account has a PNI, and the provisioning message no keys for it")
 	}
 
 	deviceId := 1
@@ -353,11 +361,11 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
 	}
 
 	// Wait for provisioning message in a request, then send a response
-	if *msg.Type == signalpb.WebSocketMessage_REQUEST &&
-		*msg.Request.Verb == http.MethodPut &&
-		*msg.Request.Path == "/v1/message" {
+	if msg.GetType() == signalpb.WebSocketMessage_REQUEST &&
+		msg.GetRequest().GetVerb() == http.MethodPut &&
+		msg.GetRequest().GetPath() == "/v1/message" {
 
-		err = proto.Unmarshal(msg.Request.Body, envelope)
+		err = proto.Unmarshal(msg.GetRequest().GetBody(), envelope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to unmarshal provisioning message: %w", err)
 		}
@@ -374,13 +382,13 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
 			return nil, fmt.Errorf("timeout waiting for provisioning continue")
 		}
 
-		response := web.CreateWSResponse(ctx, *msg.Request.Id, 200)
+		response := web.CreateWSResponse(ctx, msg.GetRequest().GetId(), 200)
 		err = wspb.Write(ctx, ws, response)
 		if err != nil {
 			return nil, fmt.Errorf("failed to write websocket message: %w", err)
 		}
 	} else {
-		return nil, fmt.Errorf("invalid provisioning message, type: %v, verb: %v, path: %v", *msg.Type, *msg.Request.Verb, *msg.Request.Path)
+		return nil, fmt.Errorf("invalid provisioning message, type: %v, verb: %v, path: %v", msg.GetType(), msg.GetRequest().GetVerb(), msg.GetRequest().GetPath())
 	}
 	provisioningMessage, err := provisioningCipher.Decrypt(envelope)
 	if err != nil {

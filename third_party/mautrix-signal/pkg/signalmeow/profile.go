@@ -26,7 +26,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -309,15 +308,15 @@ func (cli *Client) fetchProfileWithRequestAndKey(ctx context.Context, signalID u
 		}
 	}
 	logEvt.Msg("Got profile response")
-	if *resp.Status < 200 || *resp.Status >= 300 {
-		if *resp.Status == 401 {
+	if status := resp.GetStatus(); status < 200 || status >= 300 {
+		if status == 401 {
 			return nil, ErrProfileUnauthorized
-		} else if *resp.Status == 404 {
+		} else if status == 404 {
 			return nil, ErrProfileNotFound
-		} else if *resp.Status >= 500 {
-			return nil, fmt.Errorf("%w %d", ErrProfileInternalError, *resp.Status)
+		} else if status >= 500 {
+			return nil, fmt.Errorf("%w %d", ErrProfileInternalError, status)
 		}
-		return nil, fmt.Errorf("unexpected status code %d", *resp.Status)
+		return nil, fmt.Errorf("unexpected status code %d", status)
 	}
 	var profileResponse ProfileResponse
 	err = json.Unmarshal(resp.Body, &profileResponse)
@@ -370,7 +369,7 @@ func (cli *Client) DownloadUserAvatar(ctx context.Context, avatarPath string, pr
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unexpected response status: %w", web.HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status})
 	}
-	encryptedAvatar, err := io.ReadAll(resp.Body)
+	encryptedAvatar, err := web.ReadBody(resp, web.MaxResponseSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}

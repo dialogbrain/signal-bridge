@@ -20,12 +20,10 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"runtime/debug"
 	"slices"
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/random"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
@@ -87,13 +85,6 @@ func (cli *Client) tryHandleRetryRequest(
 	result DecryptionResult,
 	dem *libsignalgo.DecryptionErrorMessage,
 ) {
-	defer func() {
-		if v := recover(); v != nil {
-			zerolog.Ctx(ctx).Err(exerrors.RecoverToError(v)).
-				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
-				Msg("Panic in retry request handler")
-		}
-	}()
 	err := cli.handleRetryRequest(ctx, result, dem)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to handle decryption error message in background")

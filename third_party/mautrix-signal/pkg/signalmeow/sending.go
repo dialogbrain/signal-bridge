@@ -990,8 +990,8 @@ func (cli *Client) sendContent(
 		return sentUnidentified, err
 	}
 	log = log.With().
-		Uint64("response_id", *response.Id).
-		Uint32("response_status", *response.Status).
+		Uint64("response_id", response.GetId()).
+		Uint32("response_status", response.GetStatus()).
 		Logger()
 	if json.Valid(response.GetBody()) {
 		log.Debug().RawJSON("response_body", response.GetBody()).Msg("DEBUG: message send response data")
@@ -1005,14 +1005,14 @@ func (cli *Client) sendContent(
 	// Check to see if our status is retryable
 	needToRetry := false
 	for _, status := range retryableStatuses {
-		if *response.Status == status {
+		if response.GetStatus() == status {
 			needToRetry = true
 			break
 		}
 	}
 
 	if needToRetry {
-		if *response.Status == 409 || *response.Status == 410 {
+		if response.GetStatus() == 409 || response.GetStatus() == 410 {
 			err = cli.handleSingleRecipient409410Response(ctx, recipient, response)
 			if content.SenderKeyDistributionMessage != nil {
 				if err == nil {
@@ -1020,7 +1020,7 @@ func (cli *Client) sendContent(
 				}
 				return false, err
 			}
-		} else if *response.Status == 428 {
+		} else if response.GetStatus() == 428 {
 			err = cli.handle428(ctx, recipient, response)
 		}
 		if err != nil {
@@ -1032,7 +1032,7 @@ func (cli *Client) sendContent(
 			log.Err(err).Msg("2nd try sendMessage error")
 			return sentUnidentified, err
 		}
-	} else if *response.Status == 401 && useUnidentifiedSender {
+	} else if response.GetStatus() == 401 && useUnidentifiedSender {
 		if content.SenderKeyDistributionMessage != nil {
 			return sentUnidentified, fmt.Errorf("unauthorized to send sender key distribution message via sealed sender")
 		}
@@ -1043,17 +1043,17 @@ func (cli *Client) sendContent(
 			log.Err(err).Msg("2nd try sendMessage error")
 			return sentUnidentified, err
 		}
-	} else if *response.Status == 404 {
+	} else if response.GetStatus() == 404 {
 		err = cli.Store.ACISessionStore.RemoveAllSessionsForServiceID(ctx, recipient)
 		if err != nil {
 			log.Err(err).Msg("Failed to remove sessions after 404")
 		}
 		cli.Store.RecipientStore.MarkUnregistered(ctx, recipient, true)
 		return sentUnidentified, fmt.Errorf("%w (send returned 404)", ErrUnregisteredUser)
-	} else if *response.Status == 413 || *response.Status == 429 {
-		return sentUnidentified, fmt.Errorf("%w (send returned %d)", ErrRateLimited, *response.Status)
-	} else if *response.Status != 200 {
-		return sentUnidentified, fmt.Errorf("unexpected status code while sending: %d", *response.Status)
+	} else if response.GetStatus() == 413 || response.GetStatus() == 429 {
+		return sentUnidentified, fmt.Errorf("%w (send returned %d)", ErrRateLimited, response.GetStatus())
+	} else if response.GetStatus() != 200 {
+		return sentUnidentified, fmt.Errorf("unexpected status code while sending: %d", response.GetStatus())
 	}
 
 	return sentUnidentified, nil
@@ -1164,7 +1164,7 @@ func (cli *Client) handle428(ctx context.Context, recipient libsignalgo.ServiceI
 	var retryAfterSeconds uint64 = 0
 	// Find retry after header
 	for _, header := range response.Headers {
-		key, value := strings.Split(header, ":")[0], strings.Split(header, ":")[1]
+		key, value, _ := strings.Cut(header, ":")
 		if key == "Retry-After" {
 			retryAfterSeconds, err = strconv.ParseUint(value, 10, 64)
 			if err != nil {

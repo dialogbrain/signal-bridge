@@ -1,0 +1,97 @@
+diff --git a/pkg/signalmeow/attachments.go b/pkg/signalmeow/attachments.go
+index d0ea3f3..7d5d95e 100644
+--- a/pkg/signalmeow/attachments.go
++++ b/pkg/signalmeow/attachments.go
+@@ -74,6 +74,14 @@ func DownloadAttachmentWithPointer(ctx context.Context, a *signalpb.AttachmentPo
+ 	)
+ }
+ 
++// downloadToMemory downloads an attachment that has at most limit bytes as it is on the CDN.
++func downloadToMemory(ctx context.Context, a *signalpb.AttachmentPointer, limit int64) ([]byte, error) {
++	return downloadAttachment(
++		ctx, a.GetCdnId(), a.GetCdnKey(), a.GetCdnNumber(), a.Key, a.GetDigest(), false, a.GetSize(), nil, limit,
++	)
++}
++
++// DownloadAttachment keeps an attachment in memory if into is nil, up to web.MaxResponseSize.
+ func DownloadAttachment(
+ 	ctx context.Context,
+ 	cdnID uint64,
+@@ -83,6 +91,22 @@ func DownloadAttachment(
+ 	plaintextDigest bool,
+ 	size uint32,
+ 	into *os.File,
++) ([]byte, error) {
++	return downloadAttachment(
++		ctx, cdnID, cdnKey, cdnNumber, key, digest, plaintextDigest, size, into, web.MaxResponseSize,
++	)
++}
++
++func downloadAttachment(
++	ctx context.Context,
++	cdnID uint64,
++	cdnKey string,
++	cdnNumber uint32,
++	key, digest []byte,
++	plaintextDigest bool,
++	size uint32,
++	into *os.File,
++	inMemory int64,
+ ) ([]byte, error) {
+ 	resp, err := web.GetAttachment(ctx, getAttachmentPath(cdnID, cdnKey), cdnNumber)
+ 	if err != nil {
+@@ -97,12 +121,7 @@ func DownloadAttachment(
+ 	if resp.StatusCode > 400 {
+ 		body, err = io.ReadAll(io.LimitReader(resp.Body, 4096))
+ 	} else if into == nil {
+-		if resp.ContentLength > 0 {
+-			body = make([]byte, resp.ContentLength)
+-			_, err = io.ReadFull(resp.Body, body)
+-		} else {
+-			body, err = io.ReadAll(http.MaxBytesReader(nil, resp.Body, max(int64(size), 32*1024)*2))
+-		}
++		body, err = web.ReadBody(resp, inMemory)
+ 	} else {
+ 		err = fallocate.Fallocate(into, int(resp.ContentLength))
+ 		if err != nil {
+@@ -141,6 +160,9 @@ func macAndAESDecrypt(body, key []byte) ([]byte, error) {
+ 	if len(key) != 64 {
+ 		return nil, fmt.Errorf("invalid key length (%d bytes)", len(key))
+ 	}
++	if len(body) < MACLength {
++		return nil, fmt.Errorf("body too short to contain MAC (%d bytes)", len(body))
++	}
+ 	l := len(body) - MACLength
+ 	if !verifyMAC(key[MACLength:], body[:l], body[l:]) {
+ 		return nil, ErrInvalidMACForAttachment
+@@ -174,6 +196,11 @@ func decryptAttachment(body, key, digest []byte, plaintextDigest bool, size uint
+ }
+ 
+ func decryptAttachmentFile(file *os.File, downloadedSize int64, key, digest []byte, plaintextDigest bool, size uint32) error {
++	if len(key) != 64 {
++		return fmt.Errorf("invalid key length (%d bytes)", len(key))
++	} else if downloadedSize < IVLength+MACLength {
++		return fmt.Errorf("file too short to contain IV and MAC (%d bytes)", downloadedSize)
++	}
+ 	if !plaintextDigest {
+ 		hasher := sha256.New()
+ 		if _, err := io.Copy(hasher, file); err != nil {
+@@ -360,6 +387,9 @@ func (cli *Client) uploadAttachmentTUS(
+ 	uploadAttributes attachmentV4UploadAttributes,
+ 	encryptedWithMAC []byte,
+ ) error {
++	if uploadAttributes.Headers == nil {
++		uploadAttributes.Headers = make(map[string]string)
++	}
+ 	uploadAttributes.Headers["Tus-Resumable"] = "1.0.0"
+ 	uploadAttributes.Headers["Upload-Length"] = fmt.Sprintf("%d", len(encryptedWithMAC))
+ 	uploadAttributes.Headers["Upload-Metadata"] = "filename " + base64.StdEncoding.EncodeToString([]byte(uploadAttributes.Key))
+@@ -423,7 +453,7 @@ func (cli *Client) UploadGroupAvatar(ctx context.Context, avatarBytes []byte, gi
+ 		log.Err(err).Msg("Error sending request fetching avatar upload form")
+ 		return "", err
+ 	}
+-	body, err := io.ReadAll(resp.Body)
++	body, err := web.ReadBody(resp, web.MaxResponseSize)
+ 	web.CloseBody(resp)
+ 	if err != nil {
+ 		log.Err(err).Msg("Error decoding response body fetching upload attributes")

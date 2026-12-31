@@ -1,0 +1,48 @@
+diff --git a/pkg/libsignalgo/storeutil.go b/pkg/libsignalgo/storeutil.go
+index 4041c9b..560b225 100644
+--- a/pkg/libsignalgo/storeutil.go
++++ b/pkg/libsignalgo/storeutil.go
+@@ -34,7 +34,11 @@ type WrappedStore[T any] struct {
+ }
+ 
+ type CallbackContext struct {
+-	Error  error
++	Error error
++	// panicked is what a callback has panicked with. The panic goes on once libsignal, whose
++	// frames it must not skip, has returned.
++	panicked any
++
+ 	Ctx    context.Context
+ 	Unrefs []unsafe.Pointer
+ }
+@@ -58,8 +62,18 @@ func wrapStore[T any](ctx *CallbackContext, store T) unsafe.Pointer {
+ 	return wrappedStore
+ }
+ 
+-func wrapStoreCallbackCustomReturn[T any](storeCtx unsafe.Pointer, callback func(store T, ctx context.Context) (int, error)) C.int {
++var errCallbackPanicked = errors.New("callback panicked")
++
++func (ctx *CallbackContext) keepPanic(result *C.int) {
++	if value := recover(); value != nil {
++		ctx.panicked, ctx.Error = value, errCallbackPanicked
++		*result = -1
++	}
++}
++
++func wrapStoreCallbackCustomReturn[T any](storeCtx unsafe.Pointer, callback func(store T, ctx context.Context) (int, error)) (result C.int) {
+ 	wrap := gopointer.Restore(storeCtx).(*WrappedStore[T])
++	defer wrap.Ctx.keepPanic(&result)
+ 	retVal, err := callback(wrap.Store, wrap.Ctx.Ctx)
+ 	if err != nil {
+ 		wrap.Ctx.Error = err
+@@ -67,8 +81,9 @@ func wrapStoreCallbackCustomReturn[T any](storeCtx unsafe.Pointer, callback func
+ 	return C.int(retVal)
+ }
+ 
+-func wrapStoreCallback[T any](storeCtx unsafe.Pointer, callback func(store T, ctx context.Context) error) C.int {
++func wrapStoreCallback[T any](storeCtx unsafe.Pointer, callback func(store T, ctx context.Context) error) (result C.int) {
+ 	wrap := gopointer.Restore(storeCtx).(*WrappedStore[T])
++	defer wrap.Ctx.keepPanic(&result)
+ 	if err := callback(wrap.Store, wrap.Ctx.Ctx); err != nil {
+ 		wrap.Ctx.Error = err
+ 		return -1

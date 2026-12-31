@@ -1,0 +1,14 @@
+diff --git a/pkg/signalmeow/groupcache.go b/pkg/signalmeow/groupcache.go
+index 1c969a9..0d0419e 100644
+--- a/pkg/signalmeow/groupcache.go
++++ b/pkg/signalmeow/groupcache.go
+@@ -317,6 +317,9 @@ func (gc *GroupCache) ApplyUpdate(change *GroupChange, endorsementResponse libsi
+ 	if change.ModifyDisappearingMessagesDuration != nil {
+ 		cached.DisappearingMessagesDuration = *change.ModifyDisappearingMessagesDuration
+ 	}
++	if cached.AccessControl == nil {
++		cached.AccessControl = &GroupAccessControl{}
++	}
+ 	if change.ModifyAttributesAccess != nil {
+ 		cached.AccessControl.Attributes = *change.ModifyAttributesAccess
+ 	}

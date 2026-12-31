@@ -1,0 +1,14 @@
+diff --git a/pkg/libsignalgo/error.go b/pkg/libsignalgo/error.go
+index 9c66711..d01e101 100644
+--- a/pkg/libsignalgo/error.go
++++ b/pkg/libsignalgo/error.go
+@@ -132,6 +132,9 @@ func (ctx *CallbackContext) wrapError(signalError *C.SignalFfiError) error {
+ 	}
+ 
+ 	defer C.signal_error_free(signalError)
++	if ctx.panicked != nil {
++		panic(ctx.panicked)
++	}
+ 
+ 	errorType := C.signal_error_get_type(signalError)
+ 	if ErrorCode(errorType) == ErrorCodeCallbackError {

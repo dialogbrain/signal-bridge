@@ -123,6 +123,7 @@ func (cli *Client) StartReceiveLoops(ctx context.Context) (chan SignalConnection
 	cli.loopWg.Add(2)
 	go func() {
 		defer cli.loopWg.Done()
+		defer cli.recoverPanic("event buffer", false)
 		writeCallbackTimer := time.Now()
 		callbackCount := 0
 		for {
@@ -146,6 +147,7 @@ func (cli *Client) StartReceiveLoops(ctx context.Context) (chan SignalConnection
 	}()
 	go func() {
 		defer cli.loopWg.Done()
+		defer cli.recoverPanic("status loop", true)
 		defer close(statusChan)
 		defer loopCancel()
 		var currentStatus, lastAuthStatus, lastUnauthStatus web.SignalWebsocketConnectionStatus
@@ -270,21 +272,23 @@ func (cli *Client) StartReceiveLoops(ctx context.Context) (chan SignalConnection
 			return
 		case <-initialConnectChan:
 			log.Info().Msg("Both websockets connected")
-			err = cli.RegisterCapabilities(loopCtx)
-			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to register capabilities")
-			} else {
-				zerolog.Ctx(ctx).Debug().Msg("Successfully registered capabilities")
-			}
+			cli.inBackground(loopCtx, "capabilities", func(reqCtx context.Context) {
+				err = cli.RegisterCapabilities(reqCtx)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to register capabilities")
+				} else {
+					zerolog.Ctx(ctx).Debug().Msg("Successfully registered capabilities")
+				}
+			})
 			// Start loop to check for and upload more prekeys. Not included in loopWg
 			// as it may call StopReceiveLoops which waits for the wait group.
-			go cli.keyCheckLoop(loopCtx)
+			go cli.inBackground(loopCtx, "pre-key loop", cli.keyCheckLoop)
 			// TODO hacky
 			if cli.SyncContactsOnConnect {
-				cli.SendContactSyncRequest(loopCtx)
+				cli.inBackground(loopCtx, "contact request", func(ctx context.Context) { cli.SendContactSyncRequest(ctx) })
 			}
 			if cli.Store.MasterKey == nil {
-				cli.SendStorageMasterKeyRequest(loopCtx)
+				cli.inBackground(loopCtx, "key request", func(ctx context.Context) { cli.SendStorageMasterKeyRequest(ctx) })
 			}
 		}
 	}()
@@ -333,14 +337,14 @@ func (cli *Client) ClearKeysAndDisconnect(ctx context.Context) error {
 func (cli *Client) incomingRequestHandler(ctx context.Context, req *signalpb.WebSocketRequestMessage) (*web.SimpleResponse, error) {
 	log := zerolog.Ctx(ctx).With().
 		Str("handler", "incoming request handler").
-		Str("verb", *req.Verb).
-		Str("path", *req.Path).
-		Uint64("incoming_request_id", *req.Id).
+		Str("verb", req.GetVerb()).
+		Str("path", req.GetPath()).
+		Uint64("incoming_request_id", req.GetId()).
 		Logger()
 	ctx = log.WithContext(ctx)
-	if *req.Verb == http.MethodPut && *req.Path == "/api/v1/message" {
+	if req.GetVerb() == http.MethodPut && req.GetPath() == "/api/v1/message" {
 		return cli.incomingAPIMessageHandler(ctx, req)
-	} else if *req.Verb == http.MethodPut && *req.Path == "/api/v1/queue/empty" {
+	} else if req.GetVerb() == http.MethodPut && req.GetPath() == "/api/v1/queue/empty" {
 		log.Debug().Msg("Received queue empty notice")
 		cli.handleEvent(&events.QueueEmpty{})
 	} else {
@@ -364,6 +368,26 @@ func (cli *Client) incomingAPIMessageHandler(ctx context.Context, req *signalpb.
 		Uint64("server_timestamp", envelope.GetServerTimestamp()).
 		Logger()
 	ctx = log.WithContext(ctx)
+	response := &web.SimpleResponse{Status: 200}
+	handle := func(ctx context.Context) (err error) {
+		response, err = cli.handleEnvelope(ctx, envelope)
+		return err
+	}
+	if cli.HandleEnvelope != nil {
+		err = cli.HandleEnvelope(ctx, envelope, handle)
+	} else {
+		err = handle(ctx)
+	}
+	if err != nil {
+		return nil, err
+	} else if response == nil { // it was let go after an error
+		response = &web.SimpleResponse{Status: 200}
+	}
+	return response, nil
+}
+
+func (cli *Client) handleEnvelope(ctx context.Context, envelope *signalpb.Envelope) (*web.SimpleResponse, error) {
+	log := *zerolog.Ctx(ctx)
 	destinationServiceID, _ := ParseStringOrBinaryServiceID(envelope.GetDestinationServiceId(), envelope.GetDestinationServiceIdBinary())
 	sourceServiceID, _ := ParseStringOrBinaryServiceID(envelope.GetSourceServiceId(), envelope.GetSourceServiceIdBinary())
 	log.Debug().
@@ -393,7 +417,7 @@ func (cli *Client) incomingAPIMessageHandler(ctx context.Context, req *signalpb.
 
 	result := cli.decryptEnvelope(ctx, envelope, sourceServiceID, destinationServiceID)
 
-	err = cli.handleDecryptedResult(ctx, result, envelope, destinationServiceID)
+	err := cli.handleDecryptedResult(ctx, result, envelope, destinationServiceID)
 	if err != nil {
 		log.Err(err).Msg("Error handling decrypted result")
 		return nil, err
@@ -432,6 +456,10 @@ func (cli *Client) handleDecryptedResult(
 	log := zerolog.Ctx(ctx)
 	handlerSuccess := true
 	defer func() {
+		if value := recover(); value != nil {
+			// The plaintext stays: without it the event would count as handled the next time.
+			panic(value)
+		}
 		if retErr == nil && !handlerSuccess {
 			retErr = ErrHandlerFailed
 		}
@@ -509,12 +537,12 @@ func (cli *Client) handleDecryptedResult(
 			})
 		}
 		if result.Retriable {
-			go func() {
+			go cli.inBackground(ctx, "retry request", func(ctx context.Context) {
 				err := cli.sendRetryRequest(ctx, result, envelope.GetClientTimestamp())
 				if err != nil {
 					log.Err(err).Msg("Failed to send retry request in background")
 				}
-			}()
+			})
 		}
 		if !handlerSuccess {
 			return ErrHandlerFailed
@@ -561,7 +589,7 @@ func (cli *Client) handleDecryptedResult(
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to unmarshal decryption error message")
 		} else {
-			go cli.tryHandleRetryRequest(ctx, result, dem)
+			go cli.inBackground(ctx, "retry", func(ctx context.Context) { cli.tryHandleRetryRequest(ctx, result, dem) })
 		}
 		return
 	} else if result.Unencrypted {
@@ -813,7 +841,8 @@ func (cli *Client) handleSyncMessage(ctx context.Context, msg *signalpb.SyncMess
 		log.Debug().Msg("Recieved sync message contacts")
 		if content.Contacts.Blob != nil {
 			// TODO roundtrip via disk to save memory
-			contactsBytes, err := DownloadAttachmentWithPointer(ctx, content.Contacts.Blob, nil, nil)
+			contactsBytes, done, err := cli.downloadContacts(ctx, content.Contacts.Blob)
+			defer done()
 			if err != nil {
 				log.Err(err).Msg("Contacts Sync DownloadAttachment error")
 			}
@@ -972,12 +1001,12 @@ func (cli *Client) handlePNIChangeNumber(ctx context.Context, msg *signalpb.Sync
 		Stringer("old_pni", oldPNI).
 		Stringer("new_pni", pni).
 		Msg("Updated PNI after phone number change")
-	go func() {
+	go cli.inBackground(ctx, "pre-keys of a new number", func(ctx context.Context) {
 		err := cli.CheckAndUploadNewPreKeys(ctx, cli.Store.PNIPreKeyStore)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to upload prekeys for new PNI")
 		}
-	}()
+	})
 	return false, nil
 }
 

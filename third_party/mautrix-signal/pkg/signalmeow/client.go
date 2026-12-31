@@ -38,6 +38,8 @@ import (
 )
 
 type Client struct {
+	Hooks
+
 	Store *store.Device
 	Log   zerolog.Logger
 
@@ -101,6 +103,7 @@ func NewClient(device *store.Device, log zerolog.Logger, evtHandler func(events.
 		sendCache: exsync.NewRingBuffer[sendCacheKey, *signalpb.Content](InMemorySendCacheSize),
 	}
 	device.SetIdentityChangeCallback(func(id libsignalgo.ServiceID) {
+		defer c.recoverPanic("identity change", false)
 		c.handleEvent(&events.IdentityChange{ServiceID: id})
 	})
 	return c
@@ -129,6 +132,7 @@ func (cli *Client) connectAuthedWS(ctx context.Context, requestHandler web.Reque
 		Logger()
 	ctx = log.WithContext(ctx)
 	authedWS := web.NewSignalWebsocket(url.UserPassword(username, password))
+	cli.watchWebsocket(authedWS, "authed")
 	statusChan := authedWS.Connect(ctx, requestHandler)
 	cli.AuthedWS = authedWS
 	return statusChan, nil
@@ -144,6 +148,7 @@ func (cli *Client) connectUnauthedWS(ctx context.Context) (chan web.SignalWebsoc
 		Logger()
 	ctx = log.WithContext(ctx)
 	unauthedWS := web.NewSignalWebsocket(nil)
+	cli.watchWebsocket(unauthedWS, "unauthed")
 	statusChan := unauthedWS.Connect(ctx, nil)
 	cli.UnauthedWS = unauthedWS
 	return statusChan, nil

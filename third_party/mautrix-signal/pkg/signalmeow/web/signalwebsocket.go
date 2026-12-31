@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -64,6 +65,48 @@ type SignalWebsocket struct {
 	cancelConn    atomic.Pointer[context.CancelCauseFunc]
 
 	primaryDeviceIdle atomic.Bool
+
+	// OnPanic, if set, is told of every panic in a goroutine of the websocket. ended says
+	// that the websocket does not go on. Set it before Connect.
+	OnPanic func(err *PanicError, ended bool)
+}
+
+// PanicError is the error of what has panicked. It does not tell the value of the panic, which
+// can have anything in it.
+type PanicError struct {
+	Where, Type string
+	Stack       []byte
+}
+
+// NewPanicError has to be called where value was recovered.
+func NewPanicError(where string, value any) *PanicError {
+	return &PanicError{Where: where, Type: fmt.Sprintf("%T", value), Stack: debug.Stack()}
+}
+
+func (e *PanicError) Error() string { return e.Where + " has panicked with " + e.Type }
+
+// ResponseTimeout is how long an answer to a request is waited for whose context has no
+// deadline.
+var ResponseTimeout = 3 * time.Minute
+
+func (s *SignalWebsocket) panicked(ctx context.Context, err *PanicError, ended bool) {
+	if s.OnPanic != nil {
+		s.OnPanic(err, ended)
+	} else {
+		zerolog.Ctx(ctx).Err(err).Bytes(zerolog.ErrorStackFieldName, err.Stack).Msg("Panic in a websocket goroutine")
+	}
+}
+
+// guarded makes a panic in fn an error.
+func (s *SignalWebsocket) guarded(ctx context.Context, where string, fn func() error) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			panicErr := NewPanicError(where, value)
+			s.panicked(ctx, panicErr, false)
+			err = panicErr
+		}
+	}()
+	return fn()
 }
 
 func NewSignalWebsocket(basicAuth *url.Userinfo) *SignalWebsocket {
@@ -199,6 +242,12 @@ func (s *SignalWebsocket) connectLoop(
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel.Store(&cancel)
 
+	// The last of the deferred, so that the websocket is closed in order first.
+	defer func() {
+		if value := recover(); value != nil {
+			s.panicked(ctx, NewPanicError("websocket", value), true)
+		}
+	}()
 	incomingRequestChan := make(chan *signalpb.WebSocketRequestMessage, 256)
 	defer func() {
 		s.closeEvt.Set()
@@ -246,7 +295,11 @@ func (s *SignalWebsocket) connectLoop(
 				}
 
 				// Handle the request with the request handler function
-				response, err := requestHandler(ctx, request)
+				var response *SimpleResponse
+				err := s.guarded(ctx, "incoming request", func() (err error) {
+					response, err = requestHandler(ctx, request)
+					return err
+				})
 
 				if err != nil {
 					log.Err(err).Uint64("request_id", request.GetId()).Msg("Error handling request")
@@ -360,7 +413,9 @@ func (s *SignalWebsocket) connectLoop(
 		// Read loop (for reading incoming reqeusts and responses to outgoing requests)
 		go func() {
 			defer wg.Done()
-			err := readLoop(loopCtx, ws, incomingRequestChan, responseChannels)
+			err := s.guarded(ctx, "read loop", func() error {
+				return readLoop(loopCtx, ws, incomingRequestChan, responseChannels)
+			})
 			// Don't want to put an err into loopCancel if we don't have one
 			if err != nil {
 				err = fmt.Errorf("error in readLoop: %w", err)
@@ -376,7 +431,9 @@ func (s *SignalWebsocket) connectLoop(
 		// Write loop (for sending outgoing requests and responses to incoming requests)
 		go func() {
 			defer wg.Done()
-			err := writeLoop(loopCtx, ws, s.sendChannel, responseChannels)
+			err := s.guarded(ctx, "write loop", func() error {
+				return writeLoop(loopCtx, ws, s.sendChannel, responseChannels)
+			})
 			// Don't want to put an err into loopCancel if we don't have one
 			if err != nil {
 				err = fmt.Errorf("error in writeLoop: %w", err)
@@ -388,6 +445,13 @@ func (s *SignalWebsocket) connectLoop(
 		// Ping loop (send a keepalive Ping every 30s)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if value := recover(); value != nil {
+					err := NewPanicError("ping loop", value)
+					s.panicked(ctx, err, false)
+					loopCancel(err)
+				}
+			}()
 			ticker := time.NewTicker(WebsocketPingInterval)
 			defer ticker.Stop()
 
@@ -444,11 +508,12 @@ func (s *SignalWebsocket) connectLoop(
 
 		// Clean up
 		ws.Close(websocket.StatusGoingAway, "Going away")
+		loopCancel(nil)
+		wg.Wait()
+		// Only now: the write loop could still have added one, for which nobody would answer.
 		for _, responseChannel := range responseChannels.SwapData(nil) {
 			close(responseChannel)
 		}
-		loopCancel(nil)
-		wg.Wait()
 		log.Debug().Msg("Finished websocket cleanup")
 		if errorCount > 500 {
 			// Something is really wrong, stop reconnecting.
@@ -493,9 +558,9 @@ func readLoop(
 				return errors.New("received request message with no request")
 			}
 			log.Trace().
-				Uint64("request_id", *msg.Request.Id).
-				Str("request_verb", *msg.Request.Verb).
-				Str("request_path", *msg.Request.Path).
+				Uint64("request_id", msg.Request.GetId()).
+				Str("request_verb", msg.Request.GetVerb()).
+				Str("request_path", msg.Request.GetPath()).
 				Msg("Received WS request")
 			select {
 			case incomingRequestChan <- msg.Request:
@@ -605,9 +670,9 @@ func writeLoop(
 					return fmt.Errorf("error writing request message: %w", err)
 				}
 			} else if request.RequestMessage != nil && request.ResponseMessage != nil {
-				message := CreateWSResponse(ctx, *request.RequestMessage.Id, request.ResponseMessage.Status)
+				message := CreateWSResponse(ctx, request.RequestMessage.GetId(), request.ResponseMessage.Status)
 				log.Debug().
-					Uint64("request_id", *request.RequestMessage.Id).
+					Uint64("request_id", request.RequestMessage.GetId()).
 					Int("response_status", request.ResponseMessage.Status).
 					Msg("Sending WS response")
 				writeStartTime := time.Now()
@@ -673,7 +738,10 @@ func (s *SignalWebsocket) sendRequestInternal(
 	if err != nil {
 		return nil, err
 	}
-	response := <-responseChannel
+	response, err := waitResponse(ctx, responseChannel)
+	if err != nil {
+		return nil, err
+	}
 
 	isSelfDelete := request.GetVerb() == http.MethodDelete && strings.HasPrefix(request.GetPath(), "/v1/devices/")
 	if response == nil && !isSelfDelete {
@@ -696,6 +764,28 @@ func (s *SignalWebsocket) sendRequestInternal(
 		return s.sendRequestInternal(ctx, request, retryCount+1)
 	}
 	return response, nil
+}
+
+// waitResponse returns nil when the connection was lost before the answer.
+func waitResponse(ctx context.Context, ch <-chan *signalpb.WebSocketResponseMessage) (*signalpb.WebSocketResponseMessage, error) {
+	if _, limited := ctx.Deadline(); !limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ResponseTimeout)
+		defer cancel()
+	}
+	select {
+	case response := <-ch:
+		return response, nil
+	case <-ctx.Done():
+	}
+	select {
+	case response := <-ch: // just in time
+		if response != nil {
+			return response, nil
+		}
+	default:
+	}
+	return nil, fmt.Errorf("no answer to the request: %w", ctx.Err())
 }
 
 func OpenWebsocket(ctx context.Context, url string) (*websocket.Conn, *http.Response, error) {

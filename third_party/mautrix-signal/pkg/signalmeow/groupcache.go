@@ -317,6 +317,9 @@ func (gc *GroupCache) ApplyUpdate(change *GroupChange, endorsementResponse libsi
 	if change.ModifyDisappearingMessagesDuration != nil {
 		cached.DisappearingMessagesDuration = *change.ModifyDisappearingMessagesDuration
 	}
+	if cached.AccessControl == nil {
+		cached.AccessControl = &GroupAccessControl{}
+	}
 	if change.ModifyAttributesAccess != nil {
 		cached.AccessControl.Attributes = *change.ModifyAttributesAccess
 	}

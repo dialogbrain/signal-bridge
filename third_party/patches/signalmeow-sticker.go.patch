@@ -1,0 +1,33 @@
+diff --git a/pkg/signalmeow/sticker.go b/pkg/signalmeow/sticker.go
+index f50fafc..f222eab 100644
+--- a/pkg/signalmeow/sticker.go
++++ b/pkg/signalmeow/sticker.go
+@@ -24,7 +24,6 @@ import (
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+-	"io"
+ 	"mime/multipart"
+ 	"net/http"
+ 	"net/textproto"
+@@ -73,7 +72,7 @@ func downloadStickerData(ctx context.Context, path string, packKey []byte) ([]by
+ 		return nil, fmt.Errorf("failed to make request: %w", err)
+ 	} else if resp.StatusCode != http.StatusOK {
+ 		return nil, fmt.Errorf("unexpected status code: %w", web.HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status})
+-	} else if body, err = io.ReadAll(resp.Body); err != nil {
++	} else if body, err = web.ReadBody(resp, web.MaxResponseSize); err != nil {
+ 		return nil, fmt.Errorf("failed to read response: %w", err)
+ 	} else if decrypted, err = decryptSticker(packKey, body); err != nil {
+ 		return nil, fmt.Errorf("failed to decrypt response: %w", err)
+@@ -169,6 +168,11 @@ func (sua *stickerUploadAttributes) uploadAsync(
+ 	onError func(error),
+ ) {
+ 	defer done()
++	defer func() {
++		if value := recover(); value != nil {
++			onError(web.NewPanicError("sticker upload", value))
++		}
++	}()
+ 	err := sema.Acquire(ctx, 1)
+ 	if err != nil {
+ 		return

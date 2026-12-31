@@ -33,6 +33,7 @@ import (
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 )
 
 func (cli *Client) StoreContactDetailsAsContact(ctx context.Context, contactDetails *signalpb.ContactDetails, avatar *[]byte) (*types.Recipient, error) {
@@ -58,7 +59,7 @@ func (cli *Client) StoreContactDetailsAsContact(ctx context.Context, contactDeta
 			avatarHash := hex.EncodeToString(rawHash[:])
 			var contentType string
 			if avatarDetails := contactDetails.GetAvatar(); avatarDetails != nil && !strings.HasSuffix(avatarDetails.GetContentType(), "/*") {
-				contentType = *avatarDetails.ContentType
+				contentType = avatarDetails.GetContentType()
 			} else {
 				contentType = http.DetectContentType(*avatar)
 			}
@@ -119,6 +120,28 @@ func (cli *Client) ContactByE164(ctx context.Context, e164 string) (*types.Recip
 	return contact, err
 }
 
+// downloadContacts fetches the list of a contact sync. done gives the place for a long one
+// back, and has to be called when the list is stored.
+func (cli *Client) downloadContacts(ctx context.Context, blob *signalpb.AttachmentPointer) (list []byte, done func(), err error) {
+	const shortList = 4 << 20
+	ctx, cancel := context.WithTimeout(ctx, contactSyncTimeout)
+	defer cancel()
+	done = func() {}
+	if blob.GetSize() > web.MaxResponseSize {
+		return nil, done, fmt.Errorf("list of contacts: %w", web.ErrTooLarge)
+	}
+	limit := int64(shortList)
+	if blob.GetSize() > shortList {
+		limit = web.MaxResponseSize
+		if err = contactSyncs.Acquire(ctx, 1); err != nil {
+			return nil, done, fmt.Errorf("waiting for other lists of contacts: %w", err)
+		}
+		done = func() { contactSyncs.Release(1) }
+	}
+	list, err = downloadToMemory(ctx, blob, limit+limit/16)
+	return list, done, err
+}
+
 // UnmarshalContactDetailsMessages unmarshals a slice of ContactDetails messages from a byte buffer.
 func unmarshalContactDetailsMessages(byteStream []byte) ([]*signalpb.ContactDetails, [][]byte, error) {
 	var contactDetailsList []*signalpb.ContactDetails
@@ -140,6 +163,12 @@ func unmarshalContactDetailsMessages(byteStream []byte) ([]*signalpb.ContactDeta
 		// If no more bytes are left to read, break the loop
 		if buf.Len() == 0 {
 			break
+		}
+
+		if msgLen > uint64(buf.Len()) {
+			return nil, nil, fmt.Errorf("message length %d is more than the %d bytes that are left", msgLen, buf.Len())
+		} else if len(contactDetailsList) >= maxSyncedContacts {
+			return nil, nil, fmt.Errorf("more than %d contacts", maxSyncedContacts)
 		}
 
 		// Read the Protobuf message using the length obtained

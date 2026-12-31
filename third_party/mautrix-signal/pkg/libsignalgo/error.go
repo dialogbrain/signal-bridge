@@ -132,6 +132,9 @@ func (ctx *CallbackContext) wrapError(signalError *C.SignalFfiError) error {
 	}
 
 	defer C.signal_error_free(signalError)
+	if ctx.panicked != nil {
+		panic(ctx.panicked)
+	}
 
 	errorType := C.signal_error_get_type(signalError)
 	if ErrorCode(errorType) == ErrorCodeCallbackError {
