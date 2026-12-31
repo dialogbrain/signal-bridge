@@ -1,5 +1,5 @@
 diff --git a/pkg/signalmeow/contact.go b/pkg/signalmeow/contact.go
-index 616434d..075819f 100644
+index 616434d..d89a3d9 100644
 --- a/pkg/signalmeow/contact.go
 +++ b/pkg/signalmeow/contact.go
 @@ -33,6 +33,7 @@ import (
@@ -19,36 +19,35 @@ index 616434d..075819f 100644
  			} else {
  				contentType = http.DetectContentType(*avatar)
  			}
-@@ -119,6 +120,28 @@ func (cli *Client) ContactByE164(ctx context.Context, e164 string) (*types.Recip
+@@ -119,6 +120,27 @@ func (cli *Client) ContactByE164(ctx context.Context, e164 string) (*types.Recip
  	return contact, err
  }
  
 +// downloadContacts fetches the list of a contact sync. done gives the place for a long one
 +// back, and has to be called when the list is stored.
 +func (cli *Client) downloadContacts(ctx context.Context, blob *signalpb.AttachmentPointer) (list []byte, done func(), err error) {
-+	const shortList = 4 << 20
 +	ctx, cancel := context.WithTimeout(ctx, contactSyncTimeout)
 +	defer cancel()
 +	done = func() {}
-+	if blob.GetSize() > web.MaxResponseSize {
++	if blob.GetSize() > maxContactSyncSize {
 +		return nil, done, fmt.Errorf("list of contacts: %w", web.ErrTooLarge)
 +	}
-+	limit := int64(shortList)
-+	if blob.GetSize() > shortList {
-+		limit = web.MaxResponseSize
++	limit := int64(shortContactSyncSize)
++	if blob.GetSize() > shortContactSyncSize {
++		limit = maxContactSyncSize
 +		if err = contactSyncs.Acquire(ctx, 1); err != nil {
 +			return nil, done, fmt.Errorf("waiting for other lists of contacts: %w", err)
 +		}
 +		done = func() { contactSyncs.Release(1) }
 +	}
-+	list, err = downloadToMemory(ctx, blob, limit+limit/16)
++	list, err = downloadToMemory(ctx, blob, limit+limit/16) // it is padded on the file server
 +	return list, done, err
 +}
 +
  // UnmarshalContactDetailsMessages unmarshals a slice of ContactDetails messages from a byte buffer.
  func unmarshalContactDetailsMessages(byteStream []byte) ([]*signalpb.ContactDetails, [][]byte, error) {
  	var contactDetailsList []*signalpb.ContactDetails
-@@ -142,6 +165,12 @@ func unmarshalContactDetailsMessages(byteStream []byte) ([]*signalpb.ContactDeta
+@@ -142,6 +164,12 @@ func unmarshalContactDetailsMessages(byteStream []byte) ([]*signalpb.ContactDeta
  			break
  		}
  

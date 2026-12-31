@@ -124,7 +124,9 @@ func (c *libClient) refuse(why error) {
 }
 
 func (c *libClient) beginEnvelope(ctx context.Context, e LostEnvelope) (store.EnvelopeFailures, error) {
-	failures, err := c.db.BeginEnvelope(ctx, c.aci, e.ID)
+	limited, cancel := context.WithTimeout(ctx, handlerDatabaseWithin)
+	defer cancel()
+	failures, err := c.db.BeginEnvelope(limited, c.aci, e.ID)
 	if err != nil {
 		if ctx.Err() == nil {
 			c.refuse(err)

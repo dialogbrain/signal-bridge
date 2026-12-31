@@ -218,10 +218,6 @@ func finishProvisioning(
 		return nil, fmt.Errorf("failed to confirm device: %w", err)
 	}
 
-	if deviceResponse.PNI != uuid.Nil && pniIdentityKeyPair == nil {
-		return nil, fmt.Errorf("the account has a PNI, and the provisioning message no keys for it")
-	}
-
 	deviceId := 1
 	if deviceResponse.DeviceID != 0 {
 		deviceId = deviceResponse.DeviceID

@@ -69,8 +69,12 @@ const (
 	// contactSyncTimeout is how long the list of contacts may take to be downloaded: the
 	// messages after it wait meanwhile.
 	contactSyncTimeout = 2 * time.Minute
-	// maxSyncedContacts is how many contacts such a list may have.
-	maxSyncedContacts = 100_000
+	// maxSyncedContacts is how many contacts such a list may have, and maxContactSyncSize how
+	// many bytes. It has pictures too.
+	maxSyncedContacts  = 100_000
+	maxContactSyncSize = 64 << 20
+	// shortContactSyncSize is up to where it need not wait for others.
+	shortContactSyncSize = 4 << 20
 	// storageSyncTimeout is how long a sync with the storage service may take.
 	storageSyncTimeout = 10 * time.Minute
 	// maxStorageManifestSize and maxStorageSize are for the list of the records there, and

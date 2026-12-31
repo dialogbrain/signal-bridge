@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -71,7 +72,13 @@ func TestCleanReleaseLeavesNothingInWork(t *testing.T) {
 	must(t, err)
 	_, err = d.BeginEnvelope(ctx, uuid.New(), "1")
 	must(t, err)
+	_, _, err = d.AwaitHistory(ctx, "a", time.Now())
+	must(t, err)
+	must(t, d.BeginHistoryTry(ctx, "a", ReceivingHistory))
 	must(t, l.ReleaseClean())
+	if tries, open, err := d.HistoryTries(ctx, "a", ReceivingHistory); err != nil || tries != 0 || open {
+		t.Errorf("%d tries, open %v, %v, want none", tries, open, err)
+	}
 	if n, err := d.CountCrashes(ctx); err != nil || n != 0 {
 		t.Errorf("%d counted, %v, want none", n, err)
 	}

@@ -1,5 +1,5 @@
 diff --git a/pkg/signalmeow/provisioning.go b/pkg/signalmeow/provisioning.go
-index 1d4f6c2..65d7673 100644
+index 1d4f6c2..9695641 100644
 --- a/pkg/signalmeow/provisioning.go
 +++ b/pkg/signalmeow/provisioning.go
 @@ -96,6 +96,7 @@ func PerformProvisioning(ctx context.Context, deviceStore store.DeviceStore, dev
@@ -34,18 +34,7 @@ index 1d4f6c2..65d7673 100644
  		hasE164,
  		aciRegistrationID,
  		pniRegistrationID,
-@@ -214,6 +218,10 @@ func finishProvisioning(
- 		return nil, fmt.Errorf("failed to confirm device: %w", err)
- 	}
- 
-+	if deviceResponse.PNI != uuid.Nil && pniIdentityKeyPair == nil {
-+		return nil, fmt.Errorf("the account has a PNI, and the provisioning message no keys for it")
-+	}
-+
- 	deviceId := 1
- 	if deviceResponse.DeviceID != 0 {
- 		deviceId = deviceResponse.DeviceID
-@@ -353,11 +361,11 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
+@@ -353,11 +357,11 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
  	}
  
  	// Wait for provisioning message in a request, then send a response
@@ -61,7 +50,7 @@ index 1d4f6c2..65d7673 100644
  		if err != nil {
  			return nil, fmt.Errorf("failed to unmarshal provisioning message: %w", err)
  		}
-@@ -374,13 +382,13 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
+@@ -374,13 +378,13 @@ func continueProvisioning(ctx context.Context, ws *websocket.Conn, provisioningC
  			return nil, fmt.Errorf("timeout waiting for provisioning continue")
  		}
  

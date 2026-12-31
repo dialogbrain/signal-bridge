@@ -155,7 +155,8 @@ func (l *ProcessLock) ReleaseClean() error {
 	defer cancel()
 	// Nothing is in work any more, also where that could not be noted.
 	_, err := l.conn.Exec(ctx, `
-		WITH none AS (UPDATE envelopes_in_work SET envelope = NULL WHERE envelope IS NOT NULL)
+		WITH none AS (UPDATE envelopes_in_work SET envelope = NULL WHERE envelope IS NOT NULL),
+		     no_try AS (UPDATE history_batches SET trying = false, tries = greatest(tries - 1, 0) WHERE trying)
 		INSERT INTO clean_release DEFAULT VALUES ON CONFLICT DO NOTHING`)
 	_ = l.conn.Close(ctx)
 	if err != nil {

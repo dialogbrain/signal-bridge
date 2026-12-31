@@ -281,7 +281,7 @@ func TestRoutesOfTheAccounts(t *testing.T) {
 			t.Errorf("%s %s = %s, want %s", c[0], c[1], body, c[3])
 		}
 	}
-	if body := i.ask(t, "t", "GET", "/health", ""); !strings.HasPrefix(body, `{"ok":true,"database":true,"process_lock":"held","library_version":"`) {
+	if body := i.ask(t, "t", "GET", "/health", ""); !strings.HasPrefix(body, `{"ok":true,"database":true,"process_lock":"held","restored":true,"library_version":"`) {
 		t.Errorf("GET /health = %s", body)
 	}
 

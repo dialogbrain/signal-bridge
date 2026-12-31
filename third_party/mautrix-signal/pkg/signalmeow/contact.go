@@ -123,22 +123,21 @@ func (cli *Client) ContactByE164(ctx context.Context, e164 string) (*types.Recip
 // downloadContacts fetches the list of a contact sync. done gives the place for a long one
 // back, and has to be called when the list is stored.
 func (cli *Client) downloadContacts(ctx context.Context, blob *signalpb.AttachmentPointer) (list []byte, done func(), err error) {
-	const shortList = 4 << 20
 	ctx, cancel := context.WithTimeout(ctx, contactSyncTimeout)
 	defer cancel()
 	done = func() {}
-	if blob.GetSize() > web.MaxResponseSize {
+	if blob.GetSize() > maxContactSyncSize {
 		return nil, done, fmt.Errorf("list of contacts: %w", web.ErrTooLarge)
 	}
-	limit := int64(shortList)
-	if blob.GetSize() > shortList {
-		limit = web.MaxResponseSize
+	limit := int64(shortContactSyncSize)
+	if blob.GetSize() > shortContactSyncSize {
+		limit = maxContactSyncSize
 		if err = contactSyncs.Acquire(ctx, 1); err != nil {
 			return nil, done, fmt.Errorf("waiting for other lists of contacts: %w", err)
 		}
 		done = func() { contactSyncs.Release(1) }
 	}
-	list, err = downloadToMemory(ctx, blob, limit+limit/16)
+	list, err = downloadToMemory(ctx, blob, limit+limit/16) // it is padded on the file server
 	return list, done, err
 }
 
