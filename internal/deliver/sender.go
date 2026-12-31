@@ -43,6 +43,9 @@ const (
 	// ReasonGone is the park reason of the events of an account that is gone.
 	ReasonGone = "account_gone"
 	goneKept   = 7 * 24 * time.Hour
+	// refusedKept is how long an event stays that the receiver has refused for good. The
+	// README names it.
+	refusedKept = 30 * 24 * time.Hour
 )
 
 var errPanicked = errors.New("posting the event has panicked")
@@ -57,6 +60,7 @@ type Outbox interface {
 	ParkAll(ctx context.Context, accountID, reason string) (int64, error)
 	PruneDelivered(ctx context.Context) (int64, error)
 	PruneParked(ctx context.Context, reason string, olderThan time.Duration) (int64, error)
+	PruneRefused(ctx context.Context, olderThan time.Duration) (int64, error)
 }
 
 // Control is asked whether an account still exists. A *control.Client is one.
@@ -235,11 +239,12 @@ func (w *worker) stop() {
 }
 
 // Prune removes what the outbox no longer needs: events delivered more than 24
-// hours ago, and those of accounts gone for 7 days.
+// hours ago, those of accounts gone for 7 days, and those refused 30 days ago.
 func (s *Sender) Prune(ctx context.Context) error {
 	_, delivered := s.out.PruneDelivered(ctx)
 	_, gone := s.out.PruneParked(ctx, ReasonGone, goneKept)
-	return errors.Join(delivered, gone)
+	_, refused := s.out.PruneRefused(ctx, refusedKept)
+	return errors.Join(delivered, gone, refused)
 }
 
 // PostNow posts an event that is worth nothing later, such as a typing

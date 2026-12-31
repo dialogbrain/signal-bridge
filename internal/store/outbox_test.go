@@ -692,6 +692,28 @@ func TestLastEventAt(t *testing.T) {
 	}
 }
 
+func TestPruneRefused(t *testing.T) {
+	d, ctx := TestDB(t), context.Background()
+	for _, key := range []string{"old", "new", "gone", "waits"} {
+		id, err := d.Append(ctx, Event{AccountID: "a", DedupKey: key})
+		must(t, err)
+		if key != "gone" && key != "waits" {
+			must(t, d.Park(ctx, id, "422"))
+		}
+		if key == "gone" {
+			_, err := d.ParkAll(ctx, "a", "account_gone")
+			must(t, err)
+		}
+	}
+	TestExec(t, d, `UPDATE outbox SET parked_at = now() - interval '31 days' WHERE dedup_key IN ('old', 'gone')`)
+	if n, err := d.PruneRefused(ctx, 30*24*time.Hour); err != nil || n != 1 {
+		t.Errorf("%d removed, %v, want 1", n, err)
+	}
+	if n := TestCount(t, d, `SELECT count(*) FROM outbox WHERE dedup_key = 'old'`); n != 0 {
+		t.Error("the old one is still there")
+	}
+}
+
 func TestParkAllAndPruneParked(t *testing.T) {
 	ctx := context.Background()
 	d := TestDB(t)

@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS bindings (
 -- Events waiting to be delivered, in id order per account. A delivered row
 -- (delivered_at) loses its payload and stays 24 hours for its dedup key. A
 -- parked row (parked_at) is not delivered; park_reason is set when all rows of
--- an account were parked at once. A stored payload never contains an account
+-- an account were parked at once. Those are removed after 7 days, the others after 30. A stored payload never contains an account
 -- id: rows move between accounts, and the id is added from the row when read.
 CREATE TABLE IF NOT EXISTS outbox (
     id           BIGSERIAL PRIMARY KEY,

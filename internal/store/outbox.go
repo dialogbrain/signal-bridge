@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.mau.fi/util/dbutil"
 )
 
 // Event is one incoming event on its way to the control server.
@@ -278,6 +279,42 @@ func (d *DB) PruneParked(ctx context.Context, reason string, olderThan time.Dura
 		DELETE FROM outbox
 		 WHERE parked_at < now() - make_interval(secs => $2) AND park_reason = $1`,
 		reason, olderThan.Seconds())
+}
+
+// PruneRefused removes the events that Park has set aside longer than olderThan ago.
+func (d *DB) PruneRefused(ctx context.Context, olderThan time.Duration) (int64, error) {
+	return d.affected(ctx, "prune refused events", `
+		DELETE FROM outbox WHERE parked_at < now() - make_interval(secs => $1) AND park_reason IS NULL`, olderThan.Seconds())
+}
+
+// Abandon is for an account that is gone: its waiting events are parked for the given reason,
+// and what else its messages have left, the events that were refused and the chats, is removed.
+func (d *DB) Abandon(ctx context.Context, accountID, reason string) error {
+	return d.Txn(ctx, func(ctx context.Context) error {
+		if _, err := d.affected(ctx, "remove the refused events", `
+			DELETE FROM outbox WHERE account_id = $1 AND parked_at IS NOT NULL AND park_reason IS NULL`, accountID); err != nil {
+			return err
+		}
+		if _, err := d.ParkAll(ctx, accountID, reason); err != nil {
+			return err
+		}
+		_, err := d.affected(ctx, "remove the chats", `DELETE FROM chats WHERE account_id = $1`, accountID)
+		return err
+	})
+}
+
+// Leftovers returns the ids of accounts without a binding of which there is something that
+// Abandon removes.
+func (d *DB) Leftovers(ctx context.Context) ([]string, error) {
+	list, err := dbutil.ConvertRowFn[string](dbutil.ScanSingleColumn[string]).NewRowIter(d.db.Query(ctx, `
+		SELECT account_id FROM (
+			SELECT account_id FROM chats UNION
+			SELECT account_id FROM outbox WHERE parked_at IS NOT NULL AND park_reason IS NULL) left_over
+		 WHERE NOT EXISTS (SELECT 1 FROM bindings b WHERE b.account_id = left_over.account_id) ORDER BY account_id`)).AsList()
+	if err != nil {
+		return nil, fmt.Errorf("look for what accounts have left: %w", err)
+	}
+	return list, nil
 }
 
 // PruneDelivered removes the rows of events delivered more than 24 hours ago.

@@ -81,6 +81,46 @@ func TestReapsOnlyExplicitlyGone(t *testing.T) {
 	}
 }
 
+func (r *rig) leftOf(t *testing.T, account string) (events, chats int) {
+	t.Helper()
+	return store.TestCount(t, r.db, `SELECT count(*) FROM outbox WHERE account_id = $1`, account),
+		store.TestCount(t, r.db, `SELECT count(*) FROM chats WHERE account_id = $1`, account)
+}
+
+// What messages have said does not stay when their account is removed. The events that waited
+// are kept for a week: see deliver.Sender.Prune.
+func TestNothingStaysOfARemovedAccount(t *testing.T) {
+	r, ctx := newRig(t), context.Background()
+	accounts := []string{"exists", "gone", "gone without a link", "exists without a link", "nobody knows"}
+	for _, account := range accounts {
+		must(t, r.db.Park(ctx, r.add(t, account, "refused"), "422"))
+		must(t, r.db.Note(ctx, account, peerChat, 0, 1, 1))
+	}
+	r.linked(t, "exists")
+	r.linked(t, "gone")
+	r.add(t, "gone", "waits")
+	r.set(func(h *hooks) {
+		h.control = func(account string) (bool, bool) {
+			return account == "exists" || account == "exists without a link", account != "nobody knows"
+		}
+	})
+	r.takeCalls()
+	r.reapOnce(t)
+	for account, want := range map[string][2]int{
+		"exists": {1, 1}, "gone": {1, 0}, "gone without a link": {0, 0}, "exists without a link": {1, 1}, "nobody knows": {1, 1},
+	} {
+		if events, chats := r.leftOf(t, account); events != want[0] || chats != want[1] {
+			t.Errorf("%s: %d events and %d chats are left, want %v", account, events, chats, want)
+		}
+	}
+	if n := store.TestCount(t, r.db, `SELECT count(*) FROM outbox WHERE account_id = 'gone' AND dedup_key = 'waits' AND park_reason = 'account_gone'`); n != 1 {
+		t.Error("the event that waited is not kept for the week")
+	}
+	if calls := r.takeCalls(); slices.Contains(calls, "release exists without a link") {
+		t.Errorf("calls = %q: nothing of it waits", calls)
+	}
+}
+
 func TestReaperTriesToUnlinkForADay(t *testing.T) {
 	r := newRig(t)
 	aci := r.linked(t, "a")

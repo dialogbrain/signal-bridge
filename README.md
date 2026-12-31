@@ -126,6 +126,9 @@ What to know about `data`:
   old until the next message in the group.
 - After an `undecryptable` message the message itself may still come, with the same
   `message_ref`, because the sender is asked for it again: replace the first with it.
+- An event the receiver refuses for good (422) is set aside, and removed after 30 days. When an
+  account is gone, the events that still wait for it are set aside for 7 days. The refused ones,
+  and what was noted of its chats, are removed at once.
 - `"data_incomplete": true` marks an event that could not be stored whole.
 
 ## What real phones do
@@ -274,7 +277,7 @@ too. There is no id, name or number of any account in it.
 |---|---|
 | `signal_bridge_accounts{state}` | how many linked accounts are `connected`, `disconnected` (should be connected and are not, or not yet after a start), `off` (by `disconnect`), `suspended`, `logged_out` or `not_ready` (the link is being made or undone) |
 | `signal_bridge_outbox_oldest_seconds` | the age of the oldest event that waits to be delivered, 0 if there is none |
-| `signal_bridge_outbox_parked` | the events set aside: the receiver refused them for good, or their account is gone (these are removed after 7 days) |
+| `signal_bridge_outbox_parked` | the events set aside: the receiver refused them for good (removed after 30 days), or their account is gone (after 7 days) |
 | `signal_bridge_sends_total{state}` | a counter of what was sent, by what became of it: `sent`, `failed`, `unknown` or `in_progress` |
 | `signal_bridge_library_age_days` | the days since the release of the Signal library in use. `+Inf` when that is not known |
 | `signal_bridge_database_up` | 1, or 0 when the database has not answered in time |

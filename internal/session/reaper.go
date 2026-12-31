@@ -67,6 +67,7 @@ func (m *Manager) reap(ctx context.Context) {
 			m.settleUnbound(ctx, id)
 		}
 	}
+	m.removeLeftovers(ctx)
 	m.sweepHistory(ctx)
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()
@@ -75,6 +76,26 @@ func (m *Manager) reap(ctx context.Context) {
 	}
 	if _, err := m.DB.PruneSends(ctx); err != nil {
 		m.Log.Error().Err(logid.Error(err)).Msg("Old sends are not removed")
+	}
+}
+
+// removeLeftovers removes what is stored of the messages of accounts that have lost their link
+// to another one, or whose removal was not finished, once they are gone.
+func (m *Manager) removeLeftovers(ctx context.Context) {
+	listing, cancel := context.WithTimeout(ctx, databaseTimeout)
+	defer cancel()
+	list, err := m.DB.Leftovers(listing)
+	if err != nil {
+		m.Log.Error().Err(logid.Error(err)).Msg("What accounts have left could not be looked for")
+		return
+	}
+	for _, id := range list {
+		if exists, known := m.Control.Exists(ctx, id); !known || exists || m.spared(ctx, id) {
+			continue
+		}
+		if err := m.parkUnbound(ctx, id); err != nil {
+			m.reapFailed(id, err)
+		}
 	}
 }
 
@@ -152,7 +173,7 @@ func (m *Manager) forgetUnbound(ctx context.Context, bound map[string]bool) {
 }
 
 // remove unlinks the device of an account that is gone and deletes what is stored
-// for it, but for the events, which are parked.
+// for it, but for the events that wait, which are parked.
 func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 	id := b.AccountID
 	end, err := m.begin(id)
@@ -186,13 +207,13 @@ func (m *Manager) remove(ctx context.Context, b store.Binding) error {
 	return m.parkAll(ctx, id)
 }
 
-// parkAll sets the events aside that wait for an account that is gone.
+// parkAll sets the events aside that wait for an account that is gone, and removes what else
+// there is of its messages.
 func (m *Manager) parkAll(ctx context.Context, accountID string) error {
 	m.Sender.Stop(accountID)
 	ctx, cancel := context.WithTimeout(ctx, databaseTimeout)
 	defer cancel()
-	_, err := m.DB.ParkAll(ctx, accountID, deliver.ReasonGone)
-	return err
+	return m.DB.Abandon(ctx, accountID, deliver.ReasonGone)
 }
 
 // stillRemovable looks again once the locks are held: the account may have been
