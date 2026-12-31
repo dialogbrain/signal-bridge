@@ -390,8 +390,8 @@ func TestText(t *testing.T) {
 // raised.
 func TestWorkflows(t *testing.T) {
 	files, err := filepath.Glob("../../.github/workflows/*.yml")
-	if err != nil || len(files) != 2 {
-		t.Fatalf("workflows = %q, %v, want 2", files, err)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("workflows = %q, %v, want 3", files, err)
 	}
 	version := regexp.MustCompile(`v0\.\d+\.\d+`)
 	for _, file := range files {
