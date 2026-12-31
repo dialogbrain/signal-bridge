@@ -239,13 +239,13 @@ func (r keysRows) Close() error {
 
 // openClientPool makes the pool the DeviceKeys borrow from. It connects when a
 // connection is first needed.
-func openClientPool(dsn string) (*pgxpool.Pool, error) {
+func openClientPool(dsn string, connections int) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("parse database address: %w", err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = Schema
-	cfg.MaxConns = maxClientConns
+	cfg.MaxConns = int32(connections)
 	return pgxpool.NewWithConfig(context.Background(), cfg)
 }
 
