@@ -305,10 +305,11 @@ The answer takes at most 24 seconds.
 - A request can be repeated. Nobody is added or invited twice.
 - After an error the group is as it was, but for `unknown`: the change was sent to Signal, and its
   answer was lost or takes too long. Repeat the request, and the `result` tells.
-- The bridge tells the new member and then the others. `"not_told":true` says that the new member
-  does not know of it yet. The bridge tries on for a quarter of an hour, and not any more after a
-  restart. Who was added then learns of the group by its next message. Who was invited does not:
-  such an invitation has to be made again, by somebody on a phone.
+- The bridge tells the new member first, then the others and the account's own phone, whether the
+  new one was reached or not. `"not_told":true` says that the new member does not know of it yet.
+  The bridge tries on for a quarter of an hour with everybody who was not reached, and not any
+  more after a restart. Members, the new one too, then learn of it by the next message in the
+  group. Who was invited does not: such an invitation has to be made again, by somebody on a phone.
 
 | Status and `code` | |
 |---|---|

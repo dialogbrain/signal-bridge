@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 )
 
 // UpdateGroup is not used to add somebody: it does not recognize a conflict, tells nobody that it
@@ -74,7 +75,14 @@ func (cli *Client) FetchGroup(ctx context.Context, gid types.GroupIdentifier) (*
 
 func (cli *Client) patchGroupMembers(
 	ctx context.Context, actions *signalpb.GroupChange_Actions, key types.SerializedGroupMasterKey,
-) (*signalpb.GroupChangeResponse, error) {
+) (answer *signalpb.GroupChangeResponse, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			panicked := web.NewPanicError("change of a group", value)
+			cli.panicked(panicked, false)
+			answer, err = nil, &PostedError{panicked}
+		}
+	}()
 	if cli.GroupServer.Patch != nil {
 		return cli.GroupServer.Patch(ctx, actions, key)
 	}
@@ -266,9 +274,9 @@ func (cli *Client) checkAccountExists(ctx context.Context, who libsignalgo.Servi
 }
 
 // TellGroupAddition sends the change to the new member, who knows nothing of the group before,
-// and unless newcomerOnly to the other members and the account's own devices. After an error it
-// can be called again, and goes on with who is left. It always sends the same message, which a
-// phone takes once.
+// and unless newcomerOnly to the other members and the account's own devices, whether the new one
+// was reached or not. After an error it can be called again, and goes on with who is left. It
+// always sends the same message, which a phone takes once.
 //
 // Of a Doubtful addition it first finds out whether it was made, or fails with ErrNotAdded.
 func (cli *Client) TellGroupAddition(ctx context.Context, a *GroupAddition, newcomerOnly bool) error {
@@ -292,18 +300,20 @@ func (cli *Client) TellGroupAddition(ctx context.Context, a *GroupAddition, newc
 			GroupV2:   &signalpb.GroupContextV2{Revision: &a.Revision, GroupChange: a.change, MasterKey: key[:]},
 		})
 	}
+	var notTold error
 	if !a.newcomerTold {
 		cli.addSendCache(a.ids[0], a.gid, a.timestamp, a.content)
 		_, err = cli.sendContent(ctx, a.ids[0], a.timestamp, a.content, 0, true, &rawID, nil)
 		if err != nil && !errors.Is(err, ErrUnregisteredUser) {
-			return fmt.Errorf("failed to tell the new member: %w", err)
+			notTold = fmt.Errorf("failed to tell the new member: %w", err)
+		} else {
+			a.newcomerTold = true
 		}
-		a.newcomerTold = true
 	}
 	if newcomerOnly {
-		return nil
+		return notTold
 	}
-	return cli.tellOtherMembers(ctx, a, &rawID)
+	return errors.Join(notTold, cli.tellOtherMembers(ctx, a, &rawID))
 }
 
 func (cli *Client) tellOtherMembers(ctx context.Context, a *GroupAddition, rawID *libsignalgo.GroupIdentifier) error {

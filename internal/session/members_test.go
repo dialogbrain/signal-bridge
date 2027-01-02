@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/dialogbrain/signal-bridge/internal/signal"
 )
@@ -65,6 +66,7 @@ func TestAddMember(t *testing.T) {
 		r.wantMember(t, want, nil)
 		r.settled(t)
 		r.wantCalls(t, "add member", "tell the new one", "tell all")
+		r.wantNoted(t, 8)
 	}
 	// Nothing is sent about somebody who is there.
 	for want, is := range map[Member]signal.Membership{
@@ -134,6 +136,8 @@ func TestAddMemberErrors(t *testing.T) {
 		{err: signalmeow.ErrGroupBusy, want: ErrGroupBusy, begun: true},
 		{err: signal.ErrCutOff, want: ErrNotConnected},
 		{err: signal.ErrCutOff, want: ErrUnknownAddition, begun: true},
+		{err: web.NewPanicError("a call", secret), want: ErrLookupFailed},
+		{err: web.NewPanicError("a call", secret), want: ErrUnknownAddition, begun: true},
 		{err: secret, want: ErrLookupFailed},
 	} {
 		r.adds(c.begun, signal.Membership{}, c.err)
@@ -155,6 +159,31 @@ func TestAddMemberErrors(t *testing.T) {
 	}
 }
 
+// wantNoted checks the revision from which on the group is read before something is sent.
+func (r *rig) wantNoted(t *testing.T, want uint32) {
+	t.Helper()
+	if c, err := r.notedChat(context.Background(), "a", groupChat); err != nil || c.Revision != want {
+		t.Errorf("noted revision %d, %v, want %d", c.Revision, err, want)
+	}
+}
+
+// The link of the account is another one meanwhile, and its members are not those of the group.
+func TestTellingEndsWithTheSignalAccount(t *testing.T) {
+	r := membersRig(t)
+	r.adds(true, signal.Membership{Revision: 8}, nil)
+	r.set(func(h *hooks) {
+		h.tell = func(_ context.Context, _ *signal.Addition, newcomerOnly bool) error {
+			if newcomerOnly {
+				return errNoAnswer
+			}
+			return signal.ErrAnotherAccount
+		}
+	})
+	r.wantMember(t, Member{Result: "added", Revision: 8, NotTold: true}, nil)
+	r.settled(t)
+	r.wantCalls(t, "add member", "tell the new one", "tell all")
+}
+
 // The answer was lost. Whether the member is there is found out before anybody is told so.
 func TestAddMemberWithALostAnswer(t *testing.T) {
 	doubtful := signal.Membership{Doubtful: true}
@@ -168,6 +197,7 @@ func TestAddMemberWithALostAnswer(t *testing.T) {
 	})
 	r.wantMember(t, Member{Result: "invited", Revision: 8}, nil)
 	r.settled(t)
+	r.wantNoted(t, 8)
 
 	// Signal does not answer, and later it turns out.
 	r = membersRig(t)
@@ -185,6 +215,7 @@ func TestAddMemberWithALostAnswer(t *testing.T) {
 	r.wantMember(t, Member{}, ErrUnknownAddition)
 	r.settled(t)
 	r.wantCalls(t, "add member", "tell the new one", "tell all", "tell all")
+	r.wantNoted(t, 8)
 }
 
 func TestTheNewMemberIsToldAgain(t *testing.T) {
@@ -193,7 +224,8 @@ func TestTheNewMemberIsToldAgain(t *testing.T) {
 	r.set(func(h *hooks) { h.tell = func(context.Context, *signal.Addition, bool) error { return errNoAnswer } })
 	r.wantMember(t, Member{Result: "invited", Revision: 8, NotTold: true}, nil)
 	r.settled(t)
-	r.wantCalls(t, "add member", "tell the new one", "tell all", "tell all", "tell all", "tell all")
+	// At once too: the others need not wait for the new member.
+	r.wantCalls(t, "add member", "tell the new one", "tell all", "tell all", "tell all", "tell all", "tell all")
 	if !strings.Contains(r.logs.String(), "Not everybody") {
 		t.Errorf("log = %s, want that somebody was not told", r.logs)
 	}

@@ -1552,7 +1552,7 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
 func ReadGroupChangeResponse(resp *http.Response) (*signalpb.GroupChangeResponse, error) {
 	switch resp.StatusCode {
 	case http.StatusNoContent:
-		return nil, NoContentError
+		return nil, &PostedError{NoContentError}
 	case http.StatusBadRequest:
 		return nil, GroupPatchNotAcceptedError
 	case http.StatusForbidden:
@@ -1574,7 +1574,7 @@ func ReadGroupChangeResponse(resp *http.Response) (*signalpb.GroupChangeResponse
 	}
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("unexpected response status: %d", resp.StatusCode)
-		if resp.StatusCode >= 500 {
+		if resp.StatusCode >= 500 || resp.StatusCode < 300 || resp.StatusCode == http.StatusRequestTimeout {
 			return nil, &PostedError{err}
 		}
 		return nil, err

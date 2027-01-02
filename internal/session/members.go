@@ -11,6 +11,7 @@ import (
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	"github.com/dialogbrain/signal-bridge/internal/logid"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
@@ -111,7 +112,7 @@ func (m *Manager) AddMember(ctx context.Context, accountID, group, member string
 			return stage.CompareAndSwap(0, begun) || stage.Load() == begun
 		})
 		if err != nil {
-			if stage.Load() == begun && (errors.Is(err, signal.ErrCutOff) || errors.Is(err, errPanicked)) {
+			if stage.Load() == begun && leavesOpen(err) {
 				err = ErrUnknownAddition
 			} else if adding.Err() == nil || stage.Load() == begun {
 				err = m.lookupError(accountID, err)
@@ -124,21 +125,29 @@ func (m *Manager) AddMember(ctx context.Context, accountID, group, member string
 			done <- outcome{member: memberOf(is)}
 			return
 		} else if !is.Doubtful {
+			m.noteMember(accountID, group, is)
 			answer := memberOf(is)
 			answer.NotTold = true
 			known.Store(&answer)
 		}
 		err = m.tell(context.Background(), newcomerWithin, accountID, a, true)
-		answer := outcome{member: memberOf(a.Membership())}
-		if a.Membership().Doubtful {
+		now := a.Membership()
+		answer := outcome{member: memberOf(now)}
+		if now.Doubtful {
 			answer = outcome{err: ErrUnknownAddition}
 		} else {
 			answer.member.NotTold = err != nil
+			if is.Doubtful {
+				m.noteMember(accountID, group, now)
+			}
 		}
 		m.Log.Info().Str("account", logid.Short(accountID)).Str("result", answer.member.Result).
 			Bool("known", answer.err == nil).Bool("told", err == nil).Msg("A group has a new member")
 		done <- answer
-		m.tellOn(accountID, a, err == nil)
+		m.tellOn(accountID, a)
+		if settled := a.Membership(); now.Doubtful && !settled.Doubtful {
+			m.noteMember(accountID, group, settled)
+		}
 	}()
 	select {
 	case o := <-done:
@@ -170,6 +179,22 @@ func (m *Manager) add(
 	return c.AddMember(ctx, group, who, begin)
 }
 
+// leavesOpen says whether an error, after the change may have been sent, tells nothing of it.
+func leavesOpen(err error) bool {
+	var panicked *web.PanicError
+	return errors.Is(err, signal.ErrCutOff) || errors.Is(err, errPanicked) || errors.As(err, &panicked)
+}
+
+// noteMember makes what is sent next go to the group with its new member, after a restart too.
+func (m *Manager) noteMember(accountID, group string, is signal.Membership) {
+	ctx, cancel := context.WithTimeout(context.Background(), databaseTimeout)
+	defer cancel()
+	chat := signal.Chat{Group: types.GroupIdentifier(group)}.String()
+	if err := m.DB.NoteRevision(ctx, accountID, chat, is.Revision); err != nil {
+		m.Log.Warn().Err(logid.Error(err)).Str("account", logid.Short(accountID)).Msg("The new revision of a group is not noted")
+	}
+}
+
 // tell is one try to tell the members.
 func (m *Manager) tell(ctx context.Context, within time.Duration, accountID string, a *signal.Addition, newcomerOnly bool) (err error) {
 	defer m.recovered(&err)
@@ -185,17 +210,18 @@ func (m *Manager) tell(ctx context.Context, within time.Duration, accountID stri
 // tellOn tells the members until all know of the new one, or it has tried often enough, or the
 // process ends. Who is not told then learns of it with the next message in the group, but for
 // somebody who was invited.
-func (m *Manager) tellOn(accountID string, a *signal.Addition, newcomerKnows bool) {
-	if newcomerKnows && m.tell(m.working, tellWithin, accountID, a, false) == nil {
-		return
-	}
-	for _, pause := range tellAgainAfter {
-		select {
-		case <-m.After(pause):
-		case <-m.working.Done():
+func (m *Manager) tellOn(accountID string, a *signal.Addition) {
+	// The first time is at once: the others do not wait for the new member to be reached.
+	for tries := 0; ; tries++ {
+		err := m.tell(m.working, tellWithin, accountID, a, false)
+		if err == nil || errors.Is(err, signal.ErrAnotherAccount) {
 			return
+		} else if tries == len(tellAgainAfter) {
+			break
 		}
-		if m.tell(m.working, tellWithin, accountID, a, false) == nil {
+		select {
+		case <-m.After(tellAgainAfter[tries]):
+		case <-m.working.Done():
 			return
 		}
 	}

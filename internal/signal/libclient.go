@@ -649,7 +649,7 @@ func (c *libClient) AddMember(ctx context.Context, gid string, who Newcomer, beg
 		if err != nil {
 			return nil, groupError(err)
 		}
-		return &Addition{lib: added, now: membershipOf(added)}, nil
+		return &Addition{lib: added, now: membershipOf(added), by: c.aci}, nil
 	}, &c.sends)
 }
 
@@ -674,10 +674,11 @@ func (c *libClient) idsOf(ctx context.Context, group *signalmeow.Group, who Newc
 		if o, err = c.ownerOf(ctx, who.Number, digits, members); err != nil {
 			return nil, err
 		}
-	} else if known, err := c.db.Person(ctx, c.aci, who.ACI, uuid.Nil); err != nil {
-		return nil, err
 	} else {
-		o.pni = known.PNI // they can be invited by it
+		var err error
+		if o.pni, err = c.knownPNI(ctx, group, who.ACI); err != nil {
+			return nil, err
+		}
 	}
 	var ids []libsignalgo.ServiceID
 	if o.aci != uuid.Nil {
@@ -687,6 +688,29 @@ func (c *libClient) idsOf(ctx context.Context, group *signalmeow.Group, who Newc
 		ids = append(ids, libsignalgo.NewPNIServiceID(o.pni))
 	}
 	return ids, nil
+}
+
+// knownPNI returns the PNI of somebody if it matters, which is when the group has invited or banned
+// it, and it is certain. The one that is stored can have passed to somebody else, with its number.
+func (c *libClient) knownPNI(ctx context.Context, group *signalmeow.Group, aci uuid.UUID) (uuid.UUID, error) {
+	stored, err := c.db.Person(ctx, c.aci, aci, uuid.Nil)
+	if err != nil || stored.PNI == uuid.Nil || !IsNumber(stored.Number) {
+		return uuid.Nil, err
+	}
+	pni := libsignalgo.NewPNIServiceID(stored.PNI)
+	if !slices.ContainsFunc(group.PendingMembers, func(p *signalmeow.PendingMember) bool { return p.ServiceID == pni }) &&
+		!slices.ContainsFunc(group.BannedMembers, func(b *signalmeow.BannedMember) bool { return b.ServiceID == pni }) {
+		return uuid.Nil, nil
+	}
+	digits, err := strconv.ParseUint(stored.Number[1:], 10, 64)
+	if err != nil {
+		return uuid.Nil, nil
+	}
+	now, err := c.ownerOf(ctx, stored.Number, digits, nil)
+	if errors.Is(err, ErrNotOnSignal) || err == nil && now.aci != aci {
+		return uuid.Nil, nil
+	}
+	return now.pni, err
 }
 
 func groupError(err error) error {
@@ -700,6 +724,9 @@ func groupError(err error) error {
 }
 
 func (c *libClient) TellMembers(ctx context.Context, a *Addition, newcomerOnly bool) error {
+	if a.by != c.aci {
+		return ErrAnotherAccount
+	}
 	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -765,7 +792,13 @@ func (c *libClient) ownerOf(ctx context.Context, number string, digits uint64, o
 	if err != nil {
 		return owner{}, err
 	}
-	entry, err := c.askWhose(ctx, digits, slices.Concat(asked, others))
+	named := slices.Clone(asked)
+	for _, other := range others {
+		if !slices.Contains(named, other) {
+			named = append(named, other)
+		}
+	}
+	entry, err := c.askWhose(ctx, digits, named)
 	if err != nil {
 		return owner{}, err
 	}

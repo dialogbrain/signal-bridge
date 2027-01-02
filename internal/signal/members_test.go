@@ -22,6 +22,8 @@ import (
 	signalstore "go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/dialogbrain/signal-bridge/internal/store"
 )
 
 // groupServer plays Signal's storage of one group. What stands for the credential of a person
@@ -113,8 +115,8 @@ type memberRig struct {
 	client  *libClient
 	gid     string
 	// The statuses of the answers about an account and to a message, unless 0.
-	accountStatus, messageStatus atomic.Uint32
-	bodies                       atomic.Pointer[func(request, []byte)]
+	accountStatus, messageStatus, keysStatus atomic.Uint32
+	bodies                                   atomic.Pointer[func(request, []byte)]
 }
 
 func (r *memberRig) setBodies(f func(request, []byte)) { r.bodies.Store(&f) }
@@ -128,6 +130,8 @@ func newMemberRig(t *testing.T, connected bool) *memberRig {
 		if q.verb == http.MethodHead && strings.HasPrefix(q.path, "/v1/accounts/account/") {
 			return cmp.Or(r.accountStatus.Load(), 200), ""
 		} else if status := r.messageStatus.Load(); status != 0 && strings.HasPrefix(q.path, "/v1/messages/") {
+			return status, "{}"
+		} else if status := r.keysStatus.Load(); status != 0 && strings.HasPrefix(q.path, "/v2/keys/") {
 			return status, "{}"
 		}
 		return answer(q)
@@ -374,6 +378,94 @@ func TestInviteByACI(t *testing.T) {
 	}
 }
 
+// A PNI that is stored with an ACI can have passed to somebody else, with its number. Only Signal
+// knows, and only if it can be asked.
+func TestAStoredPNIIsOnlyAHint(t *testing.T) {
+	invited := func(s *groupServer, pni uuid.UUID) {
+		s.group.PendingMembers = []*signalmeow.PendingMember{{ServiceID: libsignalgo.NewPNIServiceID(pni)}}
+	}
+	banned := func(s *groupServer, pni uuid.UUID) {
+		s.group.BannedMembers = []*signalmeow.BannedMember{{ServiceID: libsignalgo.NewPNIServiceID(pni)}}
+	}
+	for name, there := range map[string]func(*groupServer, uuid.UUID){"invited": invited, "banned": banned} {
+		for who, number := range map[string]string{"no number": "", "the number has passed on": askedNumber} {
+			t.Run(name+", "+who, func(t *testing.T) {
+				r := newMemberRig(t, false)
+				former := types.Recipient{ACI: uuid.New(), PNI: r.pni, E164: number}
+				former.Profile.Key = libsignalgo.ProfileKey{9}
+				must(t, r.device.RecipientStore.StoreRecipient(context.Background(), &former))
+				r.storage.hasKey[former.ACI] = true
+				there(r.storage, r.pni)
+				r.want(t, Newcomer{ACI: former.ACI}, Membership{Revision: 8}, 1)
+			})
+		}
+		t.Run(name+", not on Signal by number", func(t *testing.T) {
+			r := newMemberRig(t, false)
+			aci, pni := r.known(t), r.pni
+			must(t, r.client.keys.SetNumber(context.Background(), store.Links{}, aci, pni, askedNumber))
+			there(r.storage, pni)
+			r.pni = uuid.Nil // the person hides it
+			r.want(t, Newcomer{ACI: aci}, Membership{Revision: 8}, 1)
+			r.pni = pni
+		})
+	}
+	t.Run("banned, and it is theirs", func(t *testing.T) {
+		r := newMemberRig(t, false)
+		aci := r.known(t)
+		must(t, r.client.keys.SetNumber(context.Background(), store.Links{}, aci, r.pni, askedNumber))
+		banned(r.storage, r.pni)
+		r.wantError(t, Newcomer{ACI: aci}, signalmeow.ErrMemberBanned, 0)
+	})
+	t.Run("nobody is asked about without need", func(t *testing.T) {
+		r := newMemberRig(t, false)
+		aci := r.known(t)
+		must(t, r.client.keys.SetNumber(context.Background(), store.Links{}, aci, r.pni, askedNumber))
+		r.want(t, Newcomer{ACI: aci}, Membership{Revision: 8}, 1)
+		if len(r.asked) != 0 {
+			t.Errorf("asked %d times, want that nobody is asked", len(r.asked))
+		}
+	})
+}
+
+func TestNobodyIsNamedTwiceInALookup(t *testing.T) {
+	r := newMemberRig(t, false)
+	aci := r.known(t)
+	r.storage.group.Members = append(r.storage.group.Members, &signalmeow.GroupMember{ACI: aci, ProfileKey: libsignalgo.ProfileKey{9}})
+	r.want(t, byNumber, Membership{Already: true, Revision: 7}, 0)
+	if len(r.asked) != 1 || !slices.Equal(r.asked[0], []uuid.UUID{aci}) {
+		t.Errorf("asked about %v, want the one person once", r.asked)
+	}
+}
+
+func TestPanicWhileTheGroupIsChanged(t *testing.T) {
+	r := newMemberRig(t, false)
+	aci := r.known(t)
+	r.storage.after = func(int) error { panic("secret") }
+	got, _, err := r.add(byNumber)
+	if err != nil || !got.Doubtful {
+		t.Errorf("AddMember = %+v, %v, want a doubt", got, err)
+	}
+	r.wantIDs(t, aci.String())
+	if logs := r.logs.String(); strings.Contains(logs, "secret") || !strings.Contains(logs, "anic") {
+		t.Errorf("log = %s, want that there was a panic and no more", logs)
+	}
+}
+
+// Another Signal account can be linked to the same account of the caller meanwhile.
+func TestMembersAreToldByTheSameAccountOnly(t *testing.T) {
+	r := newMemberRig(t, true)
+	r.storage.hasKey[r.peer.ACI] = true
+	_, a, err := r.add(Newcomer{ACI: r.peer.ACI})
+	must(t, err)
+	own := r.client.aci
+	r.client.aci = uuid.New()
+	if err := r.client.TellMembers(context.Background(), a, false); !errors.Is(err, ErrAnotherAccount) {
+		t.Errorf("error = %v, want ErrAnotherAccount", err)
+	}
+	r.client.aci = own
+	must(t, r.client.TellMembers(context.Background(), a, false))
+}
+
 // heard is what somebody was sent.
 type heard struct {
 	timestamp uint64
@@ -473,6 +565,39 @@ func TestTheOtherMembersAreTold(t *testing.T) {
 	}
 }
 
+// Nobody waits for the new member to be reached, and nobody is told twice.
+func TestTheOthersAreToldWithoutTheNewMember(t *testing.T) {
+	r := newMemberRig(t, true)
+	newcomer := uuid.New()
+	var asked, told atomic.Int32
+	r.setBodies(func(q request, _ []byte) {
+		switch {
+		case strings.HasPrefix(q.path, "/v2/keys/"+newcomer.String()):
+			asked.Add(1)
+		case q.path == "/v1/messages/"+r.peer.ACI.String():
+			told.Add(1)
+		}
+	})
+	r.keysStatus.Store(429)
+	r.storage.group.Members = append(r.storage.group.Members, &signalmeow.GroupMember{ACI: r.peer.ACI, Role: signalmeow.GroupMember_DEFAULT})
+	r.storage.hasKey[newcomer] = true
+	_, a, err := r.add(Newcomer{ACI: newcomer})
+	must(t, err)
+	for try := range 3 {
+		if err := r.client.TellMembers(context.Background(), a, false); err == nil {
+			t.Error("no error, though the new member was not told")
+		}
+		if told.Load() != 1 || asked.Load() != int32(try+1) {
+			t.Errorf("after try %d: %d messages to the other member and %d tries for the new one", try+1, told.Load(), asked.Load())
+		}
+	}
+	r.keysStatus.Store(0) // 404 from now on: they have left Signal
+	must(t, r.client.TellMembers(context.Background(), a, false))
+	if told.Load() != 1 {
+		t.Errorf("%d messages to the other member, want 1", told.Load())
+	}
+}
+
 func TestTheAnswerToAnAdditionIsLost(t *testing.T) {
 	for made, want := range map[bool]Membership{true: {Revision: 8}, false: {Doubtful: true, Revision: 7}} {
 		t.Run(fmt.Sprint(made), func(t *testing.T) {
@@ -513,7 +638,12 @@ func TestAnswersToAGroupChange(t *testing.T) {
 		{status: 200, body: string(good)},
 		{status: 200, body: "\xff", posted: true},
 		{status: 400, want: signalmeow.GroupPatchNotAcceptedError},
+		{status: 201, posted: true},
+		{status: 202, posted: true},
+		{status: 204, posted: true},
+		{status: 302},
 		{status: 401},
+		{status: 408, posted: true},
 		{status: 403, want: signalmeow.AuthorizationFailedError},
 		{status: 409, want: signalmeow.ContactManifestMismatchError},
 		{status: 423, want: signalmeow.ErrGroupEnded},
