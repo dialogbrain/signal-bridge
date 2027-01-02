@@ -29,6 +29,8 @@ one of them has received would end the connections of all. The changes are:
   download of the list of contacts ends after 2 minutes, a sync of the storage after 10.
 - **A lookup of a number can name people** with their access keys (`LookupPhoneOf` in
   `contactdiscovery.go`), and so learns whether the number is theirs.
+- **Two people are not made one** (`store/recipient_store.go`): when a PNI comes to another ACI,
+  because its number has passed on, it goes over to that row, and the former owner keeps the rest of their own.
 
 ## Changing it
 

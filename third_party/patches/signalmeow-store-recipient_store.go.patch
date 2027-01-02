@@ -1,0 +1,50 @@
+diff --git a/pkg/signalmeow/store/recipient_store.go b/pkg/signalmeow/store/recipient_store.go
+index 5f328be..82931ea 100644
+--- a/pkg/signalmeow/store/recipient_store.go
++++ b/pkg/signalmeow/store/recipient_store.go
+@@ -261,7 +261,25 @@ func (s *sqlStore) LoadAndUpdateRecipient(ctx context.Context, aci, pni uuid.UUI
+ 			return err
+ 		} else if len(entries) > 2 {
+ 			return fmt.Errorf("got more than two recipient rows for ACI %s and PNI %s", aci, pni)
+-		} else if len(entries) < 2 {
++		}
++		// A PNI stays with its phone number when that passes to somebody else. So a row with the
++		// PNI and another ACI is another person: they lose the PNI and keep the rest.
++		pniMoved := false
++		if aci != uuid.Nil {
++			for i, entry := range entries {
++				if entry.ACI == uuid.Nil || entry.ACI == aci {
++					continue
++				}
++				entry.PNI = uuid.Nil
++				if err = s.StoreRecipient(ctx, entry); err != nil {
++					return fmt.Errorf("failed to take PNI from its former owner: %w", err)
++				}
++				entries = append(entries[:i], entries[i+1:]...)
++				pniMoved = true
++				break
++			}
++		}
++		if len(entries) < 2 {
+ 			if len(entries) == 0 {
+ 				outRecipient = &types.Recipient{
+ 					ACI: aci,
+@@ -270,6 +288,9 @@ func (s *sqlStore) LoadAndUpdateRecipient(ctx context.Context, aci, pni uuid.UUI
+ 			} else {
+ 				outRecipient = entries[0]
+ 			}
++			if pniMoved {
++				outRecipient.PNI = pni
++			}
+ 			changed, err := updater(outRecipient)
+ 			if err != nil {
+ 				return fmt.Errorf("failed to run updater function: %w", err)
+@@ -294,7 +315,7 @@ func (s *sqlStore) LoadAndUpdateRecipient(ctx context.Context, aci, pni uuid.UUI
+ 				outRecipient.ACI = aci
+ 				changed = true
+ 			}
+-			if changed || len(entries) == 0 {
++			if changed || pniMoved || len(entries) == 0 {
+ 				zerolog.Ctx(ctx).Trace().
+ 					Stringer("aci", outRecipient.ACI).
+ 					Stringer("pni", outRecipient.PNI).
