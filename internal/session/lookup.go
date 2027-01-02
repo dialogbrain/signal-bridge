@@ -28,11 +28,11 @@ var (
 
 // Resolve finds the chat of a phone number. Its errors are signal.ErrBadNumber,
 // signal.ErrNotOnSignal, a *signal.RateLimited, and those of lookUp.
-func (m *Manager) Resolve(ctx context.Context, accountID, number string) (chat string, err error) {
+func (m *Manager) Resolve(ctx context.Context, accountID, number string) (signal.Resolved, error) {
 	if !signal.IsNumber(number) {
-		return "", signal.ErrBadNumber
+		return signal.Resolved{}, signal.ErrBadNumber
 	}
-	return lookUp(ctx, m, accountID, func(ctx context.Context, c signal.Client) (string, error) {
+	return lookUp(ctx, m, accountID, func(ctx context.Context, c signal.Client) (signal.Resolved, error) {
 		return c.Resolve(ctx, number)
 	})
 }

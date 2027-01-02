@@ -100,8 +100,9 @@ What to know about `data`:
   milliseconds. `message_ref` is `signal:<author>:<ms>`, and `chat` is
   `signal:u:<author>` or `signal:g:<group id>`. An author is an ACI, or
   `PNI:<uuid>` for somebody known by phone number only.
-- A person can appear under both ids. Join them by `author_aci`, `author_pni` and
-  `author_number`, which are empty when they are not known. `identity_merged` tells
+- A person can appear under both ids. Join them by `author_aci` and `author_pni`, which are
+  empty when they are not known, as is `author_number`. Numbers pass to other people, and their
+  PNIs with them, so do not join two ACIs by either, and nobody by the number alone. `identity_merged` tells
   of the same sooner, but not reliably.
 - `text` is left as Signal has it. Each of the `mentions` has the `aci` of a person
   and its place, `start` and `length`, in UTF-16 code units. The text has the
@@ -256,6 +257,21 @@ when there is none, and `number` when it is not known.
 **Lookups.** They ask Signal, so the account must be connected, and take at most 18 seconds.
 
 - `resolve` finds the chat of a phone number, a plus and digits only.
+  - Numbers pass to other people, so the bridge never answers with whom it remembers. The
+    `chat` is by ACI, `signal:u:<aci>`, only when Signal has just confirmed that the number is
+    theirs. It does that only for somebody whose profile key the account has, which comes with
+    their messages, with a group they are in, or from the phone. Of somebody who is only in the
+    address book there is usually none. Without a confirmation the `chat` is
+    `signal:u:PNI:<uuid>`, and a message to it reaches whoever has the number now.
+  - `"not_confirmed":"<aci>"` comes with such a `PNI` chat when Signal was asked about the
+    person the number was linked with so far, and has not confirmed them. Keep the message
+    out of the chat with that person: the number may belong to somebody else. It can still be
+    them, with a new profile key, which their next message brings. Only one person is named,
+    even if several were asked about.
+  - A `PNI` chat never confirms somebody you remember, with `not_confirmed` or without. The
+    field is not there when there was nobody to ask about, and it can be missing when the same
+    lookup is repeated, for one because the first answer was lost: the link is removed by then.
+  - The account's own number is answered with its own ACI, without asking.
 - A contact is what the user calls the person, or what they call themselves. What is not known
   is empty, and somebody who does not exist is no error.
 - A group is asked for by its bare id, the `chat` without `signal:g:`. Escape its `/` as `%2F`.

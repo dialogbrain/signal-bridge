@@ -18,12 +18,17 @@ var lookupPaths = []string{"/accounts/a/resolve?number=%2B10000000001", "/accoun
 
 func TestLookupRoutes(t *testing.T) {
 	r := newRig()
+	r.known.resolved = signal.Resolved{Chat: "signal:u:" + someACI.String()}
 	chat := `{"chat":"signal:u:` + someACI.String() + `"}`
 	for _, query := range []string{"?number=%2B10000000001", "?number=+10000000001", "?x=1&number=+10000000001"} {
 		r.wantAnswer(t, "GET", "/accounts/a/resolve"+query, "", chat, "resolve", "a", "+10000000001")
 	}
 	r.wantAnswer(t, "GET", "/accounts/a/resolve?number=%2010000000001", "", chat, "resolve", "a", " 10000000001")
 	r.wantAnswer(t, "GET", "/accounts/a/resolve", "", chat, "resolve", "a", "")
+
+	r.known.resolved = signal.Resolved{Chat: "signal:u:PNI:x", NotConfirmed: someACI}
+	r.wantAnswer(t, "GET", "/accounts/a/resolve?number=%2B10000000001", "",
+		`{"chat":"signal:u:PNI:x","not_confirmed":"`+someACI.String()+`"}`, "resolve", "a", "+10000000001")
 
 	r.known.contact = signal.Contact{ACI: someACI, Name: "Ada Example", Number: "+10000000001"}
 	r.wantAnswer(t, "GET", "/accounts/a/contacts/x", "",

@@ -145,7 +145,7 @@ func (c *fakeClient) Contact(ctx context.Context, aci uuid.UUID) (*signal.Contac
 	return c.rig.hooks().contact(ctx, aci)
 }
 
-func (c *fakeClient) Resolve(ctx context.Context, number string) (string, error) {
+func (c *fakeClient) Resolve(ctx context.Context, number string) (signal.Resolved, error) {
 	c.rig.called("resolve")
 	return c.rig.hooks().resolve(ctx, number)
 }
@@ -206,7 +206,7 @@ type hooks struct {
 	send     func(ctx context.Context, chat string, content *signalpb.Content) (signal.Outcome, error)
 	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
 	contact  func(ctx context.Context, aci uuid.UUID) (*signal.Contact, error)
-	resolve  func(ctx context.Context, number string) (string, error)
+	resolve  func(ctx context.Context, number string) (signal.Resolved, error)
 	upload   func(ctx context.Context, content []byte) (*signalpb.AttachmentPointer, error)
 	history  func(ctx context.Context, c *fakeClient) error
 	learn    func(list []*backuppb.Recipient) error

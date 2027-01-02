@@ -27,6 +27,8 @@ one of them has received would end the connections of all. The changes are:
 - **Waiting ends**: that for an answer of Signal with its context, and after 3 minutes when that has
   no end of its own. A request that was sent just when the connection broke is told so too. The
   download of the list of contacts ends after 2 minutes, a sync of the storage after 10.
+- **A lookup of a number can name people** with their access keys (`LookupPhoneOf` in
+  `contactdiscovery.go`), and so learns whether the number is theirs.
 
 ## Changing it
 

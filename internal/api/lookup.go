@@ -13,9 +13,14 @@ import (
 
 // Lookups asks Signal for an account. A *session.Manager does.
 type Lookups interface {
-	Resolve(ctx context.Context, accountID, number string) (chat string, err error)
+	Resolve(ctx context.Context, accountID, number string) (signal.Resolved, error)
 	Contact(ctx context.Context, accountID, aci string) (*signal.Contact, error)
 	Group(ctx context.Context, accountID, id string) (*signal.Group, error)
+}
+
+type resolved struct {
+	Chat         string `json:"chat"`
+	NotConfirmed string `json:"not_confirmed,omitempty"`
 }
 
 type contact struct {
@@ -37,8 +42,15 @@ type group struct {
 
 func (s *server) lookupRoutes() {
 	s.handleAccount("GET /accounts/{id}/resolve", func(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
-		chat, err := s.Lookups.Resolve(r.Context(), id, numberOf(r))
-		return map[string]string{"chat": chat}, err
+		found, err := s.Lookups.Resolve(r.Context(), id, numberOf(r))
+		if err != nil {
+			return nil, err
+		}
+		answer := resolved{Chat: found.Chat}
+		if found.NotConfirmed != uuid.Nil {
+			answer.NotConfirmed = found.NotConfirmed.String()
+		}
+		return answer, nil
 	})
 	s.handleAccount("GET /accounts/{id}/contacts/{aci}", func(_ http.ResponseWriter, r *http.Request, id string) (any, error) {
 		c, err := s.Lookups.Contact(r.Context(), id, r.PathValue("aci"))

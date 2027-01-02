@@ -73,22 +73,42 @@ type CDSResponseEntry struct {
 	PNI uuid.UUID
 }
 
+// ACIAccessKey is somebody who may have one of the numbers of a lookup, with the access key made
+// of their profile key. Signal tells the ACI of a number only to whoever sends both of its owner.
+type ACIAccessKey struct {
+	ACI       uuid.UUID
+	AccessKey libsignalgo.AccessKey
+}
+
+// NewContactDiscoveryRequest asks for the numbers, and whether they belong to any of the people.
+func NewContactDiscoveryRequest(people []ACIAccessKey, e164s ...uint64) *cds2pb.ClientRequest {
+	req := &cds2pb.ClientRequest{NewE164S: make([]byte, 0, len(e164s)*8)}
+	for _, e164 := range e164s {
+		req.NewE164S = binary.BigEndian.AppendUint64(req.NewE164S, e164)
+	}
+	for _, person := range people {
+		req.AciUakPairs = append(req.AciUakPairs, person.ACI[:]...)
+		req.AciUakPairs = append(req.AciUakPairs, person.AccessKey[:]...)
+	}
+	return req
+}
+
 func (cli *Client) LookupPhone(ctx context.Context, e164s ...uint64) (ContactDiscoveryResponse, error) {
+	return cli.LookupPhoneOf(ctx, nil, e164s...)
+}
+
+// LookupPhoneOf is LookupPhone, and the answer has the ACI of a number that belongs to one of
+// the people.
+func (cli *Client) LookupPhoneOf(ctx context.Context, people []ACIAccessKey, e164s ...uint64) (ContactDiscoveryResponse, error) {
 	if len(e164s) == 0 {
 		return nil, nil
 	}
-	requestData := make([]byte, len(e164s)*8)
-	for i, e164 := range e164s {
-		binary.BigEndian.PutUint64(requestData[i*8:(i+1)*8], e164)
-	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	resp, token, err := cli.doContactDiscovery(ctx, &cds2pb.ClientRequest{
-		// TODO figure out if tokens are useful
-		//      (it's meant for old_e164s)
-		//Token:    cli.cdToken,
-		NewE164S: requestData,
-	})
+	// TODO figure out if tokens are useful
+	//      (it's meant for old_e164s)
+	//Token:    cli.cdToken,
+	resp, token, err := cli.doContactDiscovery(ctx, NewContactDiscoveryRequest(people, e164s...))
 	if token != nil {
 		cli.cdToken = token
 	}

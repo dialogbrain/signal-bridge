@@ -40,7 +40,7 @@ var lookups = map[string]func(ctx context.Context, m *Manager, account string) e
 // lookupsEnd makes this the end of every lookup of a client.
 func (r *rig) lookupsEnd(with func(ctx context.Context) error) {
 	r.set(func(h *hooks) {
-		h.resolve = func(ctx context.Context, _ string) (string, error) { return "", with(ctx) }
+		h.resolve = func(ctx context.Context, _ string) (signal.Resolved, error) { return signal.Resolved{}, with(ctx) }
 		h.contact = func(ctx context.Context, _ uuid.UUID) (*signal.Contact, error) { return nil, with(ctx) }
 		h.group = func(ctx context.Context, _ string, _ uint32) (*signal.Group, error) { return nil, with(ctx) }
 	})
@@ -53,7 +53,9 @@ func TestLookups(t *testing.T) {
 	contact := signal.Contact{ACI: uuid.MustParse(peerACI), Name: "n", Number: someNumber}
 	group := signal.Group{ID: groupID, Revision: 7, Title: "t"}
 	r.set(func(h *hooks) {
-		h.resolve = func(_ context.Context, number string) (string, error) { return "chat of " + number, nil }
+		h.resolve = func(_ context.Context, number string) (signal.Resolved, error) {
+			return signal.Resolved{Chat: "chat of " + number, NotConfirmed: contact.ACI}, nil
+		}
 		h.contact = func(_ context.Context, aci uuid.UUID) (*signal.Contact, error) {
 			if aci != contact.ACI {
 				t.Errorf("asked for %v", aci)
@@ -67,8 +69,9 @@ func TestLookups(t *testing.T) {
 			return &group, nil
 		}
 	})
-	if chat, err := r.Resolve(ctx, "a", someNumber); err != nil || chat != "chat of "+someNumber {
-		t.Errorf("Resolve = %q, %v", chat, err)
+	resolved := signal.Resolved{Chat: "chat of " + someNumber, NotConfirmed: contact.ACI}
+	if got, err := r.Resolve(ctx, "a", someNumber); err != nil || got != resolved {
+		t.Errorf("Resolve = %+v, %v", got, err)
 	}
 	if got, err := r.Contact(ctx, "a", peerACI); err != nil || *got != contact {
 		t.Errorf("Contact = %+v, %v", got, err)

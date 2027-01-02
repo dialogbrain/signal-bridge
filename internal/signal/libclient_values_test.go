@@ -174,10 +174,10 @@ func TestLookupIsRefusedBeforeItBegins(t *testing.T) {
 				return answer(q)
 			}
 			c, _, _ := r.connect(t)
-			if _, err := c.Resolve(context.Background(), "+10000000000"); err == nil || errors.Is(err, ErrRateLimited) != limited {
+			if _, err := c.Resolve(context.Background(), "+10000000001"); err == nil || errors.Is(err, ErrRateLimited) != limited {
 				t.Errorf("error = %v, want a rate limit: %v", err, limited)
 			}
-			if strings.Contains(r.logs.String(), "10000000000") {
+			if strings.Contains(r.logs.String(), "10000000001") {
 				t.Errorf("the log has the number: %s", r.logs)
 			}
 		})

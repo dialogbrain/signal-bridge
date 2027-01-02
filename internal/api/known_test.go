@@ -20,6 +20,7 @@ type fakeKnown struct {
 	limit    time.Duration
 	err      error
 	starting bool
+	resolved signal.Resolved
 
 	pairing signal.PairState
 	// afterCancel is the pairing once it was cancelled.
@@ -52,8 +53,8 @@ func (f *fakeKnown) Cancel(id string) {
 	f.pairing = f.afterCancel
 }
 
-func (f *fakeKnown) Resolve(ctx context.Context, id, number string) (string, error) {
-	return "signal:u:" + someACI.String(), f.call(ctx, "resolve", id, number)
+func (f *fakeKnown) Resolve(ctx context.Context, id, number string) (signal.Resolved, error) {
+	return f.resolved, f.call(ctx, "resolve", id, number)
 }
 
 func (f *fakeKnown) Contact(ctx context.Context, id, aci string) (*signal.Contact, error) {
