@@ -10,6 +10,7 @@ import (
 	"math"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -126,6 +127,8 @@ type libClient struct {
 	ownLog  zerolog.Logger
 	log     zerolog.Logger                       // for the library
 	after   func(time.Duration) <-chan time.Time // replaced by tests
+	// lookup is the library's, replaced by tests.
+	lookup func(ctx context.Context, people []signalmeow.ACIAccessKey, numbers ...uint64) (signalmeow.ContactDiscoveryResponse, error)
 
 	// life is the context of everything the library does. When end has returned, all
 	// contexts made from it have ended too, whoever was the first to call it.
@@ -200,6 +203,7 @@ func NewFactory(
 		keys.OnFailure = c.giveUp
 		keys.Device.DeviceStore = deviceStore{keys.Device.DeviceStore, c}
 		c.lib = signalmeow.NewClient(keys.Device, c.log, c.handle)
+		c.lookup = c.lib.LookupPhoneOf
 		c.lib.SyncContactsOnConnect = true
 		c.lib.HandleEnvelope = c.envelope
 		c.lib.OnPanic = func(err *web.PanicError, ended bool) {
@@ -630,31 +634,101 @@ func (c *libClient) Contact(ctx context.Context, aci uuid.UUID) (*Contact, error
 	})
 }
 
-func (c *libClient) Resolve(ctx context.Context, number string) (string, error) {
+func (c *libClient) Resolve(ctx context.Context, number string) (Resolved, error) {
 	if !IsNumber(number) {
-		return "", ErrBadNumber
+		return Resolved{}, ErrBadNumber
 	}
 	digits, err := strconv.ParseUint(number[1:], 10, 64)
 	if err != nil {
-		return "", ErrBadNumber
+		return Resolved{}, ErrBadNumber
 	}
-	return call(ctx, c, func(ctx context.Context) (string, error) {
-		found, err := c.lib.LookupPhone(ctx, digits)
+	return call(ctx, c, func(ctx context.Context) (Resolved, error) { return c.resolve(ctx, number, digits) })
+}
+
+// resolve asks Signal whose the number is now. Signal always tells the PNI of a number, but the
+// ACI only to whoever names it together with the access key of its owner. So everybody the
+// number is linked with here is named, and nobody is taken for the owner without an answer: the
+// number may have passed to somebody else, and its PNI with it.
+func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (Resolved, error) {
+	known, err := c.keys.PeopleWithNumber(ctx, number)
+	if err != nil {
+		return Resolved{}, err
+	}
+	asked, err := c.withAccessKeys(ctx, known...)
+	if err != nil {
+		return Resolved{}, err
+	}
+	entry, err := c.askWhose(ctx, digits, asked)
+	if err != nil {
+		return Resolved{}, err
+	}
+	linked, own, err := c.keys.PersonWithPNI(ctx, entry.PNI)
+	if err != nil {
+		return Resolved{}, err
+	}
+	switch {
+	case own:
+		entry.ACI = linked // nobody has to confirm who the account is
+	case entry.ACI == uuid.Nil && linked != uuid.Nil && !slices.Contains(known, linked):
+		// Somebody is linked with the PNI only, which was not known before. Asking again costs
+		// another lookup, but happens once: what comes of it is stored.
+		people, err := c.withAccessKeys(ctx, linked)
 		if err != nil {
-			return "", lookupError(err)
+			return Resolved{}, err
 		}
-		entry := found[digits]
-		if entry.ACI == uuid.Nil && entry.PNI == uuid.Nil {
-			return "", ErrNotOnSignal
+		if len(people) > 0 {
+			if entry, err = c.askWhose(ctx, digits, people); err != nil {
+				return Resolved{}, err
+			}
+			asked = append(asked, people...)
 		}
-		// The library needs the number to send to somebody known by it alone, and may
-		// know more of the person than Signal tells.
-		person, err := c.keys.Device.RecipientStore.UpdateRecipientE164(ctx, entry.ACI, entry.PNI, number)
+	}
+	// The library needs the number to send to somebody known by it alone.
+	if err := c.keys.SetNumber(ctx, entry.ACI, entry.PNI, number); err != nil {
+		return Resolved{}, err
+	}
+	found := Resolved{Chat: userChat(entry.ACI, entry.PNI).String()}
+	if entry.ACI == uuid.Nil && len(asked) > 0 {
+		found.NotConfirmed = asked[0].ACI
+		if slices.ContainsFunc(asked, func(p signalmeow.ACIAccessKey) bool { return p.ACI == linked }) {
+			found.NotConfirmed = linked
+		}
+	}
+	return found, nil
+}
+
+// withAccessKeys leaves out those whose profile key is not known: Signal cannot be asked about them.
+func (c *libClient) withAccessKeys(ctx context.Context, acis ...uuid.UUID) ([]signalmeow.ACIAccessKey, error) {
+	var people []signalmeow.ACIAccessKey
+	for _, aci := range acis {
+		key, err := c.keys.Device.RecipientStore.LoadProfileKey(ctx, aci)
 		if err != nil {
-			return "", fmt.Errorf("store the number: %w", err)
+			return nil, fmt.Errorf("read a profile key: %w", err)
+		} else if key.IsEmpty() {
+			continue
 		}
-		return userChat(person.ACI, person.PNI).String(), nil
-	})
+		access, err := key.DeriveAccessKey()
+		if err != nil {
+			return nil, fmt.Errorf("derive an access key: %w", err)
+		}
+		people = append(people, signalmeow.ACIAccessKey{ACI: aci, AccessKey: *access})
+	}
+	return people, nil
+}
+
+// askWhose asks Signal for the PNI of a number, and for its ACI if that is one of the people's.
+func (c *libClient) askWhose(
+	ctx context.Context, digits uint64, people []signalmeow.ACIAccessKey,
+) (signalmeow.CDSResponseEntry, error) {
+	found, err := c.lookup(ctx, people, digits)
+	if err != nil {
+		return signalmeow.CDSResponseEntry{}, lookupError(err)
+	}
+	entry := found[digits]
+	if entry.PNI == uuid.Nil { // there is no ACI without one
+		return entry, ErrNotOnSignal
+	}
+	return entry, nil
 }
 
 func lookupError(err error) error {

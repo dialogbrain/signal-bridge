@@ -114,7 +114,7 @@ type Client interface {
 	Contact(ctx context.Context, aci uuid.UUID) (*Contact, error)
 	// Resolve finds the chat of a phone number. It fails with ErrBadNumber,
 	// ErrNotOnSignal or a RateLimited.
-	Resolve(ctx context.Context, e164 string) (chat string, err error)
+	Resolve(ctx context.Context, e164 string) (Resolved, error)
 	// Upload takes a file of at most size bytes, or fails with ErrTooLarge. The whole
 	// file is in memory meanwhile.
 	Upload(ctx context.Context, r io.Reader, size int64) (*signalpb.AttachmentPointer, error)
@@ -196,6 +196,15 @@ type Group struct {
 	AdminsOnly bool
 	// Ended: an admin has ended the group for good, and nobody may write.
 	Ended bool
+}
+
+// Resolved is whom a phone number belongs to now.
+type Resolved struct {
+	// Chat is by ACI only when Signal has confirmed it for the number, else by PNI.
+	Chat string
+	// NotConfirmed is the ACI of somebody who was linked with the number here, if Signal was
+	// asked about them and has not confirmed it.
+	NotConfirmed uuid.UUID
 }
 
 // Contact is what is known of a person. What is not known is empty.
