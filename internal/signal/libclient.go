@@ -655,11 +655,11 @@ func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (
 	} else if own {
 		return Resolved{Chat: userChat(c.aci, uuid.Nil).String()}, nil
 	}
-	known, err := c.keys.PeopleWithNumber(ctx, number)
+	before, err := c.keys.Links(ctx, number)
 	if err != nil {
 		return Resolved{}, err
 	}
-	asked, err := c.withAccessKeys(ctx, known...)
+	asked, err := c.withAccessKeys(ctx, before.WithNumber...)
 	if err != nil {
 		return Resolved{}, err
 	}
@@ -674,7 +674,7 @@ func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (
 	switch {
 	case own:
 		entry.ACI = linked // by another form of its number
-	case entry.ACI == uuid.Nil && linked != uuid.Nil && !slices.Contains(known, linked):
+	case entry.ACI == uuid.Nil && linked != uuid.Nil && !slices.Contains(before.WithNumber, linked):
 		// Somebody is linked with the PNI only, which was not known before. Asking again costs
 		// another lookup, but happens once: what comes of it is stored.
 		people, err := c.withAccessKeys(ctx, linked)
@@ -689,7 +689,7 @@ func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (
 		}
 	}
 	// The library needs the number to send to somebody known by it alone.
-	if err := c.keys.SetNumber(ctx, entry.ACI, entry.PNI, number); err != nil {
+	if err := c.keys.SetNumber(ctx, before, entry.ACI, entry.PNI, number); err != nil {
 		return Resolved{}, err
 	}
 	found := Resolved{Chat: userChat(entry.ACI, entry.PNI).String()}

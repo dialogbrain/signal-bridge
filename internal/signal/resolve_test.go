@@ -29,6 +29,8 @@ type directory struct {
 	asked [][]uuid.UUID
 	// fail, if set, is asked for an error of the question with this index.
 	fail func(question int) error
+	// meanwhile, if set, is called once while a question is on its way.
+	meanwhile func()
 }
 
 func (d *directory) lookup(
@@ -43,6 +45,10 @@ func (d *directory) lookup(
 		}
 	}
 	d.asked = append(d.asked, ids)
+	if meanwhile := d.meanwhile; meanwhile != nil {
+		d.meanwhile = nil
+		meanwhile()
+	}
 	if d.fail != nil {
 		if err := d.fail(len(d.asked) - 1); err != nil {
 			return nil, err
@@ -220,11 +226,57 @@ func TestResolveTwoHaveHadTheNumber(t *testing.T) {
 	}
 	r.want(t, byACI(r.owner.ACI), both)
 	r.wantStored(t, r.owner.ACI, r.pni, askedNumber, "Name of owner")
-	r.wantStored(t, former.ACI, uuid.Nil, askedNumber, "Name of former")
+	r.wantStored(t, former.ACI, uuid.Nil, "", "Name of former") // it is certain that it is not theirs
+	r.want(t, byACI(r.owner.ACI), []uuid.UUID{r.owner.ACI})
+}
 
-	// Neither is confirmed: the one with the PNI is told.
-	r.owner.AccessKey = libsignalgo.AccessKey{}
-	r.want(t, notConfirmed(r.pni, r.owner.ACI), both)
+func TestResolveNeitherIsConfirmed(t *testing.T) {
+	r := newResolveRig(t)
+	one, linked := r.knows(t, "one", askedNumber, uuid.Nil, true), r.knows(t, "linked", askedNumber, r.pni, true)
+	both := []uuid.UUID{one.ACI, linked.ACI}
+	if one.ACI.String() > linked.ACI.String() {
+		both = []uuid.UUID{linked.ACI, one.ACI}
+	}
+	r.want(t, notConfirmed(r.pni, linked.ACI), both)
+	r.wantStored(t, one.ACI, uuid.Nil, askedNumber, "Name of one")
+	r.wantStored(t, linked.ACI, uuid.Nil, askedNumber, "Name of linked")
+}
+
+// While Signal is asked, the new owner proves that the PNI is theirs.
+func TestResolveProofArrivesMeanwhile(t *testing.T) {
+	prove := func(t *testing.T, r *resolveRig, aci uuid.UUID) func() {
+		return func() {
+			_, err := r.people().LoadAndUpdateRecipient(context.Background(), aci, r.pni, nil)
+			must(t, err)
+		}
+	}
+	t.Run("without a key", func(t *testing.T) {
+		r := newResolveRig(t)
+		former := r.knows(t, "former", askedNumber, uuid.Nil, true)
+		owner := r.knows(t, "owner", "", uuid.Nil, false)
+		r.meanwhile = prove(t, r, owner.ACI)
+		r.want(t, notConfirmed(r.pni, former.ACI), []uuid.UUID{former.ACI})
+		r.wantStored(t, owner.ACI, r.pni, askedNumber, "Name of owner")
+		r.wantStored(t, former.ACI, uuid.Nil, askedNumber, "Name of former")
+	})
+	t.Run("with a key", func(t *testing.T) {
+		r := newResolveRig(t)
+		former := r.knows(t, "former", askedNumber, uuid.Nil, true)
+		r.owner = r.knows(t, "owner", "", uuid.Nil, true)
+		r.meanwhile = prove(t, r, r.owner.ACI)
+		r.want(t, byACI(r.owner.ACI), []uuid.UUID{former.ACI}, []uuid.UUID{r.owner.ACI})
+		r.wantStored(t, r.owner.ACI, r.pni, askedNumber, "Name of owner")
+		r.wantStored(t, former.ACI, uuid.Nil, "", "Name of former")
+	})
+	t.Run("of somebody else than is confirmed", func(t *testing.T) {
+		r := newResolveRig(t)
+		r.owner = r.knows(t, "owner", askedNumber, uuid.Nil, true)
+		other := r.knows(t, "other", "", uuid.Nil, true)
+		r.meanwhile = prove(t, r, other.ACI)
+		r.want(t, byACI(r.owner.ACI), []uuid.UUID{r.owner.ACI})
+		r.wantStored(t, other.ACI, r.pni, "", "Name of other")
+		r.wantStored(t, r.owner.ACI, uuid.Nil, askedNumber, "Name of owner")
+	})
 }
 
 func TestResolveStranger(t *testing.T) {
