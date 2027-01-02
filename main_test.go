@@ -210,6 +210,16 @@ func (i *instance) wait(t *testing.T) error {
 	}
 }
 
+// waitRestored waits until the process is done with what was there when it started. An account
+// that appears before that can be taken for one whose pairing was not finished, and removed.
+func (i *instance) waitRestored(t *testing.T) {
+	t.Helper()
+	i.waitLog(t, "Started")
+	waitUntil(t, "the accounts are restored", func() bool {
+		return strings.Contains(i.ask(t, "t", "GET", "/health", ""), `"restored":true`)
+	})
+}
+
 func TestRunStopsWhenAsked(t *testing.T) {
 	_, database := store.TestDBAddress(t)
 	i := start(t, database)
@@ -225,7 +235,7 @@ func TestRunStopsWhenAsked(t *testing.T) {
 func TestRequestsReachTheManager(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	i := start(t, database)
-	i.waitLog(t, "Started")
+	i.waitRestored(t)
 	ask := func(token string) string {
 		return i.ask(t, token, "POST", "/accounts/a/typing", `{"chat":"signal:u:11111111-1111-4111-8111-111111111111"}`)
 	}
@@ -264,7 +274,7 @@ func TestRequestsReachTheManager(t *testing.T) {
 func TestRoutesOfTheAccounts(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	i := start(t, database)
-	i.waitLog(t, "Started")
+	i.waitRestored(t)
 	ctx := context.Background()
 	if err := errors.Join(
 		db.Bind(ctx, store.Binding{AccountID: "b", ACI: uuid.New(), DeviceID: 2}), db.Suspend(ctx, "b", ""),
@@ -314,7 +324,7 @@ func TestRoutesOfTheAccounts(t *testing.T) {
 func TestMetricsCarryNoIds(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	i := start(t, database)
-	i.waitLog(t, "Started")
+	i.waitRestored(t)
 	ctx := context.Background()
 	var secrets []string
 	for _, state := range []string{"suspended", "loggedout", "notready"} {
@@ -379,7 +389,7 @@ func TestHealthOfTheProcess(t *testing.T) {
 func TestSecondInstanceWaitsForTheFirst(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	first := start(t, database)
-	first.waitLog(t, "Started")
+	first.waitRestored(t)
 	touched := bound(t, db)
 	second := start(t, database)
 	second.waitLog(t, "Another process")
@@ -469,7 +479,7 @@ const killHolder = `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktyp
 func TestTakingOverWithoutACleanRelease(t *testing.T) {
 	db, database := store.TestDBAddress(t)
 	first := start(t, database)
-	first.waitLog(t, "Started")
+	first.waitRestored(t)
 	touched := bound(t, db)
 	store.TestExec(t, db, killHolder)
 	if err := first.wait(t); !errors.Is(err, errLockLost) {

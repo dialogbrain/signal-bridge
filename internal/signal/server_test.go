@@ -49,6 +49,8 @@ type server struct {
 	refuse func(signedIn bool) int
 	// answer gives the status and body for a request of the client.
 	answer func(r request) (uint32, string)
+	// bodies, if set, gets the body of every request before it is answered.
+	bodies func(r request, body []byte)
 	// headers go with every answer.
 	headers []string
 	// requests gets what the client has asked, confirmed the ids of the events it
@@ -154,6 +156,9 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		req := request{m.Request.GetVerb(), m.Request.GetPath()}
 		s.requests <- req
+		if s.bodies != nil {
+			s.bodies(req, m.Request.GetBody())
+		}
 		go func() {
 			status, body := s.answer(req)
 			write(ws, &signalpb.WebSocketMessage{

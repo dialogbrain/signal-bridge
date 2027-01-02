@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
@@ -622,6 +623,120 @@ func groupOf(group *signalmeow.Group, minRevision uint32) (*Group, error) {
 	return g, nil
 }
 
+func (c *libClient) AddMember(ctx context.Context, gid string, who Newcomer, begin func() bool) (*Addition, error) {
+	id, err := parseGroupID(gid)
+	if err != nil {
+		return nil, err
+	}
+	var digits uint64
+	if who.Number != "" {
+		if digits, err = strconv.ParseUint(strings.TrimPrefix(who.Number, "+"), 10, 64); err != nil || !IsNumber(who.Number) {
+			return nil, ErrBadNumber
+		}
+	}
+	return call(ctx, c, func(ctx context.Context) (*Addition, error) {
+		group, err := c.lib.FetchGroup(ctx, id)
+		if err != nil {
+			return nil, groupError(err)
+		} else if !slices.ContainsFunc(group.Members, func(m *signalmeow.GroupMember) bool { return m.ACI == c.aci }) {
+			return nil, signalmeow.ErrNotAMember // nobody is looked up for that
+		}
+		ids, err := c.idsOf(ctx, group, who, digits)
+		if err != nil {
+			return nil, err
+		}
+		added, err := c.lib.AddGroupMember(ctx, group, ids, begin)
+		if err != nil {
+			return nil, groupError(err)
+		}
+		return &Addition{lib: added, now: membershipOf(added), by: c.aci}, nil
+	}, &c.sends)
+}
+
+// idsOf returns all the ids by which somebody can be in a group, the one to add them by first.
+func (c *libClient) idsOf(ctx context.Context, group *signalmeow.Group, who Newcomer, digits uint64) ([]libsignalgo.ServiceID, error) {
+	o := owner{aci: who.ACI}
+	if who.Number != "" {
+		// The members are named too: one of them can have the number without anybody here
+		// knowing, and would be invited once more by its PNI.
+		var members []signalmeow.ACIAccessKey
+		for _, m := range group.Members {
+			if m.ACI == c.aci || m.ProfileKey.IsEmpty() {
+				continue
+			}
+			access, err := m.ProfileKey.DeriveAccessKey()
+			if err != nil {
+				return nil, fmt.Errorf("derive an access key: %w", err)
+			}
+			members = append(members, signalmeow.ACIAccessKey{ACI: m.ACI, AccessKey: *access})
+		}
+		var err error
+		if o, err = c.ownerOf(ctx, who.Number, digits, members); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		if o.pni, err = c.knownPNI(ctx, group, who.ACI); err != nil {
+			return nil, err
+		}
+	}
+	var ids []libsignalgo.ServiceID
+	if o.aci != uuid.Nil {
+		ids = append(ids, libsignalgo.NewACIServiceID(o.aci))
+	}
+	if o.pni != uuid.Nil {
+		ids = append(ids, libsignalgo.NewPNIServiceID(o.pni))
+	}
+	return ids, nil
+}
+
+// knownPNI returns the PNI of somebody if it matters, which is when the group has invited or banned
+// it, and it is certain. The one that is stored can have passed to somebody else, with its number.
+func (c *libClient) knownPNI(ctx context.Context, group *signalmeow.Group, aci uuid.UUID) (uuid.UUID, error) {
+	stored, err := c.db.Person(ctx, c.aci, aci, uuid.Nil)
+	if err != nil || stored.PNI == uuid.Nil || !IsNumber(stored.Number) {
+		return uuid.Nil, err
+	}
+	pni := libsignalgo.NewPNIServiceID(stored.PNI)
+	if !slices.ContainsFunc(group.PendingMembers, func(p *signalmeow.PendingMember) bool { return p.ServiceID == pni }) &&
+		!slices.ContainsFunc(group.BannedMembers, func(b *signalmeow.BannedMember) bool { return b.ServiceID == pni }) {
+		return uuid.Nil, nil
+	}
+	digits, err := strconv.ParseUint(stored.Number[1:], 10, 64)
+	if err != nil {
+		return uuid.Nil, nil
+	}
+	now, err := c.ownerOf(ctx, stored.Number, digits, nil)
+	if errors.Is(err, ErrNotOnSignal) || err == nil && now.aci != aci {
+		return uuid.Nil, nil
+	}
+	return now.pni, err
+}
+
+func groupError(err error) error {
+	switch {
+	case errors.Is(err, signalmeow.RateLimitError):
+		return &RateLimited{}
+	case errors.Is(err, signalmeow.ErrNoSuchAccount):
+		return ErrNotOnSignal
+	}
+	return err
+}
+
+func (c *libClient) TellMembers(ctx context.Context, a *Addition, newcomerOnly bool) error {
+	if a.by != c.aci {
+		return ErrAnotherAccount
+	}
+	_, err := call(ctx, c, func(ctx context.Context) (struct{}, error) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		err := c.lib.TellGroupAddition(ctx, a.lib, newcomerOnly)
+		a.now = membershipOf(a.lib)
+		return struct{}{}, err
+	}, &c.sends)
+	return err
+}
+
 func (c *libClient) Contact(ctx context.Context, aci uuid.UUID) (*Contact, error) {
 	return call(ctx, c, func(ctx context.Context) (*Contact, error) {
 		r, err := c.lib.ContactByACI(ctx, aci)
@@ -645,31 +760,51 @@ func (c *libClient) Resolve(ctx context.Context, number string) (Resolved, error
 	return call(ctx, c, func(ctx context.Context) (Resolved, error) { return c.resolve(ctx, number, digits) })
 }
 
-// resolve asks Signal whose the number is now. Signal always tells the PNI of a number, but the
+// resolve finds the chat of a number.
+func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (Resolved, error) {
+	o, err := c.ownerOf(ctx, number, digits, nil)
+	if err != nil {
+		return Resolved{}, err
+	}
+	return Resolved{Chat: userChat(o.aci, o.pni).String(), NotConfirmed: o.notConfirmed}, nil
+}
+
+// owner is who has a number now. aci is uuid.Nil when Signal has not confirmed any.
+type owner struct{ aci, pni, notConfirmed uuid.UUID }
+
+// ownerOf asks Signal whose the number is now. Signal always tells the PNI of a number, but the
 // ACI only to whoever names it together with the access key of its owner. So everybody the
 // number is linked with here is named, and nobody is taken for the owner without an answer: the
 // number may have passed to somebody else, and its PNI with it.
-func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (Resolved, error) {
+//
+// others are named too, without any link with the number.
+func (c *libClient) ownerOf(ctx context.Context, number string, digits uint64, others []signalmeow.ACIAccessKey) (owner, error) {
 	if own, err := c.keys.IsOwnNumber(ctx, number); err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	} else if own {
-		return Resolved{Chat: userChat(c.aci, uuid.Nil).String()}, nil
+		return owner{aci: c.aci}, nil
 	}
 	before, err := c.keys.Links(ctx, number)
 	if err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	}
 	asked, err := c.withAccessKeys(ctx, before.WithNumber...)
 	if err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	}
-	entry, err := c.askWhose(ctx, digits, asked)
+	named := slices.Clone(asked)
+	for _, other := range others {
+		if !slices.Contains(named, other) {
+			named = append(named, other)
+		}
+	}
+	entry, err := c.askWhose(ctx, digits, named)
 	if err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	}
 	linked, own, err := c.keys.PersonWithPNI(ctx, entry.PNI)
 	if err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	}
 	switch {
 	case own:
@@ -679,24 +814,24 @@ func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (
 		// another lookup, but happens once: what comes of it is stored.
 		people, err := c.withAccessKeys(ctx, linked)
 		if err != nil {
-			return Resolved{}, err
+			return owner{}, err
 		}
 		if len(people) > 0 {
 			if entry, err = c.askWhose(ctx, digits, people); err != nil {
-				return Resolved{}, err
+				return owner{}, err
 			}
 			asked = append(asked, people...)
 		}
 	}
 	// The library needs the number to send to somebody known by it alone.
 	if err := c.keys.SetNumber(ctx, before, entry.ACI, entry.PNI, number); err != nil {
-		return Resolved{}, err
+		return owner{}, err
 	}
-	found := Resolved{Chat: userChat(entry.ACI, entry.PNI).String()}
+	found := owner{aci: entry.ACI, pni: entry.PNI}
 	if entry.ACI == uuid.Nil && len(asked) > 0 {
-		found.NotConfirmed = asked[0].ACI
+		found.notConfirmed = asked[0].ACI
 		if slices.ContainsFunc(asked, func(p signalmeow.ACIAccessKey) bool { return p.ACI == linked }) {
-			found.NotConfirmed = linked
+			found.notConfirmed = linked
 		}
 	}
 	return found, nil

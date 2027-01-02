@@ -172,6 +172,7 @@ is any id the caller gives the account, percent-encoded like everything in a pat
 | `GET /accounts/{id}/resolve` | `?number=%2B10000000001` → `{"chat":"signal:u:<aci>"}` |
 | `GET /accounts/{id}/contacts/{aci}` | `{"aci":"<aci>","name":"Ada Example","number":""}` |
 | `GET /accounts/{id}/groups/{gid}` | `{"id":"<group id>","revision":7,"title":"Friends","members":["<aci>"],"admins":["<aci>"],"expire_timer":0,"admins_only":false,"ended":false}` |
+| `POST /accounts/{id}/groups/{gid}/members` | `{"member":"+10000000001"}` or `{"member":"<aci>"}` → `{"result":"added","revision":8}`, see [Members](#members) |
 | `POST /accounts/{id}/send` | `{"chat":"signal:u:<aci>","timestamp":1735689600000,"text":"hi"}`, see [Sending](#sending) |
 | `POST /accounts/{id}/send-media` | the same and `"files":[{"url":"https://..."}]`, see [Files](#files) |
 | `POST /accounts/{id}/edit` | `{"chat","timestamp","target":{"author","timestamp"},"text":"better"}` |
@@ -284,6 +285,44 @@ when there is none, and `number` when it is not known.
 | 409 `not_connected`, `suspended`, `logged_out`, `not_ready` | |
 | 429 `rate_limited` | with `retry_after` in seconds in the error, and in the header `Retry-After`, when Signal has told |
 | 502 `lookup_failed`, 504 `timeout` | Signal has failed, or not answered in time |
+
+## Members
+
+`POST /accounts/{id}/groups/{gid}/members` adds one person to a group. The `gid` is that of
+`GET /accounts/{id}/groups/{gid}`, with its `/` as `%2F`. The `member` is an ACI or a phone
+number, which is looked up as by `resolve`: whoever has the number now is added, and nobody else.
+The answer takes at most 24 seconds.
+
+| `result` | |
+|---|---|
+| `added` | the person is in the group |
+| `invited` | the person has to accept. So it is when Signal cannot add them without being asked: the account does not know their profile key, or knows them by number only. Also when they were invited before, and then nothing is sent |
+| `already` | the person was in the group before, and nothing was changed |
+
+- `revision` is that of the group with this member. No event follows for it: Signal does not send
+  an account its own changes. Ask for the group to have its members; those who are only invited
+  are not among them. When somebody who was invited accepts, that is a `group_changed`.
+- A request can be repeated. Nobody is added or invited twice.
+- After an error the group is as it was, but for `unknown`: the change was sent to Signal, and its
+  answer was lost or takes too long. Repeat the request, and the `result` tells.
+- The bridge tells the new member first, then the others and the account's own phone, whether the
+  new one was reached or not. `"not_told":true` says that the new member does not know of it yet.
+  The bridge tries on for a quarter of an hour with everybody who was not reached, and not any
+  more after a restart. Members, the new one too, then learn of it by the next message in the
+  group. Who was invited does not: such an invitation has to be made again, by somebody on a phone.
+
+| Status and `code` | |
+|---|---|
+| 400 `bad_member`, `bad_number`, `bad_group`, `bad_json` | |
+| 404 `not_on_signal`, `unknown_group` | |
+| 403 `not_in_group` | the account is not a member, or only invited |
+| 403 `admins_only` | only admins may add members, and the account is none |
+| 409 `group_ended`, `group_full` | |
+| 409 `banned` | an admin has banned the person. Lift that on a phone first |
+| 502 `refused` | Signal does not take the change, and does not say why |
+| 503 `busy` | others have changed the group at the same time, again and again |
+| 502 `unknown` | see above |
+| 409 `not_connected`, `suspended`, `logged_out`, `not_ready`, 429 `rate_limited`, 502 `lookup_failed`, 504 `timeout` | as for the lookups |
 
 ## Metrics
 

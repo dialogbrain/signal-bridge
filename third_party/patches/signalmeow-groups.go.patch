@@ -1,16 +1,20 @@
 diff --git a/pkg/signalmeow/groups.go b/pkg/signalmeow/groups.go
-index 7f3f99e..19d522b 100644
+index 7f3f99e..ff75a27 100644
 --- a/pkg/signalmeow/groups.go
 +++ b/pkg/signalmeow/groups.go
-@@ -24,7 +24,6 @@ import (
+@@ -24,9 +24,10 @@ import (
  	"encoding/json"
  	"errors"
  	"fmt"
 -	"io"
  	"net/http"
++	"net/http/httptrace"
  	"strings"
++	"sync/atomic"
  	"time"
-@@ -336,8 +335,8 @@ func (cli *Client) fetchNewGroupCreds(ctx context.Context, today time.Time) (*Gr
+ 
+ 	"github.com/google/uuid"
+@@ -336,8 +337,8 @@ func (cli *Client) fetchNewGroupCreds(ctx context.Context, today time.Time) (*Gr
  	if err != nil {
  		return nil, fmt.Errorf("SendRequest error: %w", err)
  	}
@@ -21,7 +25,7 @@ index 7f3f99e..19d522b 100644
  	}
  
  	var creds GroupCredentials
-@@ -459,6 +458,9 @@ func groupIdentifierFromMasterKey(masterKey types.SerializedGroupMasterKey) (typ
+@@ -459,6 +460,9 @@ func groupIdentifierFromMasterKey(masterKey types.SerializedGroupMasterKey) (typ
  
  func decryptGroup(ctx context.Context, encryptedGroup *signalpb.Group, groupMasterKey types.SerializedGroupMasterKey) (*Group, error) {
  	log := zerolog.Ctx(ctx).With().Str("action", "decrypt group").Logger()
@@ -31,7 +35,16 @@ index 7f3f99e..19d522b 100644
  	decryptedGroup := &Group{
  		GroupMasterKey: groupMasterKey,
  	}
-@@ -668,7 +670,7 @@ func (cli *Client) fetchGroupWithMasterKey(ctx context.Context, groupMasterKey t
+@@ -660,6 +664,8 @@ func (cli *Client) fetchGroupWithMasterKey(ctx context.Context, groupMasterKey t
+ 		return nil, AuthorizationFailedError
+ 	case http.StatusNotFound:
+ 		return nil, NotFoundError
++	case http.StatusTooManyRequests:
++		return nil, RateLimitError
+ 	default:
+ 		return nil, fmt.Errorf("unexpected response status: %d", response.StatusCode)
+ 	}
+@@ -668,7 +674,7 @@ func (cli *Client) fetchGroupWithMasterKey(ctx context.Context, groupMasterKey t
  
  func (cli *Client) parseGroupResponse(ctx context.Context, response *http.Response, masterKey types.SerializedGroupMasterKey) (*Group, error) {
  	var groupResponse signalpb.GroupResponse
@@ -40,7 +53,7 @@ index 7f3f99e..19d522b 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -715,7 +717,7 @@ func (cli *Client) DownloadGroupAvatar(ctx context.Context, avatarPath string, g
+@@ -715,7 +721,7 @@ func (cli *Client) DownloadGroupAvatar(ctx context.Context, avatarPath string, g
  	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
  		return nil, fmt.Errorf("unexpected response status: %w", web.HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status})
  	}
@@ -49,7 +62,7 @@ index 7f3f99e..19d522b 100644
  	if err != nil {
  		return nil, fmt.Errorf("failed to read response: %w", err)
  	}
-@@ -796,6 +798,9 @@ func (cli *Client) decryptGroupChange(
+@@ -796,6 +802,9 @@ func (cli *Client) decryptGroupChange(
  	}()
  
  	if verifySignature {
@@ -59,7 +72,7 @@ index 7f3f99e..19d522b 100644
  		err = libsignalgo.ServerPublicParamsVerifySignature(prodServerPublicParams, encryptedActionsBytes, libsignalgo.NotarySignature(serverSignature))
  		if err != nil {
  			return nil, fmt.Errorf("failed to verify server signature: %w", err)
-@@ -1160,7 +1165,7 @@ func decryptPKeyAndIDorPresentation(ctx context.Context, userID []byte, profileK
+@@ -1160,7 +1169,7 @@ func decryptPKeyAndIDorPresentation(ctx context.Context, userID []byte, profileK
  }
  
  func decryptMember(ctx context.Context, member *signalpb.Member, groupSecretParams libsignalgo.GroupSecretParams) (*GroupMember, error) {
@@ -68,7 +81,7 @@ index 7f3f99e..19d522b 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -1173,8 +1178,8 @@ func decryptMember(ctx context.Context, member *signalpb.Member, groupSecretPara
+@@ -1173,8 +1182,8 @@ func decryptMember(ctx context.Context, member *signalpb.Member, groupSecretPara
  }
  
  func decryptPendingMember(ctx context.Context, pendingMember *signalpb.MemberPendingProfileKey, groupSecretParams libsignalgo.GroupSecretParams) (*PendingMember, error) {
@@ -79,7 +92,7 @@ index 7f3f99e..19d522b 100644
  	}
  	log := zerolog.Ctx(ctx)
  	encryptedUserID := libsignalgo.UUIDCiphertext(pendingMember.Member.UserId)
-@@ -1202,7 +1207,7 @@ func decryptPendingMember(ctx context.Context, pendingMember *signalpb.MemberPen
+@@ -1202,7 +1211,7 @@ func decryptPendingMember(ctx context.Context, pendingMember *signalpb.MemberPen
  }
  
  func decryptRequestingMember(ctx context.Context, requestingMember *signalpb.MemberPendingAdminApproval, groupSecretParams libsignalgo.GroupSecretParams) (*RequestingMember, error) {
@@ -88,16 +101,71 @@ index 7f3f99e..19d522b 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -1552,7 +1557,7 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
+@@ -1524,14 +1533,26 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
+ 		ContentType: web.ContentTypeProtobuf,
+ 		Body:        requestBody,
+ 	}
+-	resp, err := web.SendHTTPRequest(ctx, web.StorageHostname, http.MethodPatch, path, opts)
++	var sent atomic.Bool
++	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
++	resp, err := web.SendHTTPRequest(traced, web.StorageHostname, http.MethodPatch, path, opts)
+ 	defer web.CloseBody(resp)
+ 	if err != nil {
+-		return nil, fmt.Errorf("SendRequest error: %w", err)
++		err = fmt.Errorf("SendRequest error: %w", err)
++		if sent.Load() {
++			err = &PostedError{err}
++		}
++		return nil, err
+ 	}
++	return ReadGroupChangeResponse(resp)
++}
++
++// ReadGroupChangeResponse reads the answer to a change of a group. It is a PostedError when that
++// leaves open whether the change was made.
++func ReadGroupChangeResponse(resp *http.Response) (*signalpb.GroupChangeResponse, error) {
+ 	switch resp.StatusCode {
+ 	case http.StatusNoContent:
+-		return nil, NoContentError
++		return nil, &PostedError{NoContentError}
+ 	case http.StatusBadRequest:
+ 		return nil, GroupPatchNotAcceptedError
+ 	case http.StatusForbidden:
+@@ -1546,20 +1567,29 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
+ 		}
+ 	case http.StatusTooManyRequests:
+ 		return nil, RateLimitError
++	case http.StatusLocked:
++		return nil, ErrGroupEnded
+ 	case 499:
+ 		return nil, DeprecatedVersionError
+ 	}
++	if resp.StatusCode != http.StatusOK {
++		err := fmt.Errorf("unexpected response status: %d", resp.StatusCode)
++		if resp.StatusCode >= 500 || resp.StatusCode < 300 || resp.StatusCode == http.StatusRequestTimeout {
++			return nil, &PostedError{err}
++		}
++		return nil, err
++	}
  	if resp.Body == nil {
- 		return nil, errors.New("no response body")
+-		return nil, errors.New("no response body")
++		return nil, &PostedError{errors.New("no response body")}
  	}
 -	body, err := io.ReadAll(resp.Body)
 +	body, err := web.ReadBody(resp, web.MaxResponseSize)
  	if err != nil {
- 		return nil, fmt.Errorf("failed to read storage manifest response: %w", err)
+-		return nil, fmt.Errorf("failed to read storage manifest response: %w", err)
++		return nil, &PostedError{fmt.Errorf("failed to read storage manifest response: %w", err)}
  	}
-@@ -1834,7 +1839,7 @@ func (cli *Client) GetGroupHistoryPage(ctx context.Context, gid types.GroupIdent
+ 	var changeResp signalpb.GroupChangeResponse
+ 	err = proto.Unmarshal(body, &changeResp)
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to unmarshal signed groupChange: %w", err)
++		return nil, &PostedError{fmt.Errorf("failed to unmarshal signed groupChange: %w", err)}
+ 	}
+ 	return &changeResp, nil
+ }
+@@ -1834,7 +1864,7 @@ func (cli *Client) GetGroupHistoryPage(ctx context.Context, gid types.GroupIdent
  		return nil, fmt.Errorf("unexpected response status: %d", response.StatusCode)
  	}
  	var encryptedGroupChanges signalpb.GroupChanges

@@ -313,6 +313,8 @@ func (cli *Client) fetchProfileWithRequestAndKey(ctx context.Context, signalID u
 			return nil, ErrProfileUnauthorized
 		} else if status == 404 {
 			return nil, ErrProfileNotFound
+		} else if status == 429 {
+			return nil, RateLimitError
 		} else if status >= 500 {
 			return nil, fmt.Errorf("%w %d", ErrProfileInternalError, status)
 		}
@@ -474,6 +476,8 @@ func (cli *Client) FetchExpiringProfileKeyCredentialById(ctx context.Context, si
 	profile, err := cli.fetchProfileWithRequestAndKey(ctx, signalACI, credentialRequest, profileKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch profile: %w", err)
+	} else if len(profile.Credential) == 0 {
+		return nil, ErrNoCredential // the profile key is not the one they have now
 	}
 	response, err := libsignalgo.NewExpiringProfileKeyCredentialResponse(profile.Credential)
 	if err != nil {

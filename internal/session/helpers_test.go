@@ -140,6 +140,16 @@ func (c *fakeClient) Group(ctx context.Context, id string, minRevision uint32) (
 	return c.rig.hooks().group(ctx, id, minRevision)
 }
 
+func (c *fakeClient) AddMember(ctx context.Context, group string, who signal.Newcomer, begin func() bool) (*signal.Addition, error) {
+	c.rig.called("add member")
+	return c.rig.hooks().add(ctx, group, who, begin)
+}
+
+func (c *fakeClient) TellMembers(ctx context.Context, a *signal.Addition, newcomerOnly bool) error {
+	c.rig.called(map[bool]string{true: "tell the new one", false: "tell all"}[newcomerOnly])
+	return c.rig.hooks().tell(ctx, a, newcomerOnly)
+}
+
 func (c *fakeClient) Contact(ctx context.Context, aci uuid.UUID) (*signal.Contact, error) {
 	c.rig.called("contact")
 	return c.rig.hooks().contact(ctx, aci)
@@ -207,6 +217,8 @@ type hooks struct {
 	group    func(ctx context.Context, id string, minRevision uint32) (*signal.Group, error)
 	contact  func(ctx context.Context, aci uuid.UUID) (*signal.Contact, error)
 	resolve  func(ctx context.Context, number string) (signal.Resolved, error)
+	add      func(ctx context.Context, group string, who signal.Newcomer, begin func() bool) (*signal.Addition, error)
+	tell     func(ctx context.Context, a *signal.Addition, newcomerOnly bool) error
 	upload   func(ctx context.Context, content []byte) (*signalpb.AttachmentPointer, error)
 	history  func(ctx context.Context, c *fakeClient) error
 	learn    func(list []*backuppb.Recipient) error
@@ -224,7 +236,7 @@ type rig struct {
 	// the reaper and, with holdPauses, before another try.
 	stopOver, reapNow, tryAgain chan time.Time
 	// So do these: for a send, and for its turn.
-	sendOver, filesOver, turnOver, queueOver, attemptOver, lookupOver chan time.Time
+	sendOver, filesOver, turnOver, queueOver, attemptOver, lookupOver, addOver chan time.Time
 
 	mu         sync.Mutex
 	h          hooks
@@ -244,7 +256,7 @@ func newRig(t *testing.T) *rig {
 		connected: make(chan *fakeClient, 1000),
 		stopOver:  make(chan time.Time), reapNow: make(chan time.Time), tryAgain: make(chan time.Time),
 		sendOver: make(chan time.Time), filesOver: make(chan time.Time), turnOver: make(chan time.Time), attemptOver: make(chan time.Time),
-		queueOver: make(chan time.Time), lookupOver: make(chan time.Time),
+		queueOver: make(chan time.Time), lookupOver: make(chan time.Time), addOver: make(chan time.Time),
 		time: time.Unix(1735689600, 0),
 		live: map[string]int{},
 	}
@@ -266,6 +278,7 @@ func newRig(t *testing.T) *rig {
 		},
 		learn:   func([]*backuppb.Recipient) error { return nil },
 		history: func(context.Context, *fakeClient) error { return errNoAnswer },
+		tell:    func(context.Context, *signal.Addition, bool) error { return nil },
 		upload: func(context.Context, []byte) (*signalpb.AttachmentPointer, error) {
 			return &signalpb.AttachmentPointer{}, nil
 		},
@@ -357,6 +370,8 @@ func (r *rig) after(d time.Duration) <-chan time.Time {
 		return r.attemptOver
 	case lookupWithin:
 		return r.lookupOver
+	case addWithin:
+		return r.addOver
 	case startWithin:
 		return r.turnOver
 	case queuedWithin - startWithin:

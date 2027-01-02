@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
@@ -111,6 +113,20 @@ type Client interface {
 	// Group returns a group, by its bare id, at minRevision or later, or fails with
 	// ErrOldGroup. A Send that follows goes to the members returned here.
 	Group(ctx context.Context, gid string, minRevision uint32) (*Group, error)
+	// AddMember adds somebody to a group by its bare id, or invites them when they cannot be
+	// added without being asked, and nobody who is there already. begin is called before the
+	// change is sent to Signal, and nothing is sent when it answers false.
+	//
+	// An error means that the group was not changed: ErrNotOnSignal, a RateLimited, or one of the
+	// library's, such as signalmeow.ErrMayNotAdd. But ErrCutOff after begin leaves that open. So
+	// does an Addition that is Doubtful. TellMembers follows unless it is Already.
+	AddMember(ctx context.Context, gid string, who Newcomer, begin func() bool) (*Addition, error)
+	// TellMembers tells the new member of the group, and unless newcomerOnly the others, whether
+	// the new one was reached or not. After an error it can be called again for who is left, on
+	// another client too, but fails with ErrAnotherAccount when that is of another Signal
+	// account. For a Doubtful Addition it finds out first whether it was made, or fails with
+	// signalmeow.ErrNotAdded.
+	TellMembers(ctx context.Context, a *Addition, newcomerOnly bool) error
 	Contact(ctx context.Context, aci uuid.UUID) (*Contact, error)
 	// Resolve finds the chat of a phone number. It fails with ErrBadNumber,
 	// ErrNotOnSignal or a RateLimited.
@@ -205,6 +221,52 @@ type Resolved struct {
 	// NotConfirmed is the ACI of somebody who was linked with the number here, if Signal was
 	// asked about them and has not confirmed it.
 	NotConfirmed uuid.UUID
+}
+
+// Newcomer is somebody to add to a group: whoever has the number now, or else the ACI.
+type Newcomer struct {
+	Number string
+	ACI    uuid.UUID
+}
+
+// ErrAnotherAccount: the addition was made by another Signal account than the client's.
+var ErrAnotherAccount = errors.New("the addition is of another Signal account")
+
+// Membership is whether somebody is in a group, or invited to it.
+type Membership struct {
+	Invited  bool // they have to accept
+	Already  bool // and were so before
+	Doubtful bool // the answer was lost: the rest is not known
+	Revision uint32
+}
+
+// Addition is somebody who was added to a group, or was there already.
+type Addition struct {
+	mu  sync.Mutex // a TellMembers that was cut off can still be running
+	now Membership
+	lib *signalmeow.GroupAddition
+	by  uuid.UUID // the Signal account that has added them
+}
+
+// NewAddition returns one that only a Client of a test can tell of.
+func NewAddition(m Membership) *Addition { return &Addition{now: m} }
+
+// Membership is what is known now. TellMembers can change it when it is Doubtful.
+func (a *Addition) Membership() Membership {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.now
+}
+
+// Settle ends the doubt.
+func (a *Addition) Settle(m Membership) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.now = m
+}
+
+func membershipOf(a *signalmeow.GroupAddition) Membership {
+	return Membership{Invited: a.Invited, Already: a.Already, Doubtful: a.Doubtful, Revision: a.Revision}
 }
 
 // Contact is what is known of a person. What is not known is empty.

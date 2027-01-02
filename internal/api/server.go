@@ -68,6 +68,7 @@ func New(deps Deps) http.Handler {
 	s.pairRoutes()
 	s.lifecycleRoutes()
 	s.lookupRoutes()
+	s.memberRoutes()
 	s.sendRoutes()
 	s.mediaRoutes()
 	s.historyRoutes()
@@ -222,6 +223,17 @@ var refusals = []struct {
 	{session.ErrUnknownGroup, refusal{http.StatusNotFound, "unknown_group", "the account knows no such group"}},
 	{session.ErrNotInGroup, refusal{
 		http.StatusForbidden, "not_in_group", "Signal does not show the group to the account",
+	}},
+	{session.ErrMayNotAdd, refusal{http.StatusForbidden, "admins_only", "only admins may add members to the group"}},
+	{session.ErrGroupEnded, refusal{http.StatusConflict, "group_ended", "the group was ended"}},
+	{session.ErrGroupFull, refusal{http.StatusConflict, "group_full", "the group has as many members as Signal allows"}},
+	{session.ErrBanned, refusal{http.StatusConflict, "banned", "the person is banned from the group"}},
+	{session.ErrMemberRefused, refusal{http.StatusBadGateway, "refused", "Signal has refused the new member, nothing was changed"}},
+	{session.ErrGroupBusy, refusal{
+		http.StatusServiceUnavailable, "busy", "others are changing the group, nothing was changed: try again later",
+	}},
+	{session.ErrUnknownAddition, refusal{
+		http.StatusBadGateway, "unknown", "the answer of Signal was lost, the member may have been added: repeat the same request",
 	}},
 	{session.ErrLookupTimeout, refusal{http.StatusGatewayTimeout, "timeout", "Signal has not answered in time"}},
 	{session.ErrLookupFailed, refusal{
