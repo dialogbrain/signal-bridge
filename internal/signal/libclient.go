@@ -650,6 +650,11 @@ func (c *libClient) Resolve(ctx context.Context, number string) (Resolved, error
 // number is linked with here is named, and nobody is taken for the owner without an answer: the
 // number may have passed to somebody else, and its PNI with it.
 func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (Resolved, error) {
+	if own, err := c.keys.IsOwnNumber(ctx, number); err != nil {
+		return Resolved{}, err
+	} else if own {
+		return Resolved{Chat: userChat(c.aci, uuid.Nil).String()}, nil
+	}
 	known, err := c.keys.PeopleWithNumber(ctx, number)
 	if err != nil {
 		return Resolved{}, err
@@ -668,7 +673,7 @@ func (c *libClient) resolve(ctx context.Context, number string, digits uint64) (
 	}
 	switch {
 	case own:
-		entry.ACI = linked // nobody has to confirm who the account is
+		entry.ACI = linked // by another form of its number
 	case entry.ACI == uuid.Nil && linked != uuid.Nil && !slices.Contains(known, linked):
 		// Somebody is linked with the PNI only, which was not known before. Asking again costs
 		// another lookup, but happens once: what comes of it is stored.

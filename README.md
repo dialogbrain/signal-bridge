@@ -258,13 +258,16 @@ when there is none, and `number` when it is not known.
 - `resolve` finds the chat of a phone number, a plus and digits only.
   - Numbers pass to other people, so the bridge never answers with whom it remembers. The
     `chat` is by ACI, `signal:u:<aci>`, only when Signal has just confirmed that the number is
-    theirs, which it does only for somebody whose profile key the account has. Otherwise it is
+    theirs. It does that only for somebody whose profile key the account has, which comes with
+    their messages, with a group they are in, or from the phone. Of somebody who is only in the
+    address book there is usually none. Without a confirmation the `chat` is
     `signal:u:PNI:<uuid>`, and a message to it reaches whoever has the number now.
   - `"not_confirmed":"<aci>"` comes with such a `PNI` chat when Signal was asked about the
     person the number was linked with so far, and has not confirmed them. Keep the message
     out of the chat with that person: the number may belong to somebody else. It can still be
-    them, with a new profile key. Then their answer shows it. Without anybody to ask about the
-    field is not there.
+    them, with a new profile key, which their next message brings. The field is not there when
+    there was nobody to ask about.
+  - The account's own number is answered with its own ACI, without asking.
 - A contact is what the user calls the person, or what they call themselves. What is not known
   is empty, and somebody who does not exist is no error.
 - A group is asked for by its bare id, the `chat` without `signal:g:`. Escape its `/` as `%2F`.

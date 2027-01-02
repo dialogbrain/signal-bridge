@@ -249,14 +249,52 @@ func TestResolveNotOnSignal(t *testing.T) {
 	r.pni = pni // for the look at the log
 }
 
-// The account knows itself, and nothing can be sent to its own PNI.
+// The account knows itself: Signal is not asked, and may not find it either.
 func TestResolveOwnNumber(t *testing.T) {
 	r := newResolveRig(t)
+	r.pni = uuid.Nil
+	if got, err := r.client.Resolve(context.Background(), r.device.Number); err != nil || got != byACI(r.device.ACI) {
+		t.Errorf("Resolve = %+v, %v, want the account itself", got, err)
+	}
+	if len(r.asked) != 0 {
+		t.Errorf("asked %d times, want that nobody is asked", len(r.asked))
+	}
+	r.wantStored(t, r.device.ACI, r.device.PNI, r.device.Number, "")
+	r.pni = uuid.New() // for the look at the log
+}
+
+// Two numbers can have one PNI, when a country has changed the form of its numbers. Nothing can
+// be sent to the account's own.
+func TestResolveOwnPNI(t *testing.T) {
+	r := newResolveRig(t)
 	r.pni = r.device.PNI
-	_, err := r.people().UpdateRecipientE164(context.Background(), r.device.ACI, r.device.PNI, askedNumber)
-	must(t, err)
 	r.want(t, byACI(r.device.ACI), nil)
-	r.wantStored(t, r.device.ACI, r.device.PNI, askedNumber, "")
+}
+
+// The ordinary case: somebody has written, and their message has brought their profile key.
+func TestResolveWhoeverHasWritten(t *testing.T) {
+	r := newClientRig(t)
+	_, err := r.device.RecipientStore.UpdateRecipientE164(context.Background(), r.peer.ACI, uuid.Nil, askedNumber)
+	must(t, err)
+	key := libsignalgo.ProfileKey{1, 2, 3}
+	access, err := key.DeriveAccessKey()
+	must(t, err)
+	d := &directory{pni: r.peer.PNI, owner: signalmeow.ACIAccessKey{ACI: r.peer.ACI, AccessKey: *access}}
+	c, conn, _ := r.connect(t)
+	c.lookup = d.lookup
+	ask := func(want Resolved) {
+		t.Helper()
+		if got, err := c.Resolve(context.Background(), askedNumber); err != nil || got != want {
+			t.Errorf("Resolve = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	ask(byPNI(r.peer.PNI)) // only in the address book so far
+
+	message := text("hello")
+	message.GetDataMessage().ProfileKey = key[:]
+	conn.deliver(encrypt(t, r.peer, r.device, message))
+	waitFor(t, r.server.confirmed, "the confirmation")
+	ask(byACI(r.peer.ACI))
 }
 
 func TestLookupRequest(t *testing.T) {

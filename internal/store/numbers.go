@@ -24,10 +24,20 @@ func (k *DeviceKeys) PeopleWithNumber(ctx context.Context, number string) ([]uui
 	return list, nil
 }
 
+// IsOwnNumber says whether a phone number is the account's.
+func (k *DeviceKeys) IsOwnNumber(ctx context.Context, number string) (own bool, err error) {
+	// Not from the Device: the library changes its number when it likes.
+	err = k.queries.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signalmeow_device WHERE aci_uuid = $1 AND number = $2)`,
+		k.Device.ACI.String(), number).Scan(&own)
+	if err != nil {
+		return false, fmt.Errorf("look the own number up: %w", err)
+	}
+	return own, nil
+}
+
 // PersonWithPNI returns the ACI linked with a PNI, or uuid.Nil if there is none. For the
 // account's own PNI that is the account.
 func (k *DeviceKeys) PersonWithPNI(ctx context.Context, pni uuid.UUID) (aci uuid.UUID, own bool, err error) {
-	// The library changes the PNI of its Device when it likes.
 	err = k.queries.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signalmeow_device WHERE aci_uuid = $1 AND pni_uuid = $2)`,
 		k.Device.ACI.String(), pni.String()).Scan(&own)
 	if err != nil {
