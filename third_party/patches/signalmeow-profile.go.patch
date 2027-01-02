@@ -1,5 +1,5 @@
 diff --git a/pkg/signalmeow/profile.go b/pkg/signalmeow/profile.go
-index d433325..272c9a0 100644
+index d433325..53e2190 100644
 --- a/pkg/signalmeow/profile.go
 +++ b/pkg/signalmeow/profile.go
 @@ -26,7 +26,6 @@ import (
@@ -10,7 +10,7 @@ index d433325..272c9a0 100644
  	"net/http"
  	"strings"
  	"sync"
-@@ -309,15 +308,15 @@ func (cli *Client) fetchProfileWithRequestAndKey(ctx context.Context, signalID u
+@@ -309,15 +308,17 @@ func (cli *Client) fetchProfileWithRequestAndKey(ctx context.Context, signalID u
  		}
  	}
  	logEvt.Msg("Got profile response")
@@ -24,6 +24,8 @@ index d433325..272c9a0 100644
  			return nil, ErrProfileNotFound
 -		} else if *resp.Status >= 500 {
 -			return nil, fmt.Errorf("%w %d", ErrProfileInternalError, *resp.Status)
++		} else if status == 429 {
++			return nil, RateLimitError
 +		} else if status >= 500 {
 +			return nil, fmt.Errorf("%w %d", ErrProfileInternalError, status)
  		}
@@ -32,7 +34,7 @@ index d433325..272c9a0 100644
  	}
  	var profileResponse ProfileResponse
  	err = json.Unmarshal(resp.Body, &profileResponse)
-@@ -370,7 +369,7 @@ func (cli *Client) DownloadUserAvatar(ctx context.Context, avatarPath string, pr
+@@ -370,7 +371,7 @@ func (cli *Client) DownloadUserAvatar(ctx context.Context, avatarPath string, pr
  	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
  		return nil, fmt.Errorf("unexpected response status: %w", web.HTTPStatusError{StatusCode: resp.StatusCode, Status: resp.Status})
  	}
@@ -41,3 +43,12 @@ index d433325..272c9a0 100644
  	if err != nil {
  		return nil, fmt.Errorf("failed to read response body: %w", err)
  	}
+@@ -475,6 +476,8 @@ func (cli *Client) FetchExpiringProfileKeyCredentialById(ctx context.Context, si
+ 	profile, err := cli.fetchProfileWithRequestAndKey(ctx, signalACI, credentialRequest, profileKey)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to fetch profile: %w", err)
++	} else if len(profile.Credential) == 0 {
++		return nil, ErrNoCredential // the profile key is not the one they have now
+ 	}
+ 	response, err := libsignalgo.NewExpiringProfileKeyCredentialResponse(profile.Credential)
+ 	if err != nil {

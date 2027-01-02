@@ -31,6 +31,8 @@ type Hooks struct {
 	TempFile func() (*os.File, error)
 	// TransferLimits are for the transfer archive.
 	TransferLimits TransferLimits
+	// GroupServer is for tests.
+	GroupServer GroupServer
 }
 
 // TransferLimits are how large a transfer archive may be. 0 means the default.

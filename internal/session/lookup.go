@@ -128,13 +128,16 @@ func (m *Manager) clientToAsk(ctx context.Context, accountID string) (signal.Cli
 func (m *Manager) lookupError(accountID string, err error) error {
 	switch {
 	case refused(err), errors.Is(err, ErrNotConnected), errors.Is(err, ErrStorage), errors.Is(err, signal.ErrRateLimited),
-		errors.Is(err, signal.ErrNotOnSignal), errors.Is(err, signal.ErrBadNumber):
+		errors.Is(err, signal.ErrNotOnSignal), errors.Is(err, signal.ErrBadNumber), errors.Is(err, ErrGroupEnded),
+		errors.Is(err, ErrMayNotAdd), errors.Is(err, ErrBanned), errors.Is(err, ErrGroupFull), errors.Is(err, ErrMemberRefused),
+		errors.Is(err, ErrGroupBusy):
 		return err
 	case errors.Is(err, signal.ErrStopped):
 		return ErrNotConnected
 	case errors.Is(err, signalmeow.ErrGroupMasterKeyNotFound):
 		return ErrUnknownGroup
-	case errors.Is(err, signalmeow.AuthorizationFailedError), errors.Is(err, signalmeow.NotFoundError):
+	case errors.Is(err, signalmeow.AuthorizationFailedError), errors.Is(err, signalmeow.NotFoundError),
+		errors.Is(err, signalmeow.ErrNotAMember):
 		return ErrNotInGroup
 	case errors.Is(err, context.DeadlineExceeded): // the library has limits of its own
 		return ErrLookupTimeout

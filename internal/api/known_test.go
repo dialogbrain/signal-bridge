@@ -21,6 +21,7 @@ type fakeKnown struct {
 	err      error
 	starting bool
 	resolved signal.Resolved
+	member   session.Member
 
 	pairing signal.PairState
 	// afterCancel is the pairing once it was cancelled.
@@ -63,6 +64,10 @@ func (f *fakeKnown) Contact(ctx context.Context, id, aci string) (*signal.Contac
 
 func (f *fakeKnown) Group(ctx context.Context, id, gid string) (*signal.Group, error) {
 	return &f.group, f.call(ctx, "group", id, gid)
+}
+
+func (f *fakeKnown) AddMember(ctx context.Context, id, gid, member string) (session.Member, error) {
+	return f.member, f.call(ctx, "add member", id, gid, member)
 }
 
 func (f *fakeKnown) Health(ctx context.Context) ProcessHealth {

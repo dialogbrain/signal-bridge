@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/dialogbrain/signal-bridge/internal/session"
 	"github.com/dialogbrain/signal-bridge/internal/signal"
 )
 
@@ -16,6 +17,7 @@ type Lookups interface {
 	Resolve(ctx context.Context, accountID, number string) (signal.Resolved, error)
 	Contact(ctx context.Context, accountID, aci string) (*signal.Contact, error)
 	Group(ctx context.Context, accountID, id string) (*signal.Group, error)
+	AddMember(ctx context.Context, accountID, group, member string) (session.Member, error)
 }
 
 type resolved struct {
@@ -69,6 +71,18 @@ func (s *server) lookupRoutes() {
 			Members: append([]uuid.UUID{}, g.Members...), Admins: append([]uuid.UUID{}, g.Admins...), // [] and not null
 			ExpireTimer: g.Timer, AdminsOnly: g.AdminsOnly, Ended: g.Ended,
 		}, nil
+	})
+}
+
+func (s *server) memberRoutes() {
+	s.handleAccount("POST /accounts/{id}/groups/{gid}/members", func(w http.ResponseWriter, r *http.Request, id string) (any, error) {
+		var body struct {
+			Member string `json:"member"`
+		}
+		if err := read(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.Lookups.AddMember(r.Context(), id, r.PathValue("gid"), body.Member)
 	})
 }
 

@@ -157,6 +157,7 @@ func TestEveryRouteNeedsTheToken(t *testing.T) {
 		"POST /accounts/{id}/delete",
 		"POST /accounts/{id}/disconnect",
 		"POST /accounts/{id}/edit",
+		"POST /accounts/{id}/groups/{gid}/members",
 		"POST /accounts/{id}/history/batches/{batch}/ack",
 		"POST /accounts/{id}/logout",
 		"POST /accounts/{id}/pair",

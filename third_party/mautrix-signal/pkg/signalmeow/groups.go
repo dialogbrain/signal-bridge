@@ -25,7 +25,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -662,6 +664,8 @@ func (cli *Client) fetchGroupWithMasterKey(ctx context.Context, groupMasterKey t
 		return nil, AuthorizationFailedError
 	case http.StatusNotFound:
 		return nil, NotFoundError
+	case http.StatusTooManyRequests:
+		return nil, RateLimitError
 	default:
 		return nil, fmt.Errorf("unexpected response status: %d", response.StatusCode)
 	}
@@ -1529,11 +1533,23 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
 		ContentType: web.ContentTypeProtobuf,
 		Body:        requestBody,
 	}
-	resp, err := web.SendHTTPRequest(ctx, web.StorageHostname, http.MethodPatch, path, opts)
+	var sent atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }})
+	resp, err := web.SendHTTPRequest(traced, web.StorageHostname, http.MethodPatch, path, opts)
 	defer web.CloseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("SendRequest error: %w", err)
+		err = fmt.Errorf("SendRequest error: %w", err)
+		if sent.Load() {
+			err = &PostedError{err}
+		}
+		return nil, err
 	}
+	return ReadGroupChangeResponse(resp)
+}
+
+// ReadGroupChangeResponse reads the answer to a change of a group. It is a PostedError when that
+// leaves open whether the change was made.
+func ReadGroupChangeResponse(resp *http.Response) (*signalpb.GroupChangeResponse, error) {
 	switch resp.StatusCode {
 	case http.StatusNoContent:
 		return nil, NoContentError
@@ -1551,20 +1567,29 @@ func (cli *Client) patchGroup(ctx context.Context, groupChange *signalpb.GroupCh
 		}
 	case http.StatusTooManyRequests:
 		return nil, RateLimitError
+	case http.StatusLocked:
+		return nil, ErrGroupEnded
 	case 499:
 		return nil, DeprecatedVersionError
 	}
+	if resp.StatusCode != http.StatusOK {
+		err := fmt.Errorf("unexpected response status: %d", resp.StatusCode)
+		if resp.StatusCode >= 500 {
+			return nil, &PostedError{err}
+		}
+		return nil, err
+	}
 	if resp.Body == nil {
-		return nil, errors.New("no response body")
+		return nil, &PostedError{errors.New("no response body")}
 	}
 	body, err := web.ReadBody(resp, web.MaxResponseSize)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read storage manifest response: %w", err)
+		return nil, &PostedError{fmt.Errorf("failed to read storage manifest response: %w", err)}
 	}
 	var changeResp signalpb.GroupChangeResponse
 	err = proto.Unmarshal(body, &changeResp)
 	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal signed groupChange: %w", err)
+		return nil, &PostedError{fmt.Errorf("failed to unmarshal signed groupChange: %w", err)}
 	}
 	return &changeResp, nil
 }

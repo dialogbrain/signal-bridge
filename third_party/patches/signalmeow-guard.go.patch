@@ -1,9 +1,9 @@
 diff --git b/pkg/signalmeow/guard.go b/pkg/signalmeow/guard.go
 new file mode 100644
-index 0000000..c259cb4
+index 0000000..fed42a1
 --- /dev/null
 +++ b/pkg/signalmeow/guard.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,138 @@
 +// This file is not part of the release: see third_party/README.md.
 +
 +package signalmeow
@@ -37,6 +37,8 @@ index 0000000..c259cb4
 +	TempFile func() (*os.File, error)
 +	// TransferLimits are for the transfer archive.
 +	TransferLimits TransferLimits
++	// GroupServer is for tests.
++	GroupServer GroupServer
 +}
 +
 +// TransferLimits are how large a transfer archive may be. 0 means the default.
